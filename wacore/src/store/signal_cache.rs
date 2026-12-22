@@ -24,6 +24,19 @@ pub enum SessionCheckoutError {
     Store(#[from] crate::store::error::StoreError),
 }
 
+/// Outcome of a guarded identity move. `NotApplied` means the validity
+/// check under the identities lock refused, so neither entry changed.
+/// `ProofFailed` means the live cached anchors did not prove the move.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardedIdentityMove {
+    NotApplied,
+    Moved,
+    Discarded,
+    ProofFailed,
+}
+
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum SenderKeyCacheError {
@@ -31,6 +44,40 @@ pub enum SenderKeyCacheError {
     Store(#[from] crate::store::error::StoreError),
     #[error("{0}")]
     Signal(#[from] SignalProtocolError),
+}
+
+/// Anchors per `put_identities_batch` call in a batch bootstrap persist,
+/// matching the identity-IQ chunk a group refresh already asks in.
+const BOOTSTRAP_IDENTITY_BATCH_SIZE: usize = 100;
+
+/// Previous anchor per address a batch bootstrap persist resolved,
+/// `None` where no anchor was stored yet.
+type PreviousAnchors = Vec<(Arc<str>, Option<Arc<[u8]>>)>;
+
+/// One first-contact anchor in a batch persist: the primary address the
+/// key anchors, the alias it was authenticated under when that differs,
+/// and the identity epoch authentication started in. The epoch is
+/// per-account — a batch shares storage, never a continuity verdict.
+pub struct BootstrapIdentityWrite {
+    pub address: ProtocolAddress,
+    pub alias: Option<ProtocolAddress>,
+    pub key: [u8; 32],
+    pub epoch: Option<u64>,
+}
+
+impl BootstrapIdentityWrite {
+    fn addresses(&self) -> impl Iterator<Item = &ProtocolAddress> {
+        std::iter::once(&self.address).chain(self.alias.as_ref())
+    }
+
+    #[inline(never)]
+    fn epoch_unchanged(&self, continuity: &IdentityContinuity) -> bool {
+        continuity.unchanged_primary_for(
+            self.epoch,
+            self.addresses()
+                .map(|address| user_of_protocol_address(address.name())),
+        )
+    }
 }
 
 #[derive(thiserror::Error)]
@@ -42,6 +89,8 @@ pub enum IdentityPersistenceError {
     InvalidStoredBootstrapIdentity,
     #[error("identity persistence worker stopped")]
     WorkerStopped,
+    #[error("batch identity persistence admission closed")]
+    BatchAdmissionClosed,
     #[error("{0}")]
     Store(#[from] crate::store::error::StoreError),
 }
@@ -209,6 +258,17 @@ impl IdentityContinuity {
                 generation: u64::MAX,
                 ..Default::default()
             }),
+        }
+    }
+
+    /// Raw write generation, including mutations still in progress
+    /// (their `changing` guard increments it before any visible
+    /// change). Unavailable continuity reports a constant maximum;
+    /// readers that need freshness must revalidate what they read.
+    pub fn write_generation(&self) -> u64 {
+        match self.state.lock() {
+            Ok(state) => state.generation,
+            Err(_) => u64::MAX,
         }
     }
 
@@ -1253,6 +1313,27 @@ struct PendingSessionRestore {
     consumed_kyber: Option<u32>,
 }
 
+/// Returns a checked-out session to its donor entry if the guarded move
+/// future is dropped before the move lands. While the move waits on the
+/// sessions lock the restore queues itself, so cancellation cannot strand
+/// the CheckedOut marker.
+struct CheckedOutSessionRestore<'a> {
+    cache: &'a SignalStoreCache,
+    address: &'a ProtocolAddress,
+    record: Option<SessionRecord>,
+    checkout: SessionCheckoutKey,
+}
+
+impl Drop for CheckedOutSessionRestore<'_> {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            let _ =
+                self.cache
+                    .restore_session_from_checkout(self.address, record, self.checkout, true);
+        }
+    }
+}
+
 // === Sender key object cache (same pattern as sessions) ===
 
 struct SenderKeyStoreState {
@@ -2179,6 +2260,91 @@ impl SignalStoreCache {
         state.delete(address.as_str());
     }
 
+    /// Move a checked-out session to another address under one sessions-lock
+    /// acquisition, destination put and donor delete together. `admit`
+    /// runs synchronously after that lock is held; the guard it returns
+    /// is held until the mutation lands, so admission and mutation
+    /// cannot straddle whatever the guard fences (a paired-identity
+    /// publication, for the cold-LID caller). A caller that retired
+    /// while waiting for the lock changes nothing and the donor
+    /// checkout is restored in place. Dropping the future before the
+    /// move lands restores the checkout the same way.
+    /// Synchronous constructor: the restore guard is built before
+    /// the future exists, so dropping the future before its first
+    /// poll restores the checkout exactly like dropping it mid-wait.
+    #[doc(hidden)]
+    pub fn move_checked_out_session_guarded<'a, G>(
+        &'a self,
+        from: &'a ProtocolAddress,
+        to: &'a ProtocolAddress,
+        record: SessionRecord,
+        checkout: SessionCheckoutKey,
+        admit: impl FnOnce() -> Option<G> + 'a,
+    ) -> impl Future<Output = bool> + 'a {
+        let mut held = CheckedOutSessionRestore {
+            cache: self,
+            address: from,
+            record: Some(record),
+            checkout,
+        };
+        async move {
+            let mut state = self.lock_sessions().await;
+            let ownership_current = checkout.generation()
+                == self.session_recovery_generation.load(Ordering::Acquire)
+                && checkout.generation() == state.checkout_generation
+                && matches!(
+                    state.cache.get(from.as_str()),
+                    Some(SessionEntry::CheckedOut {
+                        had_session: true,
+                        token,
+                        ..
+                    }) if *token == checkout.token()
+                );
+            if !ownership_current {
+                drop(held.record.take());
+                return false;
+            }
+            let admission = admit();
+            let valid = admission.is_some();
+            if !valid || from == to {
+                let record = held
+                    .record
+                    .take()
+                    .expect("guarded move holds the record until it lands or restores");
+                let donor_key = state
+                    .cache
+                    .get_key_value(from.as_str())
+                    .map(|(key, _)| key.clone());
+                match donor_key {
+                    Some(key) => state.put_with_key(key, record),
+                    None => drop(record),
+                }
+                state.evict_if_needed(self.max_entries);
+                return valid && from == to;
+            }
+            let record = held
+                .record
+                .take()
+                .expect("guarded move holds the record until it lands");
+            // A pending counter reservation is keyed by address, not
+            // carried on the record after its first put. Transfer
+            // the marker to the destination under this same lock so
+            // a send to the new address still flushes synchronously
+            // until the destination write is durable; the donor
+            // marker stays until its tombstone lands.
+            let reservation_pending = state.reservation_pending.contains(from.as_str());
+            state.put(to.as_str(), record);
+            if reservation_pending {
+                let destination = state.key_for(to.as_str());
+                state.reservation_pending.insert(destination);
+            }
+            state.delete(from.as_str());
+            state.evict_if_needed(self.max_entries);
+            drop(admission);
+            true
+        }
+    }
+
     /// Non-destructive existence check; an empty checkout remains absent.
     ///
     /// A cold probe reads and decodes the row rather than asking the backend
@@ -2790,6 +2956,33 @@ impl SignalStoreCache {
         backend: &dyn SignalStore,
         epoch: Option<u64>,
     ) -> Result<bool, IdentityPersistenceError> {
+        self.persist_identity_and_alias_in_epoch_guarded(
+            address,
+            alias,
+            data,
+            backend,
+            epoch,
+            &|| true,
+        )
+        .await
+    }
+
+    /// Guarded form of [`Self::persist_identity_and_alias_in_epoch`]:
+    /// `admit` is rechecked after the final awaited identity loads
+    /// and before any cache staging or backend write, so a caller
+    /// whose originating refresh retired while this write waited on
+    /// locks or storage observes `false` with nothing mutated. Once
+    /// admission passes, the write proceeds through its storage ACK
+    /// exactly as the unguarded form does.
+    pub async fn persist_identity_and_alias_in_epoch_guarded(
+        &self,
+        address: &ProtocolAddress,
+        alias: Option<&ProtocolAddress>,
+        data: &[u8],
+        backend: &dyn SignalStore,
+        epoch: Option<u64>,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool, IdentityPersistenceError> {
         let key: [u8; 32] = data
             .try_into()
             .map_err(|_| IdentityPersistenceError::InvalidBootstrapIdentity)?;
@@ -2815,6 +3008,9 @@ impl SignalStoreCache {
             // Preserve the observed absence/equality for change classification.
             // An uncached first write must not retire another request's epoch.
             observed.push((Arc::from(address.as_str()), previous));
+        }
+        if !admit() {
+            return Ok(false);
         }
         for (address, previous) in observed {
             state.cache.insert(address, previous);
@@ -2863,6 +3059,220 @@ impl SignalStoreCache {
         state.deleted.remove(address.as_str());
         state.evict_if_needed(self.max_entries);
         Ok(true)
+    }
+
+    /// Batch form of [`Self::persist_identity_and_alias_in_epoch`] for a
+    /// group refresh's cold members: the same absent-or-equal CAS and
+    /// per-account epoch check per entry, but the accepted anchors land
+    /// in chunked `put_identities_batch` calls under one flush lock
+    /// instead of one storage transaction per account (#2265 measured
+    /// ~13 ms of serial persistence per cold member). An entry whose
+    /// stored key conflicts or whose epoch moved is skipped (`false`)
+    /// without holding back the rest; the caller falls through to the
+    /// per-account bootstrap for it. Outcomes align with `writes`.
+    /// `admit` is rechecked under the flush lock before each chunk is
+    /// submitted, so a caller scope that ends while waiting for durable
+    /// ordering stops the remaining chunks instead of anchoring late.
+    #[inline(never)]
+    pub async fn persist_bootstrap_identities_batch(
+        &self,
+        writes: &[BootstrapIdentityWrite],
+        backend: &dyn SignalStore,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<bool>, IdentityPersistenceError> {
+        let mut outcomes = vec![false; writes.len()];
+        if writes.is_empty() {
+            return Ok(outcomes);
+        }
+        // Serialize with full flushes, exactly as the single write does,
+        // so an older snapshot cannot overwrite these anchors.
+        let _flush = self.flush_lock.lock().await;
+        let mut state = self.identities.lock().await;
+        // Resolve every previous anchor first — cache, then one batch
+        // load for the misses — so a corrupt stored row fails the batch
+        // before any anchor is written.
+        // Vec, not HashMap: a refresh batch is a few hundred entries
+        // and the linear scans stay cheaper than hashing every address.
+        let mut previous: PreviousAnchors = Vec::new();
+        let mut misses: Vec<Arc<str>> = Vec::new();
+        for write in writes {
+            for address in write.addresses() {
+                if previous
+                    .iter()
+                    .any(|(known, _)| known.as_ref() == address.as_str())
+                {
+                    continue;
+                }
+                match state.cache.get(address.as_str()) {
+                    Some(cached) => {
+                        previous.push((Arc::from(address.as_str()), cached.clone()));
+                    }
+                    None => {
+                        previous.push((Arc::from(address.as_str()), None));
+                        misses.push(Arc::from(address.as_str()));
+                    }
+                }
+            }
+        }
+        if !misses.is_empty() {
+            match backend.load_identities_batch(&misses).await? {
+                Some(rows) => {
+                    for (address, key) in rows {
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| *known == address)
+                        {
+                            *slot = Some(Arc::from(key.as_slice()));
+                        }
+                    }
+                }
+                None => {
+                    for address in &misses {
+                        let loaded = backend.load_identity(address).await?;
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| known == address)
+                        {
+                            *slot = loaded.map(|key| Arc::from(key.as_slice()));
+                        }
+                    }
+                }
+            }
+        }
+        if previous
+            .iter()
+            .filter_map(|(_, known)| known.as_deref())
+            .any(|known| known.len() != 32)
+        {
+            return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
+        }
+        for (address, observed) in &previous {
+            state.cache.insert(address.clone(), observed.clone());
+        }
+        let mut accepted: Vec<usize> = Vec::new();
+        // One anchor per address per batch, aliases included: a second
+        // entry claiming an address with a different key would make the
+        // batch's last row win over the first entry's verdict.
+        let mut claimed: Vec<(&str, [u8; 32])> = Vec::new();
+        for (index, write) in writes.iter().enumerate() {
+            if write.addresses().any(|address| {
+                claimed
+                    .iter()
+                    .find(|(known, _)| *known == address.as_str())
+                    .is_some_and(|(_, key)| *key != write.key)
+            }) || claimed
+                .iter()
+                .any(|(known, _)| *known == write.address.as_str())
+            {
+                continue;
+            }
+            let matches = write.addresses().all(|address| {
+                previous
+                    .iter()
+                    .find(|(known, _)| known.as_ref() == address.as_str())
+                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key))
+            });
+            if matches && write.epoch_unchanged(&self.identity_continuity) {
+                for address in write.addresses() {
+                    claimed.push((address.as_str(), write.key));
+                }
+                accepted.push(index);
+            }
+        }
+        if accepted.is_empty() {
+            state.evict_if_needed(self.max_entries);
+            return Ok(outcomes);
+        }
+        // Pin each chunk dirty immediately before submitting it, as
+        // the single write does: a storage error keeps that chunk's
+        // intent for a later flush, while chunks never submitted stay
+        // unpublished — no warm cache entry, no dirty intent a generic
+        // flush could persist unchecked, and any pending deletion for
+        // the address survives untouched.
+        let mut write_result: Result<(), IdentityPersistenceError> = Ok(());
+        let mut attempted: Vec<usize> = Vec::new();
+        for chunk in accepted.chunks(BOOTSTRAP_IDENTITY_BATCH_SIZE) {
+            if !admit() {
+                write_result = Err(IdentityPersistenceError::BatchAdmissionClosed);
+                break;
+            }
+            // An epoch that moved while an earlier chunk was in storage
+            // skips its entry here, before it is ever pinned.
+            let live: Vec<usize> = chunk
+                .iter()
+                .copied()
+                .filter(|&index| writes[index].epoch_unchanged(&self.identity_continuity))
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            for &index in &live {
+                let write = &writes[index];
+                state.put_dedup(write.address.as_str(), &write.key);
+            }
+            let rows: Vec<(Arc<str>, [u8; 32])> = live
+                .iter()
+                .map(|&index| {
+                    let write = &writes[index];
+                    (Arc::from(write.address.as_str()), write.key)
+                })
+                .collect();
+            attempted.extend_from_slice(&live);
+            if let Err(error) = backend.put_identities_batch(&rows).await {
+                write_result = Err(error.into());
+                break;
+            }
+        }
+        // An epoch that moved while storage was busy retires only that
+        // account's own write, before durable ordering is released.
+        // Only attempted rows can have committed; retiring an
+        // unattempted entry would delete an anchor this batch never
+        // wrote. Retirement itself awaits storage, and a primary can
+        // change during that await, so recheck until a pass finds no
+        // moved entry: the verdict must still hold when it returns,
+        // with no await after the final check.
+        for &index in &attempted {
+            outcomes[index] = true;
+        }
+        loop {
+            let moved: Vec<usize> = attempted
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    outcomes[index] && !writes[index].epoch_unchanged(&self.identity_continuity)
+                })
+                .collect();
+            if moved.is_empty() {
+                break;
+            }
+            let retired: Vec<Arc<str>> = moved
+                .iter()
+                .map(|&index| {
+                    outcomes[index] = false;
+                    Arc::from(writes[index].address.as_str())
+                })
+                .collect();
+            let _retirement = self.identity_continuity.changing_primary(
+                retired
+                    .iter()
+                    .map(|address| user_of_protocol_address(address)),
+            );
+            for address in &retired {
+                state.delete(address);
+            }
+            backend.delete_identities_batch(&retired).await?;
+            for address in &retired {
+                state.deleted.remove(address.as_ref());
+            }
+        }
+        write_result?;
+        for &index in &accepted {
+            if outcomes[index] {
+                let address = writes[index].address.as_str();
+                state.dirty.remove(address);
+                state.deleted.remove(address);
+            }
+        }
+        state.evict_if_needed(self.max_entries);
+        Ok(outcomes)
     }
 
     /// Persist verified account aliases only if every previous key still matches.
@@ -3136,7 +3546,30 @@ impl SignalStoreCache {
         to: &ProtocolAddress,
         expected: &[u8; 32],
     ) -> bool {
+        matches!(
+            self.move_identity_to_known_alias_guarded(from, to, expected, || Some(()))
+                .await,
+            GuardedIdentityMove::Moved
+        )
+    }
+
+    /// Guarded form of [`Self::move_identity_to_known_alias`]: `admit`
+    /// runs synchronously after the identities lock is held and the
+    /// guard it returns is held until both entry changes land, so
+    /// admission and mutation cannot straddle whatever the guard
+    /// fences (a paired-identity publication, for the cold-LID caller).
+    #[doc(hidden)]
+    pub async fn move_identity_to_known_alias_guarded<G>(
+        &self,
+        from: &ProtocolAddress,
+        to: &ProtocolAddress,
+        expected: &[u8; 32],
+        admit: impl FnOnce() -> Option<G>,
+    ) -> GuardedIdentityMove {
         let mut state = self.identities.lock().await;
+        let Some(admission) = admit() else {
+            return GuardedIdentityMove::NotApplied;
+        };
         if from == to
             || state.cache.get(from.as_str()).and_then(Option::as_deref)
                 != Some(expected.as_slice())
@@ -3147,7 +3580,7 @@ impl SignalStoreCache {
                 .and_then(Option::as_deref)
                 .is_some_and(|key| key != expected)
         {
-            return false;
+            return GuardedIdentityMove::ProofFailed;
         }
         let _change = self.identity_continuity.changing([
             user_of_protocol_address(from.name()),
@@ -3156,7 +3589,56 @@ impl SignalStoreCache {
         state.put_dedup(to.as_str(), expected);
         state.delete(from.as_str());
         state.evict_if_needed(self.max_entries);
-        true
+        drop(admission);
+        GuardedIdentityMove::Moved
+    }
+
+    /// Fallback identity move under one identities-lock acquisition:
+    /// destination put (only when `destination` was absent at the caller's
+    /// read and no conflicting entry is cached now) and donor delete land
+    /// together, after `admit` passes under the lock; its guard is held
+    /// until both changes land, so admission and mutation cannot
+    /// straddle whatever the guard fences. A destination the caller
+    /// already saw, or a conflicting entry cached by now, wins and only
+    /// the donor is deleted.
+    #[doc(hidden)]
+    pub async fn move_identity_guarded<G>(
+        &self,
+        from: &ProtocolAddress,
+        to: &ProtocolAddress,
+        data: &[u8],
+        destination: Option<&[u8]>,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> GuardedIdentityMove {
+        let mut state = self.identities.lock().await;
+        let Some(admission) = admit() else {
+            return GuardedIdentityMove::NotApplied;
+        };
+        if from == to {
+            return GuardedIdentityMove::Discarded;
+        }
+        let destination_conflicts = match destination {
+            Some(_) => true,
+            None => matches!(
+                state.cache.get(to.as_str()),
+                Some(Some(existing)) if existing.as_ref() != data
+            ),
+        };
+        let _put_change = (!destination_conflicts)
+            .then(|| self.identity_write_change(&state, to, data))
+            .flatten();
+        let _delete_change = self.identity_address_change(from);
+        if !destination_conflicts {
+            state.put_dedup(to.as_str(), data);
+        }
+        state.delete(from.as_str());
+        state.evict_if_needed(self.max_entries);
+        drop(admission);
+        if destination_conflicts {
+            GuardedIdentityMove::Discarded
+        } else {
+            GuardedIdentityMove::Moved
+        }
     }
 
     fn identity_write_change(
@@ -5190,6 +5672,53 @@ mod sender_key_lock_tests {
         );
         drop(guard);
         assert!(lock.try_lock().is_some(), "released lock must reacquire");
+    }
+
+    #[tokio::test]
+    async fn registry_scan_keeps_contended_lock_and_cancelled_waiter_is_clean() {
+        let cache = SignalStoreCache::with_max_entries(2);
+        let name = SenderKeyName::from_parts("g", "u");
+        let held = cache.sender_key_lock(&name).await;
+        let guard = held.lock().await;
+        let other = cache.shared_named_lock("b").await;
+        let idle = cache.shared_named_lock("c").await;
+        let idle_weak = Arc::downgrade(&idle);
+        drop(idle);
+
+        // The waiter gets the registry hit and parks on the per-key lock
+        // within a single poll. Nothing yields in between.
+        let mut waiter = Box::pin(async {
+            let lock = cache.sender_key_lock(&name).await;
+            {
+                let _guard = lock.lock().await;
+            }
+            lock
+        });
+        assert!(
+            futures::poll!(&mut waiter).is_pending(),
+            "waiter did not park on the held per-key lock"
+        );
+
+        // One capacity scan while the waiter is contended: the idle entry
+        // goes, both held locks keep their identity.
+        let trigger = cache.shared_named_lock("z").await;
+
+        assert!(idle_weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(&held, &cache.sender_key_lock(&name).await));
+        assert!(Arc::ptr_eq(&other, &cache.shared_named_lock("b").await));
+        assert!(!Arc::ptr_eq(&trigger, &held));
+        assert!(held.try_lock().is_none(), "per-key lock lost exclusion");
+
+        drop(waiter);
+        assert!(
+            held.try_lock().is_none(),
+            "waiter cancellation freed the lock"
+        );
+        drop(guard);
+        assert!(
+            held.try_lock().is_some(),
+            "per-key lock never became free after release"
+        );
     }
 
     #[tokio::test]
@@ -9329,6 +9858,7 @@ mod cold_read_race_tests {
         identity_write_release: async_lock::Barrier,
         fail_identity_delete: AtomicBool,
         pause_identity_delete: AtomicBool,
+        identity_delete_started: AtomicBool,
         identity_delete_release: async_lock::Barrier,
     }
 
@@ -9347,6 +9877,7 @@ mod cold_read_race_tests {
                 identity_write_release: async_lock::Barrier::new(2),
                 fail_identity_delete: AtomicBool::new(false),
                 pause_identity_delete: AtomicBool::new(false),
+                identity_delete_started: AtomicBool::new(false),
                 identity_delete_release: async_lock::Barrier::new(2),
             }
         }
@@ -9409,6 +9940,7 @@ mod cold_read_race_tests {
         }
 
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
+            self.identity_delete_started.store(true, Ordering::Relaxed);
             if self.pause_identity_delete.load(Ordering::Relaxed) {
                 self.identity_delete_release.wait().await;
             }
@@ -10166,6 +10698,67 @@ mod cold_read_race_tests {
         assert!(backend.identity.lock().unwrap().is_none());
     }
 
+    /// Admission is rechecked after the awaited identity loads and
+    /// before anything is staged or written: a caller whose refresh
+    /// retired while the load was blocked must observe `false` with
+    /// the cache and the backend untouched.
+    #[tokio::test]
+    async fn guarded_persist_rechecks_admission_after_load_before_staging() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(GatedColdRead::new(1));
+        let primary = ProtocolAddress::new("12025550181@s.whatsapp.net", 0.into());
+        let admitted = Arc::new(AtomicBool::new(true));
+        let epoch = cache.identity_continuity.snapshot();
+        let write = {
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let admitted = admitted.clone();
+            let primary = primary.clone();
+            tokio::spawn(async move {
+                cache
+                    .persist_identity_and_alias_in_epoch_guarded(
+                        &primary,
+                        None,
+                        &[1; 32],
+                        &*backend,
+                        epoch,
+                        &move || admitted.load(Ordering::Relaxed),
+                    )
+                    .await
+            })
+        };
+        backend.arrived.wait().await;
+        admitted.store(false, Ordering::Relaxed);
+        backend.release.wait().await;
+        let result = write.await.expect("write task").expect("persist succeeds");
+        assert!(!result, "retired admission rejects the write");
+        assert!(
+            cache.try_get_identity(&primary).is_none(),
+            "nothing was staged into the cache"
+        );
+        assert!(
+            backend.identity.lock().unwrap().is_none(),
+            "nothing was written to the backend"
+        );
+
+        admitted.store(true, Ordering::Relaxed);
+        assert!(
+            cache
+                .persist_identity_and_alias_in_epoch_guarded(
+                    &primary,
+                    None,
+                    &[1; 32],
+                    &*backend,
+                    epoch,
+                    &move || admitted.load(Ordering::Relaxed),
+                )
+                .await
+                .expect("persist succeeds"),
+            "admitted write still lands"
+        );
+        assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+    }
+
     #[tokio::test]
     async fn adv_review_round3_rejected_ack_keeps_delete_intent_on_error_or_cancel() {
         for cancel in [false, true] {
@@ -10215,6 +10808,235 @@ mod cold_read_race_tests {
 
     fn signal_address(user: &str) -> ProtocolAddress {
         ProtocolAddress::new(&format!("{user}@s.whatsapp.net"), 0.into())
+    }
+
+    /// A cold refresh's anchors land in chunked batch writes — 210
+    /// accounts in three calls, none single — with the CAS and epoch
+    /// verdicts still per account: a conflicting stored key and a stale
+    /// epoch skip only their own entries.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_persists_in_chunks_with_per_account_verdicts() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let epoch = cache.identity_continuity.primary_snapshot();
+        // One member already anchors a different key; one rotated after
+        // the batch fetched it.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000002"]),
+        );
+        let writes: Vec<BootstrapIdentityWrite> = (0..210)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend
+            .put_identity(writes[1].address.as_str(), [9; 32])
+            .await
+            .unwrap();
+        let outcomes = cache
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
+        assert!(!outcomes[1], "conflicting stored key skips its entry");
+        assert!(!outcomes[2], "stale epoch skips its entry");
+        assert_eq!(
+            backend.identity_batch_write_count(),
+            3,
+            "208 anchors in chunks of 100, not one write per account"
+        );
+        assert_eq!(
+            backend.identity_single_write_count(),
+            1,
+            "only the seeded conflict was a single write"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[1].address.as_str())
+                .await
+                .unwrap(),
+            Some([9; 32]),
+            "the conflicting anchor is untouched"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[2].address.as_str())
+                .await
+                .unwrap(),
+            None,
+            "the rotated account was not anchored from the stale batch"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[209].address.as_str())
+                .await
+                .unwrap(),
+            Some([209; 32])
+        );
+        // A second batch over the same anchors is absent-or-equal: the
+        // already-persisted members accept again, verdicts unchanged.
+        let outcomes = cache
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
+    }
+
+    /// An unavailable epoch fails closed per entry, exactly as the
+    /// single write does; nothing is written.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_without_epoch_writes_nothing() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let writes = vec![BootstrapIdentityWrite {
+            address: ProtocolAddress::new("100000000000010@lid", 0.into()),
+            alias: None,
+            key: [1; 32],
+            epoch: None,
+        }];
+        assert_eq!(
+            cache
+                .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+                .await
+                .unwrap(),
+            vec![false]
+        );
+        assert_eq!(backend.identity_batch_write_count(), 0);
+        assert_eq!(
+            backend
+                .load_identity(writes[0].address.as_str())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// An early chunk failure leaves later entries pinned but
+    /// unattempted; one whose epoch retired during storage loses its
+    /// dirty intent instead of being flushed unchecked later.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_discards_revoked_unattempted_intent() {
+        let cache = SignalStoreCache::new();
+        let backend = GatedColdRead::new(0);
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..101)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        let mut batch =
+            Box::pin(cache.persist_bootstrap_identities_batch(&writes, &backend, &|| true));
+        assert!(futures::poll!(batch.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000100"]),
+        );
+        backend
+            .fail_identity_after_write
+            .store(true, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        assert!(batch.await.is_err());
+        assert_eq!(
+            cache.try_get_identity(&writes[100].address),
+            Some(None),
+            "revoked unattempted anchor is not served from cache"
+        );
+        assert!(
+            !cache
+                .identities
+                .lock()
+                .await
+                .dirty
+                .contains(writes[100].address.as_str()),
+            "revoked unattempted intent cannot flush later"
+        );
+    }
+
+    /// Retirement cleanup awaits storage too: a primary that changes
+    /// for an accepted entry during that await still flips its verdict
+    /// to `false` and retires its anchor, instead of the batch
+    /// returning `true` for an epoch that already moved.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_rechecks_epoch_after_retirement_cleanup() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(GatedColdRead::new(0));
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..2)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8 + 1; 32],
+                epoch,
+            })
+            .collect();
+        let second = writes[1].address.clone();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        backend.pause_identity_delete.store(true, Ordering::Relaxed);
+        let batch = tokio::spawn({
+            let (cache, backend) = (cache.clone(), backend.clone());
+            async move {
+                cache
+                    .persist_bootstrap_identities_batch(&writes, &*backend, &|| true)
+                    .await
+            }
+        });
+        // The first entry rotates while its chunk is in storage, so the
+        // verdict pass retires it and parks in the cleanup delete.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000000"]),
+        );
+        backend.pause_identity_write.store(false, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !backend.identity_delete_started.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The accepted entry rotates during the cleanup await.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000001"]),
+        );
+        backend
+            .pause_identity_delete
+            .store(false, Ordering::Relaxed);
+        backend.identity_delete_release.wait().await;
+        assert_eq!(batch.await.unwrap().unwrap(), vec![false, false]);
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            None,
+            "the late-rotated anchor is retired, not left stored"
+        );
+        assert_eq!(cache.try_get_identity(&second), Some(None));
     }
 
     /// Write a record, make it durable, and let it leave the cache as a clean
@@ -11828,6 +12650,245 @@ mod identity_continuity_tests {
                         .unchanged_for(epoch, ["12025550171", "100000000000271"])
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_identity_moves_recheck_validity_after_lock_wait() {
+        use std::sync::atomic::AtomicBool;
+        for retire_in_lock_wait in [true, false] {
+            // Fallback move: destination absent at the caller's read.
+            let cache = SignalStoreCache::new();
+            let from = ProtocolAddress::new("12025550172@s.whatsapp.net", 0.into());
+            let to = ProtocolAddress::new("100000000000272@lid", 0.into());
+            cache.put_identity(&from, &[1; 32]).await;
+            let epoch = cache.identity_continuity.snapshot();
+            let held = cache.identities.lock().await;
+            let valid = Arc::new(AtomicBool::new(true));
+            let valid_in_helper = valid.clone();
+            let mut helper =
+                Box::pin(
+                    cache.move_identity_guarded(&from, &to, &[1; 32], None, move || {
+                        valid_in_helper.load(Ordering::SeqCst).then_some(())
+                    }),
+                );
+            assert!(
+                futures::poll!(helper.as_mut()).is_pending(),
+                "helper must wait on the held identities lock"
+            );
+            if retire_in_lock_wait {
+                valid.store(false, Ordering::SeqCst);
+            }
+            drop(held);
+            let outcome = helper.await;
+            if retire_in_lock_wait {
+                assert_eq!(outcome, GuardedIdentityMove::NotApplied);
+                assert_eq!(
+                    cache.try_get_identity(&from).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert_eq!(cache.try_get_identity(&to), None);
+                assert!(
+                    cache
+                        .identity_continuity
+                        .unchanged_for(epoch, ["12025550172", "100000000000272"])
+                );
+            } else {
+                assert_eq!(outcome, GuardedIdentityMove::Moved);
+                assert_eq!(cache.try_get_identity(&from), Some(None));
+                assert_eq!(
+                    cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert!(
+                    !cache
+                        .identity_continuity
+                        .unchanged_primary_for(epoch, ["12025550172", "100000000000272"])
+                );
+            }
+
+            // Known-alias move: reciprocal proof, destination equal.
+            let cache = SignalStoreCache::new();
+            let from = ProtocolAddress::new("12025550173@s.whatsapp.net", 0.into());
+            let to = ProtocolAddress::new("100000000000273@lid", 0.into());
+            cache.put_identity(&from, &[1; 32]).await;
+            cache.put_identity(&to, &[1; 32]).await;
+            let epoch = cache.identity_continuity.snapshot();
+            let held = cache.identities.lock().await;
+            let valid = Arc::new(AtomicBool::new(true));
+            let valid_in_helper = valid.clone();
+            let mut helper = Box::pin(cache.move_identity_to_known_alias_guarded(
+                &from,
+                &to,
+                &[1; 32],
+                move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
+            ));
+            assert!(futures::poll!(helper.as_mut()).is_pending());
+            if retire_in_lock_wait {
+                valid.store(false, Ordering::SeqCst);
+            }
+            drop(held);
+            let outcome = helper.await;
+            if retire_in_lock_wait {
+                assert_eq!(outcome, GuardedIdentityMove::NotApplied);
+                assert_eq!(
+                    cache.try_get_identity(&from).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert_eq!(
+                    cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert!(
+                    cache
+                        .identity_continuity
+                        .unchanged_for(epoch, ["12025550173", "100000000000273"])
+                );
+            } else {
+                assert_eq!(outcome, GuardedIdentityMove::Moved);
+                assert_eq!(cache.try_get_identity(&from), Some(None));
+                assert_eq!(
+                    cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert!(
+                    cache
+                        .identity_continuity
+                        .unchanged_primary_for(epoch, ["12025550173", "100000000000273"])
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_fallback_identity_move_discards_on_conflicting_current_destination() {
+        let cache = SignalStoreCache::new();
+        let from = ProtocolAddress::new("12025550176@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000276@lid", 0.into());
+        cache.put_identity(&from, &[1; 32]).await;
+        cache.put_identity(&to, &[2; 32]).await;
+        // The caller read no destination, but the live cached destination
+        // conflicts now. The helper must discard, not migrate over it.
+        let outcome = cache
+            .move_identity_guarded(&from, &to, &[1; 32], None, || Some(()))
+            .await;
+        assert_eq!(outcome, GuardedIdentityMove::Discarded);
+        assert_eq!(
+            cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+            &[2; 32]
+        );
+        assert_eq!(cache.try_get_identity(&from), Some(None));
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_rechecks_validity_after_lock_wait() {
+        use std::sync::atomic::AtomicBool;
+        for retire_in_lock_wait in [true, false] {
+            let cache = SignalStoreCache::new();
+            let backend = crate::store::in_memory::InMemoryBackend::new();
+            let from = ProtocolAddress::new("12025550174@s.whatsapp.net", 0.into());
+            let to = ProtocolAddress::new("100000000000274@lid", 0.into());
+            cache.put_session(&from, SessionRecord::new_fresh()).await;
+            let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+            let record = record.expect("seeded donor session");
+            let held = cache.sessions.lock().await;
+            let valid = Arc::new(AtomicBool::new(true));
+            let valid_in_helper = valid.clone();
+            let mut helper = Box::pin(cache.move_checked_out_session_guarded(
+                &from,
+                &to,
+                record,
+                checkout,
+                move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
+            ));
+            assert!(
+                futures::poll!(helper.as_mut()).is_pending(),
+                "helper must wait on the held sessions lock"
+            );
+            if retire_in_lock_wait {
+                valid.store(false, Ordering::SeqCst);
+            }
+            drop(held);
+            let applied = helper.await;
+            if retire_in_lock_wait {
+                assert!(!applied);
+                let (donor, donor_checkout) =
+                    cache.checkout_session(&from, &backend).await.unwrap();
+                assert!(donor.is_some(), "donor checkout restored for later use");
+                let (destination, destination_checkout) =
+                    cache.checkout_session(&to, &backend).await.unwrap();
+                assert!(destination.is_none(), "no destination session written");
+                cache.cancel_session_checkout(&to, destination_checkout);
+                if let Some(donor) = donor {
+                    cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
+                }
+            } else {
+                assert!(applied);
+                let (destination, destination_checkout) =
+                    cache.checkout_session(&to, &backend).await.unwrap();
+                assert!(destination.is_some(), "session moved to destination");
+                cache.cancel_session_checkout(&to, destination_checkout);
+                let (donor, donor_checkout) =
+                    cache.checkout_session(&from, &backend).await.unwrap();
+                assert!(donor.is_none(), "donor session moved away");
+                cache.cancel_session_checkout(&from, donor_checkout);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_restores_checkout_when_future_dropped_in_lock_wait() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let from = ProtocolAddress::new("12025550175@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000275@lid", 0.into());
+        cache.put_session(&from, SessionRecord::new_fresh()).await;
+        let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        let record = record.expect("seeded donor session");
+        let held = cache.sessions.lock().await;
+        let mut helper =
+            Box::pin(
+                cache.move_checked_out_session_guarded(&from, &to, record, checkout, || Some(())),
+            );
+        assert!(futures::poll!(helper.as_mut()).is_pending());
+        drop(helper);
+        drop(held);
+        let (donor, donor_checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        assert!(
+            donor.is_some(),
+            "dropped helper must restore the donor checkout, not strand it"
+        );
+        let (destination, destination_checkout) =
+            cache.checkout_session(&to, &backend).await.unwrap();
+        assert!(destination.is_none());
+        cache.cancel_session_checkout(&to, destination_checkout);
+        if let Some(donor) = donor {
+            cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_restores_checkout_when_future_dropped_unpolled() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let from = ProtocolAddress::new("12025550177@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000277@lid", 0.into());
+        cache.put_session(&from, SessionRecord::new_fresh()).await;
+        let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        let record = record.expect("seeded donor session");
+        // Never polled: the restore guard must already own the record.
+        drop(cache.move_checked_out_session_guarded(&from, &to, record, checkout, || Some(())));
+        let (donor, donor_checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        assert!(
+            donor.is_some(),
+            "unpolled drop must restore the donor checkout, not strand it"
+        );
+        let (destination, destination_checkout) =
+            cache.checkout_session(&to, &backend).await.unwrap();
+        assert!(destination.is_none());
+        cache.cancel_session_checkout(&to, destination_checkout);
+        if let Some(donor) = donor {
+            cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
         }
     }
 

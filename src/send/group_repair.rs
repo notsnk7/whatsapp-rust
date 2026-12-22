@@ -71,6 +71,15 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     pub(crate) message_secret: Option<[u8; 32]>,
     pub(crate) addressing_mode: AddressingMode,
+    /// The sending chain this stanza distributed, when it
+    /// distributed at all. A rollback that pends its cold cleanup
+    /// stamps the debt with it, so the retry can tell this chain's
+    /// stale marks from a successor chain's legitimate ones.
+    pub(crate) chain: Option<wacore::send::SenderChainIdentity>,
+    /// Owed-cleanup pend sequence at send time: this stanza's ack
+    /// settles debt pended before it was sent, never a forget
+    /// requested after.
+    pub(crate) pending_seq: u64,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -349,6 +358,37 @@ impl Client {
         refresh.lock().await.unwrap_or(false)
     }
 
+    /// Member users the sent fan-out proves were already in the group, under
+    /// either namespace. Addressed devices are wire-normalized, so a roster
+    /// that still carries the counterpart namespace would read the member as
+    /// departed and drop its new companions from the repair. Counterparts
+    /// join only through a reciprocal mapping, so a genuinely new member
+    /// gains no match from somebody else's alias.
+    async fn addressed_member_users(
+        &self,
+        devices: &[Jid],
+        mode: AddressingMode,
+    ) -> std::collections::HashSet<Jid> {
+        let mut users: std::collections::HashSet<Jid> =
+            devices.iter().map(Jid::to_non_ad).collect();
+        let addressed_users: Vec<wacore_binary::CompactString> =
+            users.iter().map(|user| user.user.clone()).collect();
+        for user in addressed_users {
+            let counterpart = match mode {
+                AddressingMode::Lid => self
+                    .lid_pn_cache
+                    .reciprocal_phone_number(&user)
+                    .await
+                    .map(Jid::pn),
+                AddressingMode::Pn => self.lid_pn_cache.reciprocal_lid(&user).await.map(Jid::lid),
+            };
+            if let Some(counterpart) = counterpart {
+                users.insert(counterpart.to_non_ad());
+            }
+        }
+        users
+    }
+
     pub(crate) async fn repair_group_message(
         self: &Arc<Self>,
         group: &Jid,
@@ -375,9 +415,8 @@ impl Client {
         // sent, but the resolve must keep the refreshed LID→PN maps: a bare
         // GroupRoutingInfo has an empty map, so LID members would be queried by raw
         // LID and PN-keyed answers could not convert back, emptying the delta.
-        let users: std::collections::HashSet<_> =
-            addressed.devices().iter().map(Jid::to_non_ad).collect();
         let mode = sent.addressing_mode;
+        let users = self.addressed_member_users(addressed.devices(), mode).await;
         let own = match mode {
             AddressingMode::Lid => snapshot
                 .lid
@@ -400,7 +439,7 @@ impl Client {
         let fresh = self
             .resolve_group_devices_uncached(&old_group, own, Freshness::CachePreferred)
             .await?;
-        let delta = group_delta(addressed.devices(), &fresh);
+        let delta = group_delta(addressed.devices(), fresh.devices());
         if delta.is_empty() {
             return Ok(());
         }
@@ -598,6 +637,8 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
+            chain: None,
+            pending_seq: 0,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
@@ -726,6 +767,79 @@ mod tests {
         assert!(current.unchanged_for(&client, "15550000002").await);
         client.lid_pn_cache.add(&original).await;
         assert!(!sent.unchanged_for(&client, "15550000001").await);
+    }
+
+    #[tokio::test]
+    async fn addressed_member_users_add_reciprocal_counterparts_in_both_modes() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                "100000000000001",
+                "15550000001",
+                LearningSource::Usync,
+            ))
+            .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                "100000000000002",
+                "15550000002",
+                LearningSource::Usync,
+            ))
+            .await;
+        // Remap pn2 to a newer LID. The lid2 reverse row stays behind and
+        // must not resurrect pn2 as lid2's counterpart.
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                "100000000000003",
+                "15550000002",
+                LearningSource::Usync,
+            ))
+            .await;
+
+        let lid_addressed = wacore::send::ResolvedGroupDevices::new(vec![
+            Jid::lid("100000000000001").with_device(0),
+            Jid::lid("100000000000002").with_device(0),
+            Jid::lid("100000000000003").with_device(0),
+        ]);
+        let lid_users = client
+            .addressed_member_users(lid_addressed.devices(), AddressingMode::Lid)
+            .await;
+        let lid_user_strings: Vec<&str> = lid_users.iter().map(|user| user.user.as_str()).collect();
+        assert!(
+            lid_user_strings.contains(&"15550000001"),
+            "reciprocal PN counterpart joins: {lid_user_strings:?}"
+        );
+        assert!(
+            lid_user_strings.contains(&"15550000002"),
+            "pn2 joins through its current reciprocal lid: {lid_user_strings:?}"
+        );
+        assert!(
+            !lid_user_strings.contains(&"15550000009"),
+            "unaddressed users stay out: {lid_user_strings:?}"
+        );
+
+        let pn_addressed = wacore::send::ResolvedGroupDevices::new(vec![
+            Jid::pn("15550000001").with_device(0),
+            Jid::pn("15550000002").with_device(0),
+        ]);
+        let pn_users = client
+            .addressed_member_users(pn_addressed.devices(), AddressingMode::Pn)
+            .await;
+        let pn_user_strings: Vec<&str> = pn_users.iter().map(|user| user.user.as_str()).collect();
+        assert!(pn_user_strings.contains(&"100000000000001"));
+        assert!(
+            pn_user_strings.contains(&"100000000000003"),
+            "pn2's reciprocal lid is the remapped one: {pn_user_strings:?}"
+        );
+        assert!(
+            !pn_user_strings.contains(&"100000000000002"),
+            "stale lid2 must not join through pn2: {pn_user_strings:?}"
+        );
     }
 
     #[tokio::test]
@@ -904,7 +1018,7 @@ mod tests {
                 None
             };
             let repair =
-                client.repair_group_message(&group, "CONTINUITY", sent, None, generation, None);
+                client.repair_group_message(&group, "CONTINUITY", *sent, None, generation, None);
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

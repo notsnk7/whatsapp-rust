@@ -129,6 +129,14 @@ pub struct EncryptResult {
 pub(crate) struct EncryptAttempt {
     pub result: EncryptResult,
     pub first_error: Option<Box<DeviceEncryptionError>>,
+    /// Whether `first_error` was recorded against a primary device, or
+    /// against a batch or chunk holding one.
+    pub first_error_is_primary: bool,
+    /// The first failure recorded against a primary, when it is not
+    /// `first_error` itself. The group primary gate attaches this error
+    /// to a primary shortfall, because the first failure in fan-out order
+    /// can belong to a companion that was simply encrypted first.
+    pub primary_first_error: Option<Box<DeviceEncryptionError>>,
     /// Devices the encrypt fan-out itself dropped, excluding the ones already
     /// accounted for during session setup. See [`unkeyed_at_encrypt`].
     pub unkeyed_at_encrypt: u64,
@@ -168,6 +176,45 @@ pub struct EncryptForDevicesRaw {
 struct RawEncryptAttempt {
     result: EncryptForDevicesRaw,
     first_error: Option<Box<DeviceEncryptionError>>,
+    /// See [`EncryptAttempt::first_error_is_primary`].
+    first_error_is_primary: bool,
+    /// See [`EncryptAttempt::primary_first_error`].
+    primary_first_error: Option<Box<DeviceEncryptionError>>,
+}
+
+/// The failures a fan-out recorded, in encounter order, split by audience.
+/// `first` is the first failure overall and keeps feeding the paths that
+/// asked for it before the primary split existed. `primary` holds the
+/// first failure recorded against a primary when that failure is not
+/// `first` itself. A named primary rejection can fill `primary` before
+/// `first` exists, and then it stays the primary failure even if `first`
+/// later turns out to belong to a primary. Holding both costs at most
+/// one extra boxed error, and only on a send that already failed a device.
+#[derive(Default)]
+struct RecordedErrors {
+    first: Option<Box<DeviceEncryptionError>>,
+    first_is_primary: bool,
+    primary: Option<Box<DeviceEncryptionError>>,
+}
+
+impl RecordedErrors {
+    fn record(&mut self, error: Box<DeviceEncryptionError>, is_primary: bool) {
+        if self.first.is_none() {
+            self.first_is_primary = is_primary;
+            self.first = Some(error);
+        } else if is_primary && !self.first_is_primary && self.primary.is_none() {
+            self.primary = Some(error);
+        }
+    }
+
+    /// Fill the primary slot without touching the shared first error. Used
+    /// for a named primary rejection recorded before any secondary error
+    /// exists. Later primary recording keeps the value already here.
+    fn record_primary(&mut self, error: Box<DeviceEncryptionError>) {
+        if self.primary.is_none() {
+            self.primary = Some(error);
+        }
+    }
 }
 
 #[derive(thiserror::Error)]
@@ -405,21 +452,13 @@ where
     }
 }
 
-/// Encrypt padded plaintext for each device JID, producing participant `<to>` nodes.
-///
-/// Encrypt the plaintext for one device's Signal session. Shared by the
-/// single-device fast path and the parallel fan-out so both behave identically.
 async fn encrypt_one_device(
     plaintext: &[u8],
     addr: &ProtocolAddress,
     session_store: &mut dyn crate::libsignal::protocol::SessionStore,
     identity_store: &mut dyn crate::libsignal::protocol::IdentityKeyStore,
-    device_jid: Jid,
     crypto_provider: Option<std::sync::Arc<dyn crate::libsignal::crypto::SymmetricCryptoProvider>>,
-) -> (
-    Jid,
-    Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
-) {
+) -> Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>> {
     let encrypted = if let Some(provider) = crypto_provider {
         crate::libsignal::protocol::message_encrypt_serialized_with_provider(
             &*provider,
@@ -437,49 +476,35 @@ async fn encrypt_one_device(
             identity_store,
         )
         .await
-    };
-    match encrypted {
-        Ok(encrypted_payload) => {
-            let (enc_type, is_prekey) = match encrypted_payload.message_type() {
-                crate::libsignal::protocol::CiphertextMessageType::Whisper => {
-                    (stanza::ENC_TYPE_MSG, false)
-                }
-                crate::libsignal::protocol::CiphertextMessageType::PreKey => {
-                    (stanza::ENC_TYPE_PKMSG, true)
-                }
-                _ => return (device_jid, Ok(None)),
-            };
-            (
-                device_jid,
-                Ok(Some(EncryptOneResult {
-                    enc_type,
-                    is_prekey,
-                    pq_session: crate::types::jid::is_pq_session_address(addr),
-                    ciphertext: encrypted_payload.into_serialized(),
-                })),
-            )
-        }
-        Err(error) => (
-            device_jid,
-            Err(Box::new(DeviceEncryptionError::Encrypt {
-                address: addr.to_string(),
-                source: error,
-            })),
-        ),
     }
+    .map_err(|source| {
+        Box::new(DeviceEncryptionError::Encrypt {
+            address: addr.to_string(),
+            source,
+        })
+    })?;
+    let (enc_type, is_prekey) = match encrypted.message_type() {
+        crate::libsignal::protocol::CiphertextMessageType::Whisper => (stanza::ENC_TYPE_MSG, false),
+        crate::libsignal::protocol::CiphertextMessageType::PreKey => (stanza::ENC_TYPE_PKMSG, true),
+        _ => return Ok(None),
+    };
+    Ok(Some(EncryptOneResult {
+        enc_type,
+        is_prekey,
+        pq_session: crate::types::jid::is_pq_session_address(addr),
+        ciphertext: encrypted.into_serialized(),
+    }))
 }
 
 /// Append one encrypt result to the raw fan-out output: an [`EncryptedDevice`]
 /// on success, a logged skip on failure. Node-agnostic so both the message
 /// `<to>` map and the voip offer share it.
 fn push_raw_result(
-    (device_jid, res): (
-        Jid,
-        Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
-    ),
+    device_jid: &Jid,
+    res: Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
     devices: &mut Vec<EncryptedDevice>,
     includes_prekey_message: &mut bool,
-    first_error: &mut Option<Box<DeviceEncryptionError>>,
+    recorded: &mut RecordedErrors,
     already_counted: &[Jid],
     unkeyed_at_encrypt: &mut u64,
 ) {
@@ -487,7 +512,7 @@ fn push_raw_result(
         Ok(Some(one)) => {
             *includes_prekey_message |= one.is_prekey;
             devices.push(EncryptedDevice {
-                device_jid,
+                device_jid: device_jid.clone(),
                 enc_type: one.enc_type,
                 is_prekey: one.is_prekey,
                 pq_session: one.pq_session,
@@ -500,12 +525,10 @@ fn push_raw_result(
             // A device session setup already gave up on was counted there;
             // counting it again here would report one drop as two. The list is
             // empty on every send that keyed everyone, so this is a no-op scan.
-            if !already_counted.contains(&device_jid) {
+            if !already_counted.contains(device_jid) {
                 *unkeyed_at_encrypt += 1;
             }
-            if first_error.is_none() {
-                *first_error = Some(error);
-            }
+            recorded.record(error, device_jid.device == 0);
         }
     }
 }
@@ -670,7 +693,10 @@ pub async fn encrypt_for_devices_into(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        match signal_addresses {
+            Some(addresses) => SessionSignalAddressing::Parallel(addresses),
+            None => SessionSignalAddressing::Lookup,
+        },
         crate::client::context::SessionLockGuard::none(),
         pq_fanout,
     )
@@ -678,6 +704,7 @@ pub async fn encrypt_for_devices_into(
     let RawEncryptAttempt {
         result: raw,
         first_error,
+        ..
     } = encrypt_for_devices_with_sessions_raw_detailed(
         runtime,
         stores,
@@ -760,7 +787,9 @@ pub struct SessionPlan {
     /// device that merely lacked a bundle or failed session setup, refreshing
     /// unrelated users for no reason.
     pub rejected_devices: Vec<Jid>,
-    first_error: Option<Box<DeviceEncryptionError>>,
+    /// Failures recorded during session setup, split by audience. See
+    /// [`RecordedErrors`].
+    recorded: RecordedErrors,
     /// Devices this plan already gave up on, and already counted. The encrypt
     /// fan-out skips them when tallying its own drops, so one dropped device is
     /// never reported as both a session-setup drop and an encrypt drop.
@@ -787,7 +816,7 @@ impl SessionPlan {
             device_fingerprint: 0,
             had_unregistered_device: false,
             rejected_devices: Vec::new(),
-            first_error: None,
+            recorded: RecordedErrors::default(),
             unkeyed_devices: Vec::new(),
         }
     }
@@ -896,6 +925,28 @@ pub async fn ensure_sessions_for_devices(
     ensure_sessions_for_devices_resolved(runtime, stores, resolver, devices, None).await
 }
 
+/// How session planning obtains each device's Signal address.
+///
+/// - `Lookup`: resolve per device, as before.
+/// - `Parallel`: the caller resolved every device (`slice[i]` is what
+///   `devices[i]` encrypts under, itself when no upgrade applies), so no
+///   mapping is looked up. A slice not parallel to `devices` degrades to
+///   `Lookup` inside planning, where resolving per device is always correct.
+/// - `Frozen`: sparse `(wire device, frozen Signal address)` overrides,
+///   sorted by the canonical device key of the wire device. A listed device
+///   is bound to its frozen address end to end — session probe, cold bundle
+///   fetch, account check and installation all name the frozen address, and
+///   a session stored under the wire device is never substituted, because
+///   the wire identity may have been remapped to another account since the
+///   pair was verified. Every other device resolves per device exactly as
+///   `Lookup` does, so one device without a frozen entry never discards
+///   another device's.
+pub(crate) enum SessionSignalAddressing<'a> {
+    Lookup,
+    Parallel(&'a [Jid]),
+    Frozen(&'a [(Jid, Jid)]),
+}
+
 /// [`ensure_sessions_for_devices`] for a caller that already resolved each
 /// device's Signal address: `signal_addresses[i]` is what `devices[i]`
 /// encrypts under (the device itself when no LID upgrade applies), so no
@@ -912,7 +963,10 @@ pub async fn ensure_sessions_for_devices_resolved(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        match signal_addresses {
+            Some(addresses) => SessionSignalAddressing::Parallel(addresses),
+            None => SessionSignalAddressing::Lookup,
+        },
         crate::client::context::SessionLockGuard::none(),
     )
     .await
@@ -924,7 +978,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-    signal_addresses: Option<&[Jid]>,
+    signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<SessionPlan, SessionSetupError> {
     ensure_sessions_for_devices_scoped(
@@ -932,7 +986,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        signal_addressing,
         session_guard,
         false,
     )
@@ -949,15 +1003,29 @@ async fn ensure_sessions_for_devices_scoped(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-    signal_addresses: Option<&[Jid]>,
+    signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
     pq_fanout: bool,
 ) -> Result<SessionPlan, SessionSetupError> {
-    // A list that is not parallel to `devices` cannot be indexed by device;
-    // resolving per device is always correct, so that is the fallback in
-    // every build rather than a debug-only assertion that would make a
+    // A parallel list that is not parallel to `devices` cannot be indexed by
+    // device; resolving per device is always correct, so that is the fallback
+    // in every build rather than a debug-only assertion that would make a
     // malformed caller panic in tests and silently degrade in release.
-    let signal_addresses = signal_addresses.filter(|addrs| addrs.len() == devices.len());
+    let signal_addressing = match signal_addressing {
+        SessionSignalAddressing::Parallel(addresses) if addresses.len() == devices.len() => {
+            SessionSignalAddressing::Parallel(addresses)
+        }
+        SessionSignalAddressing::Frozen(pairs) => SessionSignalAddressing::Frozen(pairs),
+        _ => SessionSignalAddressing::Lookup,
+    };
+    // The frozen address for a wire device, when this fan-out froze one.
+    // A binary search over the sparse slice, paid only in `Frozen` mode.
+    let frozen_for = |device: &Jid| match signal_addressing {
+        SessionSignalAddressing::Frozen(pairs) => {
+            resolved_devices::frozen_signal_for_pairs(pairs, device)
+        }
+        _ => None,
+    };
     // Per-device LID upgrade map: encryption_overrides[i] mirrors devices[i].
     // None = use devices[i] as-is; Some(jid) = use this LID-upgraded version.
     // The Vec replaces a HashMap<&Jid, Jid> that paid hash + alloc per insert
@@ -972,7 +1040,7 @@ async fn ensure_sessions_for_devices_scoped(
     let mut rejected_devices: Vec<Jid> = Vec::new();
     // Stays unallocated unless a device is actually dropped.
     let mut unkeyed_devices: Vec<Jid> = Vec::new();
-    let mut first_error = None;
+    let mut recorded = RecordedErrors::default();
 
     // Resolve every device's LID upgrade up front: the prefetch below and the
     // probe loop both index by device, and resolving twice would pay the
@@ -981,16 +1049,26 @@ async fn ensure_sessions_for_devices_scoped(
     // upgrade", the same answer the lookup gives.
     let mut lid_upgrades = SmallVec::<[Option<Cow<'_, Jid>>; 1]>::with_capacity(devices.len());
     for (idx, device_jid) in devices.iter().enumerate() {
-        lid_upgrades.push(match signal_addresses {
-            Some(addrs) => {
-                let addr = &addrs[idx];
-                (addr != device_jid).then_some(Cow::Borrowed(addr))
+        // A frozen entry wins with no lookup. Every other device, frozen
+        // slice or not, keeps the per-device lookup: in `Parallel` mode the
+        // caller already resolved it (itself means no upgrade), and in
+        // `Lookup` and uncovered `Frozen` cases a PN device upgrades through
+        // the current mapping.
+        let frozen = frozen_for(device_jid);
+        lid_upgrades.push(if let Some(addr) = frozen {
+            Some(Cow::Borrowed(addr))
+        } else {
+            match signal_addressing {
+                SessionSignalAddressing::Parallel(addrs) => {
+                    let addr = &addrs[idx];
+                    (addr != device_jid).then_some(Cow::Borrowed(addr))
+                }
+                _ if device_jid.is_pn() => resolver
+                    .get_lid_for_phone(&device_jid.user)
+                    .await
+                    .map(|lid_user| Cow::Owned(Jid::lid_device(lid_user, device_jid.device))),
+                _ => None,
             }
-            None if device_jid.is_pn() => resolver
-                .get_lid_for_phone(&device_jid.user)
-                .await
-                .map(|lid_user| Cow::Owned(Jid::lid_device(lid_user, device_jid.device))),
-            None => None,
         });
     }
 
@@ -1079,14 +1157,22 @@ async fn ensure_sessions_for_devices_scoped(
             continue;
         }
 
-        if has_session_or_report(stores.session_store, &candidates[idx], resolver, devices).await? {
+        // A frozen device never falls back to a session stored under its
+        // wire address: that session may belong to the account the wire
+        // identity was remapped to after verification.
+        if frozen_for(device_jid).is_none()
+            && has_session_or_report(stores.session_store, &candidates[idx], resolver, devices)
+                .await?
+        {
             effective_addresses.push(candidates[idx].clone());
             continue;
         }
 
-        // No session found - need to fetch prekeys and create session.
-        // Keep device_jid for prekey fetch (server returns bundles keyed by this),
-        // but normalize to LID for the actual session creation.
+        // No session found - need to fetch prekeys and create session. The
+        // fetch names the frozen address for a frozen device (below), so the
+        // bundle the server returns is that account's by construction; other
+        // devices fetch by their wire JID and normalize to LID for session
+        // creation.
         if let (Some(lid_jid), Some(lid_addr_idx)) = (
             lid_upgrades[idx].clone().map(Cow::into_owned),
             lid_addr_of[idx],
@@ -1112,9 +1198,16 @@ async fn ensure_sessions_for_devices_scoped(
         // Materialize the Jid slice for the resolver call. fetch_prekeys
         // wants &[Jid]; same per-device clone count as the previous Vec
         // model, just sourced from the indices.
+        // Fetch identities, parallel to `indices_needing_prekeys`: the frozen
+        // address where one is frozen, the wire device otherwise. Naming the
+        // wire PN for a frozen device would let a post-verification remap
+        // hand back another account's bundle to install under the frozen
+        // address; naming the frozen address binds the fetched key material,
+        // its account check and its installation to the verified account.
+        // The wire device stays the reported identity for drops/rejections.
         let jids_for_fetch: Vec<Jid> = indices_needing_prekeys
             .iter()
-            .map(|&i| devices[i].clone())
+            .map(|&i| frozen_for(&devices[i]).unwrap_or(&devices[i]).clone())
             .collect();
         // Devices whose drop the fetch already counted, so the per-device
         // branch below does not report one drop twice: a rejection *is* the
@@ -1129,74 +1222,123 @@ async fn ensure_sessions_for_devices_scoped(
         // A per-device rejection is the better-informed case: the server names
         // the device in its own `<user>`, so it sets the same flag without
         // condemning the rest of the batch.
-        let mut prekey_bundles = match resolver
-            .fetch_prekeys_for_identity_check(&jids_for_fetch)
-            .await
-        {
-            Ok(outcome) => {
-                for device in &outcome.rejected {
-                    resolver.on_unkeyable_devices(UnkeyableDevice::Rejected(device.code), 1);
+        let mut prekey_bundles =
+            match resolver
+                .fetch_prekeys_for_identity_check(&jids_for_fetch)
+                .await
+            {
+                Ok(outcome) => {
+                    for device in &outcome.rejected {
+                        resolver.on_unkeyable_devices(UnkeyableDevice::Rejected(device.code), 1);
+                    }
+                    // A named 406 for a requested primary with no bundle is
+                    // that primary's concrete failure, ahead of the secondary
+                    // session-not-found its encrypt produces. It fills only
+                    // the primary slot, so the shared first error keeps its
+                    // published meaning for DM and the other policies.
+                    if outcome.rejected.iter().any(|device| {
+                        device.code == UNREGISTERED_DEVICE_CODE && device.jid.device == 0
+                    }) {
+                        let rejected: HashSet<&Jid> = outcome
+                            .rejected
+                            .iter()
+                            .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
+                            .map(|device| &device.jid)
+                            .collect();
+                        for jid in &jids_for_fetch {
+                            if jid.device == 0
+                                && rejected.contains(jid)
+                                && !outcome.bundles.contains_key(jid)
+                            {
+                                recorded.record_primary(Box::new(DeviceEncryptionError::Resolver(
+                                    crate::client::context::SendContextError::Server(
+                                        crate::request::ServerErrorCode {
+                                            code: UNREGISTERED_DEVICE_CODE,
+                                            text: String::new(),
+                                            error_type: None,
+                                            backoff: None,
+                                        },
+                                    ),
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                    // Rejections name fetch identities; report the wire
+                    // device, which is what device-list invalidation keys on.
+                    rejected_devices.extend(
+                        outcome
+                            .rejected
+                            .iter()
+                            .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
+                            .map(|device| {
+                                jids_for_fetch
+                                    .iter()
+                                    .position(|fetch| fetch == &device.jid)
+                                    .map_or_else(
+                                        || device.jid.clone(),
+                                        |pos| devices[indices_needing_prekeys[pos]].clone(),
+                                    )
+                            }),
+                    );
+                    if !rejected_devices.is_empty() {
+                        log::debug!(
+                            "prekey fetch rejected {} of {} device(s) by name",
+                            rejected_devices.len(),
+                            jids_for_fetch.len()
+                        );
+                        had_406 = true;
+                    }
+                    server_named = outcome.rejected;
+                    outcome.bundles
                 }
-                rejected_devices.extend(
-                    outcome
-                        .rejected
-                        .iter()
-                        .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
-                        .map(|device| device.jid.clone()),
-                );
-                if !rejected_devices.is_empty() {
+                Err(e)
+                    if e.server_error()
+                        .is_some_and(|server| server.code == UNREGISTERED_DEVICE_CODE) =>
+                {
+                    // No server prekeys for these devices this round; the next send
+                    // re-fetches. Debug, not warn — a batch 406 would otherwise flood the log.
                     log::debug!(
-                        "prekey fetch rejected {} of {} device(s) by name",
-                        rejected_devices.len(),
+                        "Prekey fetch returned 406 for {} device(s); skipping them this round",
                         jids_for_fetch.len()
                     );
                     had_406 = true;
+                    // The refusal answers for the whole batch, so every device in it
+                    // is unkeyable for that reason rather than for an absent bundle.
+                    // Its own reason, not `Rejected`: the batch names nobody, so
+                    // this is an attribution and must not read as a per-device fact.
+                    batch_refused = true;
+                    resolver.on_unkeyable_devices(
+                        UnkeyableDevice::BatchRefused,
+                        jids_for_fetch.len() as u64,
+                    );
+                    // Best-effort callers still skip these devices, while a required
+                    // distribution can surface the typed server failure without
+                    // reconstructing it or reducing the source chain to a string.
+                    recorded.record(
+                        Box::new(DeviceEncryptionError::Resolver(e)),
+                        jids_for_fetch.iter().any(|jid| jid.device == 0),
+                    );
+                    std::collections::HashMap::new()
                 }
-                server_named = outcome.rejected;
-                outcome.bundles
-            }
-            Err(e)
-                if e.server_error()
-                    .is_some_and(|server| server.code == UNREGISTERED_DEVICE_CODE) =>
-            {
-                // No server prekeys for these devices this round; the next send
-                // re-fetches. Debug, not warn — a batch 406 would otherwise flood the log.
-                log::debug!(
-                    "Prekey fetch returned 406 for {} device(s); skipping them this round",
-                    jids_for_fetch.len()
-                );
-                had_406 = true;
-                // The refusal answers for the whole batch, so every device in it
-                // is unkeyable for that reason rather than for an absent bundle.
-                // Its own reason, not `Rejected`: the batch names nobody, so
-                // this is an attribution and must not read as a per-device fact.
-                batch_refused = true;
-                resolver.on_unkeyable_devices(
-                    UnkeyableDevice::BatchRefused,
-                    jids_for_fetch.len() as u64,
-                );
-                // Best-effort callers still skip these devices, while a required
-                // distribution can surface the typed server failure without
-                // reconstructing it or reducing the source chain to a string.
-                first_error = Some(Box::new(DeviceEncryptionError::Resolver(e)));
-                std::collections::HashMap::new()
-            }
-            Err(e) => {
-                // A timeout, a transport failure or a 429/5xx leaves the same
-                // devices unkeyed as a refusal does, and a best-effort group
-                // send swallows this error and distributes to nobody. Counting
-                // only the refusal would make the signal go quiet during the
-                // outage that needs it loudest.
-                resolver.on_unkeyable_devices(
-                    UnkeyableDevice::FetchFailed,
-                    jids_for_fetch.len() as u64,
-                );
-                return Err(e.into());
-            }
-        };
+                Err(e) => {
+                    // A timeout, a transport failure or a 429/5xx leaves the same
+                    // devices unkeyed as a refusal does, and a best-effort group
+                    // send swallows this error and distributes to nobody. Counting
+                    // only the refusal would make the signal go quiet during the
+                    // outage that needs it loudest.
+                    resolver.on_unkeyable_devices(
+                        UnkeyableDevice::FetchFailed,
+                        jids_for_fetch.len() as u64,
+                    );
+                    return Err(e.into());
+                }
+            };
 
         // Account locks owned by the host cover this recheck and every spawned
         // installation. A bundle authenticated before a rotation is discarded.
+        // `jid` is the fetch identity, so a frozen device's bundle is checked
+        // against the frozen account, never the wire identity.
         for jid in &jids_for_fetch {
             if let Some(bundle) = prekey_bundles.get(jid)
                 && let Err(error) = resolver.validate_prekey_account_identity(jid, bundle).await
@@ -1229,19 +1371,21 @@ async fn ensure_sessions_for_devices_scoped(
             let chunk_end = (chunk_idx + 1) * total / num_chunks;
             // The 'static task can't borrow devices/encryption_overrides.
             // `encryption_jid` is `None` when the device keys under its own
-            // address, so the common case clones one `Jid`, not two.
-            let jobs: Vec<(Jid, Option<Jid>, bool)> = (chunk_start..chunk_end)
+            // address. A job carries both identities when they differ: the
+            // fetch identity keys the bundle map, the wire device is what a
+            // drop reports; when they are the same JID only one clone rides.
+            let jobs: Vec<(Jid, Option<Jid>, Option<Jid>, bool)> = (chunk_start..chunk_end)
                 .map(|spawn_idx| {
                     let idx = indices_needing_prekeys[spawn_idx];
-                    let lookup_jid = devices[idx].clone();
+                    let lookup_jid = jids_for_fetch[spawn_idx].clone();
+                    let wire_jid = (devices[idx] != lookup_jid).then(|| devices[idx].clone());
                     let encryption_jid =
                         encryption_override_at(&encryption_overrides, idx).cloned();
                     let counted_at_fetch =
                         batch_refused || server_named.iter().any(|device| device.jid == lookup_jid);
-                    (lookup_jid, encryption_jid, counted_at_fetch)
+                    (lookup_jid, wire_jid, encryption_jid, counted_at_fetch)
                 })
                 .collect();
-            let chunk_len = jobs.len();
             let bundles = prekey_bundles.clone();
             let mut session_store = stores.session_store.clone_box();
             let mut identity_store = stores.identity_store.clone_box();
@@ -1252,7 +1396,7 @@ async fn ensure_sessions_for_devices_scoped(
                 let mut addr = crate::types::jid::make_reusable_protocol_address();
                 let mut rng = rand::make_rng::<rand::rngs::StdRng>();
                 let mut out = Vec::with_capacity(jobs.len());
-                for (lookup_jid, encryption_jid, counted_at_fetch) in jobs {
+                for (lookup_jid, wire_jid, encryption_jid, counted_at_fetch) in jobs {
                     encryption_jid
                         .as_ref()
                         .unwrap_or(&lookup_jid)
@@ -1266,7 +1410,7 @@ async fn ensure_sessions_for_devices_scoped(
                             addr
                         );
                         out.push(SessionOutcome::Dropped {
-                            jid: lookup_jid,
+                            jid: wire_jid.unwrap_or(lookup_jid),
                             reason: (!counted_at_fetch).then_some(UnkeyableDevice::NoBundle),
                             error: None,
                         });
@@ -1305,7 +1449,7 @@ async fn ensure_sessions_for_devices_scoped(
                                     .then(|| (encryption_jid.unwrap_or(lookup_jid), change)),
                             ),
                             Err(error) => SessionOutcome::Dropped {
-                                jid: lookup_jid,
+                                jid: wire_jid.unwrap_or(lookup_jid),
                                 reason: Some(UnkeyableDevice::SessionSetup),
                                 error: Some(Box::new(DeviceEncryptionError::SessionSetup {
                                     address: addr.to_string(),
@@ -1317,9 +1461,9 @@ async fn ensure_sessions_for_devices_scoped(
                 }
                 out
             });
-            in_flight.push(async move { (chunk_len, task.await) });
+            in_flight.push(async move { (chunk_start, chunk_end, task.await) });
         }
-        while let Some((chunk_len, spawn_result)) = in_flight.next().await {
+        while let Some((chunk_start, chunk_end, spawn_result)) = in_flight.next().await {
             let outcomes = match spawn_result {
                 Ok(outcomes) => outcomes,
                 Err(_) => {
@@ -1327,12 +1471,17 @@ async fn ensure_sessions_for_devices_scoped(
                     // drops cannot join `unkeyed_devices` — and must not be
                     // counted here either, or the encrypt fan-out (which will
                     // fail for the same devices) would count them a second time.
+                    let chunk_len = chunk_end - chunk_start;
                     log::warn!(
                         "Session-establishment task did not deliver a result; skipping {chunk_len} device(s)."
                     );
-                    if first_error.is_none() {
-                        first_error = Some(Box::new(DeviceEncryptionError::TaskCanceled));
-                    }
+                    let chunk_has_primary = indices_needing_prekeys[chunk_start..chunk_end]
+                        .iter()
+                        .any(|&idx| devices[idx].device == 0);
+                    recorded.record(
+                        Box::new(DeviceEncryptionError::TaskCanceled),
+                        chunk_has_primary,
+                    );
                     continue;
                 }
             };
@@ -1352,14 +1501,13 @@ async fn ensure_sessions_for_devices_scoped(
                         if let Some(reason) = reason {
                             resolver.on_unkeyable_devices(reason, 1);
                         }
+                        let dropped_is_primary = jid.device == 0;
                         unkeyed_devices.push(jid);
                         if let Some(error) = error {
                             log::warn!(
                                 "Group session setup failed for a device, skipping it: {error}"
                             );
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
+                            recorded.record(error, dropped_is_primary);
                         }
                     }
                 }
@@ -1375,7 +1523,7 @@ async fn ensure_sessions_for_devices_scoped(
         device_fingerprint: device_list_fingerprint(devices),
         had_unregistered_device: had_406,
         rejected_devices,
-        first_error,
+        recorded,
         unkeyed_devices,
     })
 }
@@ -1426,6 +1574,8 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
     let RawEncryptAttempt {
         result: raw,
         first_error,
+        first_error_is_primary,
+        primary_first_error,
     } = encrypt_for_devices_with_sessions_raw_detailed(
         runtime,
         stores,
@@ -1465,6 +1615,8 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
             rejected_devices: raw.rejected_devices,
         },
         first_error,
+        first_error_is_primary,
+        primary_first_error,
         unkeyed_at_encrypt,
     }
 }
@@ -1527,7 +1679,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
         device_fingerprint: _,
         had_unregistered_device,
         rejected_devices,
-        mut first_error,
+        mut recorded,
         unkeyed_devices,
     } = plan;
 
@@ -1547,28 +1699,41 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 &addr,
                 &mut *stores.session_store,
                 &mut *stores.identity_store,
-                device.clone(),
                 runtime.crypto_provider(),
             )
             .await;
             push_raw_result(
+                device,
                 res,
                 &mut encrypted,
                 &mut includes_prekey_message,
-                &mut first_error,
+                &mut recorded,
                 &unkeyed_devices,
                 &mut unkeyed_at_encrypt,
             );
         }
     } else {
-        // One task per chunk, not per device: the per-device fan-out allocated a
-        // task + oneshot + two store clones for every recipient. Same parallelism,
-        // spawns bounded by ENCRYPT_FANOUT_CONCURRENCY. Wire order is irrelevant
-        // (phash sorts before hashing on both ends).
-        let plaintext_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(plaintext_to_encrypt);
-
         let total = devices.len();
         let num_chunks = ENCRYPT_FANOUT_CONCURRENCY.min(total);
+        // Only Signal addresses cross the task boundary. The wire JIDs can differ
+        // after a LID upgrade and stay with the caller until each chunk returns.
+        struct EncryptBatch {
+            plaintext: Vec<u8>,
+            addresses: Vec<ProtocolAddress>,
+        }
+        let addresses = if effective_addresses.len() == total {
+            effective_addresses.into_vec()
+        } else {
+            (0..total)
+                .map(|idx| {
+                    encrypt_address_at(&effective_addresses, &encryption_overrides, devices, idx)
+                })
+                .collect()
+        };
+        let batch = std::sync::Arc::new(EncryptBatch {
+            plaintext: plaintext_to_encrypt.to_vec(),
+            addresses,
+        });
 
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
         // Index partitioning gives exactly num_chunks slices (keeps the configured
@@ -1576,48 +1741,26 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
         for chunk_idx in 0..num_chunks {
             let chunk_start = chunk_idx * total / num_chunks;
             let chunk_end = (chunk_idx + 1) * total / num_chunks;
-            // The 'static task can't borrow devices/encryption_overrides.
-            let jobs: Vec<(ProtocolAddress, Jid)> = (chunk_start..chunk_end)
-                .map(|idx| {
-                    (
-                        encrypt_address_at(
-                            &effective_addresses,
-                            &encryption_overrides,
-                            devices,
-                            idx,
-                        ),
-                        devices[idx].clone(),
-                    )
-                })
-                .collect();
-            let plaintext = plaintext_arc.clone();
+            let chunk_devices = &devices[chunk_start..chunk_end];
+            let batch = batch.clone();
             // clone_box shares the Arc-backed backend, so the sequential ratchet
             // advances persist despite one clone serving the whole chunk.
             let mut session_store = stores.session_store.clone_box();
             let crypto_provider = runtime.crypto_provider();
             let mut identity_store = stores.identity_store.clone_box();
 
-            // The chunk's countable size rides along so a chunk that never
-            // delivers reports exactly how many devices it took down with it,
-            // instead of leaving the count to an estimate. Devices session setup
-            // already gave up on are excluded here for the same reason the
-            // per-device branch excludes them: they are counted once, there.
-            let chunk_countable = jobs
-                .iter()
-                .filter(|(_, device_jid)| !unkeyed_devices.contains(device_jid))
-                .count() as u64;
             let task_guard = session_guard.clone();
             let task = spawn_oneshot(runtime, async move {
                 let _session_guard = task_guard;
-                let mut out = Vec::with_capacity(jobs.len());
-                for (addr, device_jid) in jobs {
+                let addresses = &batch.addresses[chunk_start..chunk_end];
+                let mut out = Vec::with_capacity(addresses.len());
+                for addr in addresses {
                     out.push(
                         encrypt_one_device(
-                            &plaintext,
-                            &addr,
+                            &batch.plaintext,
+                            addr,
                             &mut *session_store,
                             &mut *identity_store,
-                            device_jid,
                             crypto_provider.clone(),
                         )
                         .await,
@@ -1625,32 +1768,38 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 }
                 out
             });
-            in_flight.push(async move { (chunk_countable, task.await) });
+            in_flight.push(async move { (chunk_devices, task.await) });
         }
-        while let Some((chunk_countable, spawn_result)) = in_flight.next().await {
+        while let Some((chunk_devices, spawn_result)) = in_flight.next().await {
             match spawn_result {
                 Ok(results) => {
-                    for res in results {
+                    // A failure occupies its slot so later ciphertexts keep their JIDs.
+                    assert_eq!(chunk_devices.len(), results.len());
+                    for (device, res) in chunk_devices.iter().zip(results) {
                         push_raw_result(
+                            device,
                             res,
                             &mut encrypted,
                             &mut includes_prekey_message,
-                            &mut first_error,
+                            &mut recorded,
                             &unkeyed_devices,
                             &mut unkeyed_at_encrypt,
                         );
                     }
                 }
                 Err(_) => {
-                    // A whole chunk drops (not one device); its members stay
-                    // un-warm and are re-targeted next send.
+                    let chunk_countable = chunk_devices
+                        .iter()
+                        .filter(|device| !unkeyed_devices.contains(device))
+                        .count() as u64;
                     log::warn!(
                         "Encrypt chunk did not deliver a result; {chunk_countable} further device(s) skipped this send."
                     );
                     unkeyed_at_encrypt += chunk_countable;
-                    if first_error.is_none() {
-                        first_error = Some(Box::new(DeviceEncryptionError::TaskCanceled));
-                    }
+                    recorded.record(
+                        Box::new(DeviceEncryptionError::TaskCanceled),
+                        chunk_devices.iter().any(|device| device.device == 0),
+                    );
                 }
             }
         }
@@ -1664,7 +1813,9 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
             rejected_devices,
             unkeyed_at_encrypt,
         },
-        first_error,
+        first_error: recorded.first,
+        first_error_is_primary: recorded.first_is_primary,
+        primary_first_error: recorded.primary,
     }
 }
 

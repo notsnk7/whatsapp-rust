@@ -76,6 +76,24 @@ impl Client {
     }
 }
 
+/// Poll one future under the same hook marker the commit path installs.
+#[cfg(test)]
+pub(crate) async fn poll_as_inbound_durability_hook_for_tests<F>(
+    client: &Client,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let previous = INBOUND_HOOK_CLIENT.replace(Some(std::ptr::from_ref(client) as usize));
+        let _restore = scopeguard::guard(previous, |previous| INBOUND_HOOK_CLIENT.set(previous));
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+
 #[derive(Default)]
 struct BatchState {
     entries: Vec<PendingDelivery>,
@@ -126,6 +144,13 @@ impl PendingInboundBatch {
     fn mark_dropped(self) -> Vec<PendingDelivery> {
         if let Some(ticket) = self.commit_ticket {
             ticket.mark_dropped();
+        }
+        for entry in &self.entries {
+            if entry.receipt_pending
+                && let Some(scope) = &entry.receipt
+            {
+                scope.delivery_dropped();
+            }
         }
         self.entries
     }
@@ -919,6 +944,7 @@ impl Client {
                 producer: delivery.origin.map(|origin| origin.stanza),
 
                 index,
+                edit_origin: delivery.item.edit_origin,
                 original,
                 projection,
             };
@@ -932,6 +958,7 @@ impl Client {
                 covered.iter().any(|incoming| {
                     incoming.producer == entry.producer
                         && incoming.index == entry.index
+                        && incoming.edit_origin == entry.edit_origin
                         && incoming.original == entry.original
                         && incoming.projection == entry.projection
                 })
@@ -1051,6 +1078,11 @@ impl Client {
                 && existing.carrier == item.carrier
         }) {
             existing.consumer_claimed |= item.consumer_claimed;
+            if item.receipt_pending
+                && let Some(scope) = &item.receipt
+            {
+                scope.delivery_merged();
+            }
             let ticket = track_commit.then(|| {
                 state
                     .commit_ticket
@@ -1660,6 +1692,16 @@ impl Client {
         }
     }
 
+    // Bind the poll function here so downstream shutdown callers share the
+    // SDK's Signal flush code while keeping the future in the caller's frame.
+    #[inline(never)]
+    fn inbound_drain(self: &Arc<Self>) -> InboundWork<impl Future<Output = bool> + '_> {
+        InboundWork {
+            work: self.flush_inbound_commits_under_permit(false, None, None),
+            poll: Future::poll,
+        }
+    }
+
     /// [`flush_inbound_commits_under_permit`](Self::flush_inbound_commits_under_permit)
     /// with a deadline, for pre-close receipt gating: a stalled permit holder
     /// or a hung hook must not wedge disconnect/reconnect. On timeout (or a
@@ -1670,13 +1712,13 @@ impl Client {
         self: &Arc<Self>,
         limit: std::time::Duration,
     ) -> DrainOutcome {
-        match wacore::runtime::timeout(
-            &*self.runtime,
-            limit,
-            self.flush_inbound_commits_under_permit(false, None, None),
-        )
-        .await
-        {
+        let outcome = {
+            let InboundWork { work, poll } = self.inbound_drain();
+            let mut work = std::pin::pin!(work);
+            let drain = std::future::poll_fn(move |cx| poll(work.as_mut(), cx));
+            wacore::runtime::timeout(&*self.runtime, limit, drain).await
+        };
+        match outcome {
             Ok(true) => DrainOutcome::Completed,
             Ok(false) => DrainOutcome::Failed,
             Err(_) => {
@@ -1967,14 +2009,17 @@ impl Client {
         // acked from `arrived`; only what the hook and the consumer see is
         // reduced to one copy.
         let arrived = items.clone();
+        let journal = self.inbound_journal_enabled();
+        let dispatch_gate = self.dispatch_gate_enabled();
         // A later part of a producer can share a completed payload fingerprint.
         // Keep its original occurrence until publication, so a failed hook
         // cannot turn its replay into cleanup of the earlier part.
-        let producer_recovery = items.iter().any(|entry| {
-            entry.origin.is_some_and(|origin| {
-                self.hook_publication_from_producer(&entry.info, origin.stanza)
-            })
-        });
+        let producer_recovery = journal
+            && items.iter().any(|entry| {
+                entry.origin.is_some_and(|origin| {
+                    self.hook_publication_from_producer(&entry.info, origin.stanza)
+                })
+            });
         if producer_recovery {
             for entry in items.iter().filter(|entry| !entry.consumer_claimed) {
                 let mut entry = entry.clone();
@@ -1998,7 +2043,7 @@ impl Client {
             items
         };
         let items = match items {
-            PendingDeliveries::Shared(items) if self.dispatch_gate_enabled() => {
+            PendingDeliveries::Shared(items) if dispatch_gate => {
                 PendingDeliveries::Shared(self.dedup_batch_by_message(items))
             }
             items => items,
@@ -2022,15 +2067,14 @@ impl Client {
         // whose identical projection is represented by another hook item.
         let pending = arrived;
         let deliveries = items;
-        let producers: smallvec::SmallVec<[Option<DispatchKey>; 1]> =
-            if self.dispatch_gate_enabled() {
-                deliveries
-                    .iter()
-                    .map(|entry| entry.origin.map(|origin| DispatchKey::new(origin.stanza)))
-                    .collect()
-            } else {
-                smallvec::SmallVec::new()
-            };
+        let producers: smallvec::SmallVec<[Option<DispatchKey>; 1]> = if journal && dispatch_gate {
+            deliveries
+                .iter()
+                .map(|entry| entry.origin.map(|origin| DispatchKey::new(origin.stanza)))
+                .collect()
+        } else {
+            smallvec::SmallVec::new()
+        };
         let items: Arc<[InboundMessage]> =
             deliveries.iter().map(|entry| entry.item.clone()).collect();
 
@@ -2038,10 +2082,9 @@ impl Client {
         // fed can skip re-materializing the batch.
         let mut hook_committed = false;
         let mut cleanup = None;
-        let dispatch_gate = self.dispatch_gate_enabled();
         let mut fingerprints =
             smallvec::SmallVec::<[(Option<DispatchFingerprint>, bool); 1]>::new();
-        if self.inbound_journal_enabled() {
+        if journal {
             if dispatch_gate {
                 fingerprints.reserve_exact(items.len());
             }
@@ -2087,7 +2130,7 @@ impl Client {
             // Use every original carrier, before projection deduplication can
             // collapse distinct history notifications to the same empty message.
             // The same journal supplies these bytes on redelivery after restart.
-            if self.history_sync_durability_hook.get().is_some() {
+            if self.history_sync_durability_hook().is_some() {
                 for delivery in pending.iter() {
                     let Some((_, carrier)) = &delivery.carrier else {
                         continue;
@@ -2210,18 +2253,17 @@ impl Client {
             }
         }
         // The no-hook path still schedules receipts before synchronous
-        // consumer code can block or panic.
-        if acknowledge {
-            match &*pending {
-                [] => {}
-                [item] => self.acknowledge_pending_delivery(item),
-                entries => {
-                    let mut acknowledged = std::collections::HashSet::with_capacity(entries.len());
-                    for item in entries {
-                        if acknowledged.insert(Arc::as_ptr(&item.info)) {
-                            self.acknowledge_pending_delivery(item);
-                        }
-                    }
+        // consumer code can block or panic. Every counted delivery
+        // releases its receipt-scope pending count here, even when this
+        // commit does not itself acknowledge (replay): the release is
+        // what unblocks a protocol-only sibling's earlier ack request.
+        match &*pending {
+            [] => {}
+            [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
+            entries => {
+                let mut sent = Some(std::collections::HashSet::with_capacity(entries.len()));
+                for item in entries {
+                    self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
                 }
             }
         }
@@ -2239,13 +2281,34 @@ impl Client {
         PendingCommitOutcome::DELIVERED
     }
 
-    fn acknowledge_pending_delivery(self: &Arc<Self>, item: &PendingDelivery) {
+    fn acknowledge_pending_delivery(
+        self: &Arc<Self>,
+        item: &PendingDelivery,
+        acknowledge: bool,
+        sent: &mut Option<std::collections::HashSet<*const MessageInfo>>,
+    ) {
         // The scope belongs to this arrival, including after cancellation.
         // Never redirect a late commit into another attempt's scope.
-        match &item.receipt {
-            Some(scope) if scope.defer() => {}
-            Some(_) => self.ack_received_message_unscoped(&item.info),
-            None => self.ack_received_message(&item.info),
+        let send = match &item.receipt {
+            Some(scope) if item.receipt_pending => scope.delivery_committed(acknowledge),
+            Some(scope) => acknowledge && !scope.defer(),
+            None => {
+                if acknowledge
+                    && sent
+                        .as_mut()
+                        .is_none_or(|sent| sent.insert(Arc::as_ptr(&item.info)))
+                {
+                    self.ack_received_message(&item.info);
+                }
+                false
+            }
+        };
+        if send
+            && sent
+                .as_mut()
+                .is_none_or(|sent| sent.insert(Arc::as_ptr(&item.info)))
+        {
+            self.ack_received_message_unscoped(&item.info);
         }
     }
 
@@ -3905,6 +3968,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_dispatch_without_a_journal_keeps_dedup_but_no_producer() {
+        let client = create_test_client_with_failing_http("no_journal_producer").await;
+        assert!(!client.inbound_journal_enabled());
+        let mut delivery = PendingDelivery::from(item("LIVE"));
+        let info = Arc::clone(&delivery.info);
+        delivery.origin = Some(raw_pending::DeliveryOrigin {
+            stanza: raw_pending::StanzaOrigin::new(),
+            position: 0,
+        });
+        let outcome = client
+            .commit_pending_batch_result(vec![delivery].into(), BatchOrigin::Live, None, false)
+            .await;
+        assert!(outcome.delivered);
+        let claim = client
+            .dispatched_messages
+            .get(&Client::dispatch_key(&info))
+            .unwrap();
+        assert!(claim.has_deliveries());
+        assert!(
+            claim
+                .payloads
+                .iter()
+                .all(|payload| payload.producer.is_none())
+        );
+    }
+
+    #[tokio::test]
     async fn raw_pending_origin_preserves_parts_but_collapses_retry_projection() {
         let client = create_test_client_with_failing_http("raw_origin_dedup").await;
         let first = raw_pending::StanzaOrigin::new();
@@ -3925,6 +4015,7 @@ mod tests {
                 receipt: None,
                 storage_sender: None,
                 consumer_claimed: false,
+                receipt_pending: false,
                 origin: Some(raw_pending::DeliveryOrigin {
                     stanza: origin,
                     position,
@@ -3964,6 +4055,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: claimed,
+            receipt_pending: false,
             origin: None,
         };
         let outcome = client
@@ -4671,6 +4763,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            receipt_pending: false,
             origin: Some(raw_pending::DeliveryOrigin {
                 stanza: raw_pending::StanzaOrigin::new(),
                 position: 0,

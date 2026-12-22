@@ -453,6 +453,414 @@ async fn seed_lid_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
 }
 
 /// Concurrent callers share both success and a per-user refusal without refetching per caller.
+async fn refuse_group_lookup(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    primary: &Jid,
+    learn_alias: Option<&Jid>,
+) {
+    let first = transport.sent_count();
+    let (result, ()) = tokio::join!(
+        client.ensure_adv_account_identity_for_refresh(primary, true, None),
+        async {
+            let bundle = decode_sent_iq(transport, first).await;
+            assert_eq!(request_jid(&bundle, "key"), *primary);
+            answer_whole_iq_refusal(client, &iq_id(&bundle)).await;
+            let identity = decode_sent_iq(transport, first + 1).await;
+            assert_eq!(request_jid(&identity, "identity"), *primary);
+            if let Some(alias) = learn_alias {
+                seed_lid_alias(client, primary, alias).await;
+            }
+            answer_list(
+                client,
+                &iq_id(&identity),
+                vec![refused_identity_user(primary)],
+            )
+            .await;
+        }
+    );
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn group_identity_misses_bound_retained_memory() {
+    let (client, _) = create_iq_test_client().await;
+    let registry = client.adv_bootstrap();
+    let empty = registry.retained_bytes();
+    let miss = GroupIdentityMiss {
+        generation: 0,
+        primary_epoch: 0,
+        mapping_epoch: 0,
+        topology_generation: 0,
+        answered_absent: true,
+    };
+    for index in 0..2 * GROUP_IDENTITY_MISS_CAPACITY {
+        client.remember_group_identity_miss(&Jid::lid(format!("10000000000{index:04}")), miss);
+    }
+    let retained = registry.retained_bytes();
+    assert!(retained > empty);
+    assert_eq!(
+        registry.group_misses.get().unwrap().entry_count(),
+        GROUP_IDENTITY_MISS_CAPACITY
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_excludes_backoff_throttling_and_faults() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000417");
+    for code in ["400", "429", "503"] {
+        let first = transport.sent_count();
+        let (result, ()) = tokio::join!(
+            client.ensure_adv_account_identity_for_refresh(&primary, true, None),
+            async {
+                let bundle = decode_sent_iq(&transport, first).await;
+                answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+                let identity = decode_sent_iq(&transport, first + 1).await;
+                let mut error = NodeBuilder::new("error").attr("code", code);
+                if code == "400" {
+                    error = error.attr("backoff", "30");
+                }
+                crate::test_utils::answer_iq(
+                    &client,
+                    &iq_id(&identity),
+                    &NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .children([error.build()])
+                        .build(),
+                )
+                .await;
+            }
+        );
+        assert!(result.is_err());
+        assert!(client.adv_bootstrap().group_misses.get().is_none());
+    }
+    assert_eq!(transport.sent_count(), 6);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_yields_to_parked_and_stored_keys() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000411");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await
+    );
+    let key = *crate::test_utils::adv_test_account()
+        .public_key
+        .public_key_bytes();
+    client.adv_bootstrap().park_identity_keys(
+        client.signal_cache.identity_continuity.primary_snapshot(),
+        generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), key)],
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .ensure_adv_account_identity_for_refresh(&primary, true, None)
+                .await
+                .unwrap(),
+            key
+        );
+    }
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_does_not_block_an_ordinary_bootstrap() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000412");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    let account = crate::test_utils::adv_test_account();
+    answer(&client, &iq_id(&bundle), &primary, account, true).await;
+    assert_eq!(
+        leader.await.unwrap().unwrap(),
+        *account.public_key.public_key_bytes()
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_cannot_cover_an_alias_learned_during_the_query() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550413");
+    let lid = Jid::lid("100000000000413");
+    refuse_group_lookup(&client, &transport, &primary, Some(&lid)).await;
+    let account = crate::test_utils::adv_test_account();
+    let (result, ()) = tokio::join!(
+        client.ensure_adv_account_identity_for_refresh(&primary, true, None),
+        async {
+            let bundle = decode_sent_iq(&transport, 2).await;
+            answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+            let alias = decode_sent_iq(&transport, 3).await;
+            assert_eq!(request_jid(&alias, "identity"), lid);
+            answer_list(&client, &iq_id(&alias), vec![identity_user(&lid, account)]).await;
+        }
+    );
+    assert_eq!(result.unwrap(), *account.public_key.public_key_bytes());
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_tracks_only_the_same_account_and_connection() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000414");
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let continuity = &client.signal_cache.identity_continuity;
+    drop(continuity.changing_primary(["100000000000415"]));
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await
+    );
+    assert!(
+        !client
+            .group_identity_missing(&primary, generation + 1, false)
+            .await
+    );
+    drop(continuity.changing_primary([primary.user.as_str()]));
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000429");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let key = *crate::test_utils::adv_test_account()
+        .public_key
+        .public_key_bytes();
+    let address = primary.to_protocol_address();
+    let lock = client.session_lock_for(address.as_str()).await;
+    let guard = lock.lock().await;
+    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true, None);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    client
+        .signal_cache
+        .persist_identity_if_absent_or_equal(&address, &key, &*client.persistence_manager.backend())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(lookup.await.unwrap(), key);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// What lands while the batch absent check is parked reading B, after A
+/// has already passed. A primary forget removes A's verdict and records
+/// the topology touch without taking the session or mapping guards the
+/// check holds, exactly like a device notification.
+#[derive(Clone, Copy)]
+enum AbsentBatchTouch {
+    None,
+    PrimaryForget,
+    AliasTouch,
+    UnrelatedForget,
+}
+
+/// Seed answered-absent verdicts for A (PN with a known LID alias) and
+/// B at the current epochs, then run one batch check parked inside
+/// B's identity read. The read gate announces A, its alias, and B in
+/// order; the first two are released so A passes before the touch.
+async fn absent_batch_decision(touch: AbsentBatchTouch) -> bool {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    probe.gate_method = "load_identity";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, _transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let a_pn = Jid::pn("12025550711");
+    let a_lid = Jid::lid("100000000000711");
+    let b_pn = Jid::pn("12025550712");
+    let unrelated = Jid::pn("12025550713");
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            a_lid.user.as_str(),
+            a_pn.user.as_str(),
+            crate::lid_pn_cache::LearningSource::DeviceNotification,
+        ))
+        .await;
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let miss = GroupIdentityMiss {
+        generation,
+        primary_epoch: client
+            .signal_cache
+            .identity_continuity
+            .primary_snapshot()
+            .unwrap(),
+        mapping_epoch: client.lid_pn_cache.identity_continuity.snapshot().unwrap(),
+        topology_generation: client.device_topology.current(),
+        answered_absent: true,
+    };
+    client.remember_group_identity_miss(&a_pn, miss);
+    client.remember_group_identity_miss(&b_pn, miss);
+    let users = vec![a_pn.clone(), b_pn.clone()];
+    gate_enabled.store(true, Ordering::Release);
+    let victim = tokio::spawn({
+        let running = client.clone();
+        let users = users.clone();
+        let shutdown = running.connection_shutdown_signal();
+        async move {
+            running
+                .group_absent_confirmed(&users, generation, &shutdown)
+                .await
+        }
+    });
+    // A speaks first, then its alias, then B. Release A and its alias
+    // so A passes its per-member check, then hold B parked.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("identity read must reach the gate")
+            .expect("gate channel open");
+        release_tx.send(()).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("B's identity read must reach the gate")
+        .expect("gate channel open");
+    match touch {
+        AbsentBatchTouch::None => {}
+        AbsentBatchTouch::PrimaryForget => {
+            client
+                .forget_group_identity_misses_for(&a_pn, Some(&a_lid))
+                .await;
+        }
+        AbsentBatchTouch::AliasTouch => {
+            client.device_topology.record([a_lid.user.as_str()]);
+        }
+        AbsentBatchTouch::UnrelatedForget => {
+            client
+                .forget_group_identity_misses_for(&unrelated, None)
+                .await;
+        }
+    }
+    release_tx.send(()).await.unwrap();
+    let decision = tokio::time::timeout(Duration::from_secs(5), victim)
+        .await
+        .expect("batch check must finish once B's read is released")
+        .unwrap();
+    client.signal_shutdown_sync();
+    decision
+}
+
+#[tokio::test]
+async fn absent_batch_without_touch_still_skips_the_fetch() {
+    assert!(absent_batch_decision(AbsentBatchTouch::None).await);
+}
+
+#[tokio::test]
+async fn absent_batch_forgetting_an_earlier_member_forces_the_fetch() {
+    assert!(
+        !absent_batch_decision(AbsentBatchTouch::PrimaryForget).await,
+        "a forget landing after A passed must invalidate the whole batch"
+    );
+}
+
+#[tokio::test]
+async fn absent_batch_touching_an_earlier_alias_forces_the_fetch() {
+    assert!(
+        !absent_batch_decision(AbsentBatchTouch::AliasTouch).await,
+        "a topology touch on A's alias must invalidate the whole batch"
+    );
+}
+
+#[tokio::test]
+async fn absent_batch_unrelated_touch_keeps_the_skip() {
+    assert!(
+        absent_batch_decision(AbsentBatchTouch::UnrelatedForget).await,
+        "a touch on an unrelated user must not invalidate the batch"
+    );
+}
+
+#[cfg(feature = "instance-clock")]
+#[tokio::test]
+async fn group_identity_miss_evicts_expired_entries_before_a_fresh_one() {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime(
+        Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone())),
+        Arc::new(crate::ClockedRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            clock.clone(),
+        )),
+    )
+    .await;
+    let miss = GroupIdentityMiss {
+        generation: 0,
+        primary_epoch: 0,
+        mapping_epoch: 0,
+        topology_generation: 0,
+        answered_absent: true,
+    };
+    let old = Jid::lid("100000000000430");
+    let fresh = Jid::lid("100000000000431");
+    let cache = client.adv_bootstrap().group_misses.get_or_init(|| {
+        Box::new(
+            GroupIdentityMisses::new(2, Some(GROUP_IDENTITY_MISS_TTL)).on_runtime(&client.runtime),
+        )
+    });
+    client.remember_group_identity_miss(&old, miss);
+    clock
+        .advance(GROUP_IDENTITY_MISS_TTL - Duration::from_secs(1))
+        .unwrap();
+    assert!(cache.get(&old).is_some());
+    client.remember_group_identity_miss(&fresh, miss);
+    clock.advance(Duration::from_secs(2)).unwrap();
+    client.remember_group_identity_miss(&Jid::lid("100000000000432"), miss);
+    assert!(cache.get(&fresh).is_some());
+    assert_eq!(cache.entry_count(), 2);
+}
+
+#[cfg(feature = "instance-clock")]
+#[tokio::test]
+async fn group_identity_miss_expires_on_the_client_clock_without_sliding() {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+        Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone())),
+        Arc::new(crate::ClockedRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            clock.clone(),
+        )),
+    )
+    .await;
+    let primary = Jid::lid("100000000000416");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    clock
+        .advance(GROUP_IDENTITY_MISS_TTL - Duration::from_secs(1))
+        .unwrap();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await
+    );
+    clock.advance(Duration::from_secs(1)).unwrap();
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
 /// A refusal spends one shared identity-query fallback.
 #[tokio::test]
 async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
@@ -1944,20 +2352,22 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
     let primary = Jid::lid("100000000000330");
     registry.park_identity_keys(
         Some(7),
+        3,
         wacore::time::Instant::now(),
         [(primary.clone(), [1u8; 32])],
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         Some(([1u8; 32], Some(7)))
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         None,
         "consumed once"
     );
     registry.park_identity_keys(
         Some(7),
+        3,
         wacore::time::Instant::now(),
         [(primary.clone(), [2u8; 32])],
     );
@@ -1969,15 +2379,224 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         .unwrap()
         .expires_at = wacore::time::Instant::ZERO;
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         None,
         "past the TTL the key is discarded"
     );
     assert_eq!(
-        registry.parked_identity_epoch(&primary, wacore::time::Instant::now()),
+        registry.parked_identity_epoch(&primary, 3, wacore::time::Instant::now()),
         None,
         "an expired answer does not cover an overlapping refresh"
     );
+    registry.park_identity_keys(
+        Some(7),
+        3,
+        wacore::time::Instant::now(),
+        [(primary.clone(), [3u8; 32])],
+    );
+    assert_eq!(
+        registry.parked_identity_epoch(&primary, 4, wacore::time::Instant::now()),
+        None,
+        "an answer from a previous connection does not cover a refresh"
+    );
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, 4, wacore::time::Instant::now()),
+        None,
+        "nor is it consumed under the new connection"
+    );
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
+        Some(([3u8; 32], Some(7))),
+        "a generation-mismatched take leaves the parked key for its own connection"
+    );
+}
+
+/// A retired refresh scope refuses the identity query before the
+/// parked key is consumed, so the entry stays parked for a live
+/// caller instead of being spent by work from the dead connection.
+#[tokio::test]
+async fn retired_scope_does_not_consume_parked_identity_key_in_identity_query() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let primary = Jid::lid("100000000000418");
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(
+        client
+            .pending_device_sync
+            .add_offline(&primary, account.as_ref(), revision, || client
+                .device_sync_account_and_revision(),)
+    );
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+    assert!(scope.is_live(&client));
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), [9u8; 32])],
+    );
+
+    client.advance_generation_for_test(1, Ordering::SeqCst);
+    assert!(
+        !scope.is_live(&client),
+        "generation rotation retires the scope"
+    );
+    let result = client
+        .query_identity_key_only(&primary, None, Some(&scope))
+        .await;
+    assert!(
+        result.is_err(),
+        "retired scope refuses before any parked-key fast path"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &primary,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the parked key was not consumed by the retired scope"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A bootstrap whose scope retired before the parked take starts
+/// must not consume the replacement connection's parked key: the
+/// take compares against the caller's captured scope generation,
+/// not the live generation at entry.
+#[tokio::test]
+async fn retired_scope_generation_does_not_consume_replacement_parked_key() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let primary = Jid::lid("100000000000419");
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+
+    // The connection retires and is replaced before this bootstrap
+    // reaches the parked take; the replacement parks its own answer.
+    client.advance_generation_for_test(1, Ordering::SeqCst);
+    let replacement_generation = client.connection_generation.load(Ordering::Acquire);
+    assert_ne!(replacement_generation, generation);
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        replacement_generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), [3u8; 32])],
+    );
+
+    let taken = client
+        .take_parked_account_identity(&primary, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken.is_none(),
+        "retired scope generation must not match the replacement entry"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &primary,
+            replacement_generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the replacement key stays parked for its own connection"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Losing the account binding while the connection generation still
+/// matches must not spend the one-shot parked key: the parked take
+/// rechecks the full refresh scope before the direct LID take and
+/// again after the PN alias resolution, so the next live lookup
+/// still finds the entry parked.
+#[tokio::test]
+async fn scope_binding_loss_does_not_consume_parked_identity_key() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let pn = Jid::pn("12025550420");
+    let lid = Jid::lid("100000000000420");
+    let lid_direct = Jid::lid("100000000000421");
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(
+        client
+            .pending_device_sync
+            .add_offline(&pn, account.as_ref(), revision, || {
+                client.device_sync_account_and_revision()
+            })
+    );
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+    seed_lid_alias(&client, &pn, &lid).await;
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        generation,
+        client.runtime.monotonic_time(),
+        [(lid.clone(), [4u8; 32]), (lid_direct.clone(), [5u8; 32])],
+    );
+    assert!(scope.is_live(&client), "scope starts live");
+
+    // The account binding moves underneath the scope while the
+    // connection generation stays put.
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550421"))))
+        .await;
+    assert!(
+        !scope.is_live(&client),
+        "account rebinding retires the scope"
+    );
+    assert_eq!(
+        client.connection_generation.load(Ordering::Acquire),
+        scope.generation(),
+        "only the binding was lost, not the generation"
+    );
+
+    let taken = client
+        .take_parked_account_identity(&pn, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken.is_none(),
+        "binding loss after alias resolution must refuse the PN take"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &lid,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the alias parked key remains for the next live lookup"
+    );
+
+    let taken_direct = client
+        .take_parked_account_identity(&lid_direct, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken_direct.is_none(),
+        "binding loss must refuse the direct LID take before consuming"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &lid_direct,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the directly parked key remains for the next live lookup"
+    );
+    client.signal_shutdown_sync();
 }
 
 /// A member whose primary identity changed after the batch loses its
@@ -2087,5 +2706,237 @@ async fn parked_key_under_lid_alias_bootstraps_the_phone_number() {
         1,
         "the batch alone: no bundle IQ for the phone-number member"
     );
+    client.signal_shutdown_sync();
+}
+
+/// The parked answers of a cold refresh persist in one batch before
+/// per-member preparation: every member (the phone-number one under its
+/// alias provenance) reads warm afterwards, with no IQ beyond the batch.
+#[tokio::test]
+async fn parked_cold_identities_persist_in_one_batch() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550360");
+    let alias = Jid::lid("100000000000360");
+    seed_lid_alias(&client, &phone, &alias).await;
+    let lid_members: Vec<Jid> = (361..364)
+        .map(|index| Jid::lid(format!("100000000000{index}")))
+        .collect();
+    let accounts: Vec<KeyPair> = (0..4)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let members: Vec<Jid> = std::iter::once(phone.clone())
+        .chain(lid_members.iter().cloned())
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let members = members.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&members).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        std::iter::once(alias.clone())
+            .chain(lid_members.iter().cloned())
+            .zip(&accounts)
+            .map(|(primary, account)| identity_user(&primary, account))
+            .collect(),
+    )
+    .await;
+    parking.await.unwrap();
+
+    client
+        .persist_parked_cold_identities(&members)
+        .await
+        .unwrap();
+    for (member, account) in members.iter().zip(&accounts) {
+        assert_eq!(
+            client.cached_adv_account_identity(member).await.unwrap(),
+            Some(*account.public_key.public_key_bytes()),
+            "{member} anchors from the batch persist"
+        );
+    }
+    assert!(client.adv_bootstrap().parked.lock().unwrap().is_empty());
+    assert_eq!(transport.sent_count(), 1, "the batch IQ alone");
+    client.signal_shutdown_sync();
+}
+
+/// A member rotated after the batch is skipped by the batch persist and
+/// falls through to the ordinary bundle-first bootstrap; the rest of
+/// the batch still lands.
+#[tokio::test]
+async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
+    let (client, transport) = create_iq_test_client().await;
+    let primaries: Vec<Jid> = (370..373)
+        .map(|index| Jid::lid(format!("100000000000{index}")))
+        .collect();
+    let accounts: Vec<KeyPair> = (0..3)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let primaries = primaries.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&primaries).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        primaries
+            .iter()
+            .zip(&accounts)
+            .map(|(primary, account)| identity_user(primary, account))
+            .collect(),
+    )
+    .await;
+    parking.await.unwrap();
+    drop(
+        client
+            .signal_cache
+            .identity_continuity
+            .changing_primary([primaries[0].user.as_str()]),
+    );
+
+    client
+        .persist_parked_cold_identities(&primaries)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .cached_adv_account_identity(&primaries[0])
+            .await
+            .unwrap(),
+        None,
+        "the rotated member is not anchored from the stale batch"
+    );
+    for (member, account) in primaries[1..].iter().zip(&accounts[1..]) {
+        assert_eq!(
+            client.cached_adv_account_identity(member).await.unwrap(),
+            Some(*account.public_key.public_key_bytes())
+        );
+    }
+
+    // Its bootstrap re-asks bundle-first, as an unparked member would.
+    let leader = request(&client, primaries[0].with_device(7));
+    let bundle = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&bundle, "key"), primaries[0]);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+    let single = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&single, "identity"), primaries[0]);
+    answer_list(
+        &client,
+        &iq_id(&single),
+        vec![identity_user(&primaries[0], &accounts[0])],
+    )
+    .await;
+    assert_eq!(
+        leader.await.unwrap().unwrap(),
+        *accounts[0].public_key.public_key_bytes()
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_fails_closed_after_topology_log_overflow() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000440");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await,
+        "fresh verdict is reusable before overflow"
+    );
+    let guard = client.device_topology.lock_registry().await;
+    for index in 0..(crate::client::device_topology::TOPOLOGY_LOG_CAPACITY + 64) {
+        let user = format!("1999{index:05}");
+        client
+            .device_topology
+            .record_registry(&guard, [user.as_str()]);
+    }
+    drop(guard);
+    assert!(
+        !client
+            .group_identity_missing(&primary, generation, false)
+            .await,
+        "overflowed topology log must fail closed for the old snapshot"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A scoped bootstrap whose account moved after the identity reply
+/// arrived must not publish the stale anchor. The account moves on the
+/// same generation while persistence waits on the session lock.
+#[tokio::test]
+async fn scoped_bootstrap_does_not_publish_anchor_after_account_move() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let account_a = Jid::pn("12025550901");
+    let primary = Jid::pn("12025550941");
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(account_a.clone())))
+        .await;
+    let (_, account_revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.add_offline(
+        &primary,
+        Some(&account_a),
+        account_revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::SeqCst);
+    let scope = client
+        .capture_device_refresh_scope(
+            &Some(account_a.clone()),
+            epoch,
+            account_revision,
+            generation,
+        )
+        .expect("live scope captured");
+
+    let scoped_client = client.clone();
+    let primary_owned = primary.clone();
+    let leader = tokio::spawn(async move {
+        scoped_client
+            .ensure_adv_account_identity_for_refresh(&primary_owned, false, Some(&scope))
+            .await
+    });
+    let bundle = decode_sent_iq(&transport, 0).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+
+    let session_lock = client
+        .session_lock_for(primary.to_protocol_address().as_str())
+        .await;
+    let session_guard = session_lock.lock().await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550902"))))
+        .await;
+    let account = crate::test_utils::adv_test_account();
+    answer(&client, &iq_id(&bundle), &primary, account, true).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !leader.is_finished(),
+        "bootstrap parks on the session lock before persistence"
+    );
+    drop(session_guard);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("bootstrap settles after the lock releases")
+        .unwrap();
+    assert!(result.is_err(), "stale scoped bootstrap must not succeed");
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        None,
+        "no stale anchor is published"
+    );
+    assert_eq!(transport.sent_count(), 1, "only the bundle query was sent");
     client.signal_shutdown_sync();
 }

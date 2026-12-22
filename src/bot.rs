@@ -1637,7 +1637,8 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     }
 
     /// A/B props the application wants to read with
-    /// [`Client::ab_prop_enabled`](crate::Client::ab_prop_enabled); see
+    /// [`Client::ab_prop_enabled`](crate::Client::ab_prop_enabled) or
+    /// [`Client::ab_prop_str`](crate::Client::ab_prop_str); see
     /// [`ClientBuilder::with_watched_ab_props`](crate::client::ClientBuilder::with_watched_ab_props).
     pub fn with_watched_ab_props(
         mut self,
@@ -1682,8 +1683,9 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// Outbound retry resends to a chat are bounded by a token bucket: `burst`
     /// is the instantaneous allowance, `refill_per_min` the sustained ceiling
     /// per chat. This caps the aggregate resend rate WhatsApp's anti-abuse
-    /// penalizes during a PN to LID migration fan-out, while throttled devices
-    /// still recover via the fresh-SKDM mark. A `burst` of 0 disables it.
+    /// penalizes during a PN to LID migration fan-out. A throttled receipt is dropped without repair; recovery needs
+    /// another eligible receipt (count below the cap) while the message is
+    /// still cached — refill alone repairs nothing. A `burst` of 0 disables it.
     ///
     /// Defaults are conservative (burst 20, refill 10/min) and apply without
     /// calling this. Can also be retuned live via

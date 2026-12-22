@@ -102,6 +102,15 @@ pub trait SendObserver: crate::sync_marker::MaybeSendSync {
         false
     }
 
+    /// Called by the producer after this frame's job entered the
+    /// sender queue and before the enqueue call returns. The worker
+    /// may already have picked the job up and run other callbacks on
+    /// another thread by then, so this signals enqueue success, not a
+    /// happens-before edge over those callbacks. Implementations must
+    /// stay idempotent and monotonic. Not called when the enqueue
+    /// itself is cancelled or the channel is closed.
+    fn queued(&self) {}
+
     /// Called immediately before the frame's transport write begins.
     fn sending(&self);
     /// Called after that write succeeds, even if the caller was cancelled.
@@ -116,13 +125,13 @@ struct SendJob {
 
 struct ObservedSendJob {
     job: SendJob,
-    observer: Option<Box<dyn SendObserver>>,
+    observer: Option<Arc<dyn SendObserver>>,
 }
 
 type SendWaiter = (
     oneshot::Sender<SendResult>,
     usize,
-    Option<Box<dyn SendObserver>>,
+    Option<Arc<dyn SendObserver>>,
 );
 
 /// Observer for plaintext frames sent over the wire before encryption.
@@ -504,6 +513,11 @@ impl NoiseSocket {
         if plaintext.len() <= INLINE_ENCRYPT_THRESHOLD {
             frame_encoder::encode_inline(write_key, write_counter, &plaintext, out_buf)
         } else {
+            // The batch stays with the caller across this await. Dropping
+            // this future must preserve the staged frames and the counter, so
+            // the seal lands in a separate allocation and appends only after
+            // it returns. The sender task owns its buffer for life and seals
+            // in place instead (see `encrypt_next_frame`).
             let write_key = write_key.clone();
             let ciphertext = crate::runtime::blocking(&**runtime, move || {
                 write_key.encrypt_with_counter(counter, &plaintext)
@@ -524,13 +538,22 @@ impl NoiseSocket {
             encoder.encode_into(&plaintext, out)
         } else {
             encoder.check_ready()?;
-            let (key, counter) = encoder.encryption_inputs();
-            let ciphertext = crate::runtime::blocking(&**runtime, move || {
-                key.encrypt_with_counter(counter, &plaintext)
+            let (key, mut counter) = encoder.encryption_inputs();
+            // Seal straight into the batch buffer on the blocking thread, as
+            // in `encrypt_frame_into`, instead of staging a ciphertext Vec.
+            // Boxed so this future holds a pointer instead of the 24-byte
+            // buffer header. The sender task future is retained for the life
+            // of the connection, and the connected retention gate counts it.
+            let mut buf = Box::new(std::mem::take(out));
+            let (sealed, result) = crate::runtime::blocking(&**runtime, move || {
+                let result = frame_encoder::encode_inline(&key, &mut counter, &plaintext, &mut buf);
+                (buf, result)
             })
-            .await
-            .map_err(EncryptSendError::crypto)?;
-            encoder.append_ciphertext(&ciphertext, out)
+            .await;
+            *out = *sealed;
+            let wire_len = result?;
+            encoder.commit_offloaded_frame();
+            Ok(wire_len)
         }
     }
 
@@ -552,6 +575,8 @@ impl NoiseSocket {
     ) -> std::result::Result<oneshot::Receiver<SendResult>, EncryptSendError> {
         let (response_tx, response_rx) = oneshot::channel();
 
+        let observer: Option<Arc<dyn SendObserver>> = observer.map(Arc::from);
+        let queued_observer = observer.clone();
         let job = ObservedSendJob {
             job: SendJob {
                 plaintext,
@@ -562,6 +587,9 @@ impl NoiseSocket {
 
         if let Err(_send_err) = self.send_job_tx.send(job).await {
             return Err(EncryptSendError::channel_closed());
+        }
+        if let Some(observer) = &queued_observer {
+            observer.queued();
         }
 
         Ok(response_rx)
@@ -758,7 +786,7 @@ mod tests {
                         plaintext: bytes::Bytes::from_static(b"payload"),
                         response_tx,
                     },
-                    observer,
+                    observer: observer.map(Arc::from),
                 })
                 .ok()
                 .unwrap();
@@ -782,6 +810,89 @@ mod tests {
         NoiseSocket::await_send(next).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn queued_fires_after_enqueue_returns_before_the_write() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountObserver {
+            queued: Arc<AtomicUsize>,
+            sent: Arc<AtomicUsize>,
+        }
+        impl SendObserver for CountObserver {
+            fn queued(&self) {
+                self.queued.fetch_add(1, Ordering::SeqCst);
+            }
+            fn sending(&self) {}
+            fn sent(&self) {
+                self.sent.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct GateTransport {
+            release: Mutex<Option<async_channel::Receiver<()>>>,
+        }
+        #[async_trait]
+        impl Transport for GateTransport {
+            async fn send(
+                &self,
+                _data: bytes::Bytes,
+            ) -> std::result::Result<(), crate::net::TransportError> {
+                let release = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one gated frame");
+                let _ = release.recv().await;
+                Ok(())
+            }
+            async fn disconnect(&self) {}
+        }
+
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let key = [0u8; 32];
+        let socket = Arc::new(NoiseSocket::new(
+            Arc::new(TestRuntime),
+            Arc::new(GateTransport {
+                release: Mutex::new(Some(release_rx)),
+            }),
+            NoiseCipher::new(&key).expect("32-byte key"),
+            NoiseCipher::new(&key).expect("32-byte key"),
+        ));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let observer = Box::new(CountObserver {
+            queued: Arc::clone(&queued),
+            sent: Arc::clone(&sent),
+        }) as Box<dyn SendObserver>;
+        let producer_socket = Arc::clone(&socket);
+        let producer = tokio::spawn(async move {
+            producer_socket
+                .enqueue_send_observed(bytes::Bytes::from_static(b"payload"), Some(observer))
+                .await
+        });
+        let receiver = producer
+            .await
+            .expect("producer task")
+            .expect("enqueue succeeds");
+        // The enqueue returned, so queued must already have fired even
+        // though the worker is still gated before its write.
+        assert_eq!(
+            queued.load(Ordering::SeqCst),
+            1,
+            "queued fires on enqueue success"
+        );
+        assert_eq!(
+            sent.load(Ordering::SeqCst),
+            0,
+            "the gated frame has not been written yet"
+        );
+        release_tx.send(()).await.expect("release channel open");
+        NoiseSocket::await_send(receiver)
+            .await
+            .expect("gated frame sends after release");
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "sent fires after the write");
+    }
+
     #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
     #[test]
     fn sender_future_stays_within_baseline_budget() {
@@ -791,6 +902,9 @@ mod tests {
         }
         let bytes = bytes(NoiseSocket::sender_task);
         // Measured test-build baseline on x86_64 with nightly-2026-06-16.
+        // The in-place seal keeps the batch buffer behind a box in the
+        // offloaded future, so this retained future stays at its baseline
+        // size. The connected retention gate rejects any growth here.
         assert!(bytes <= 736, "sender future grew to {bytes} bytes");
     }
 }

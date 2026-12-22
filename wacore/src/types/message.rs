@@ -252,6 +252,23 @@ pub enum EditAttribute {
     Unknown(String),
 }
 
+/// How an inbound message edit was authenticated before dispatch.
+///
+/// A secret-encrypted edit is bound to the parent author by the parent's
+/// message secret and checked against the edit window before it is
+/// re-wrapped into the legacy `protocol_message.edited_message` shape; a
+/// legacy edit arrives as that shape directly and is authorized from the
+/// envelope (author/admin, target chat, window when the parent time is
+/// retained). The two are indistinguishable in the proto alone, hence this
+/// marker on [`InboundMessage`](super::events::InboundMessage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum MessageEditOrigin {
+    Legacy,
+    SecretValidated,
+}
+
 impl From<String> for EditAttribute {
     fn from(s: String) -> Self {
         Self::from(s.as_str())
@@ -512,6 +529,56 @@ pub struct MessageInfo {
     /// otherwise.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub bcl_participants: Vec<Jid>,
+    /// Usernames the envelope carried. Boxed: most messages carry none.
+    /// Read them through [`sender_username`](Self::sender_username) and
+    /// [`recipient_username`](Self::recipient_username).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usernames: Option<Box<MessageUsernames>>,
+}
+
+/// Usernames named on a `<message>` envelope. Each is the bare handle,
+/// without the display-only `@`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct MessageUsernames {
+    /// Username of [`MessageSource::sender`]: `username` on a one-to-one or
+    /// Status message, `participant_username` on a group or broadcast-list
+    /// message (`WAWebHandleMsgParser`, `WAWebLearnUsernamesFromIncomingMsg`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<CompactString>,
+    /// Username of the peer on our own one-to-one message synced from another
+    /// device, from `peer_recipient_username`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<CompactString>,
+}
+
+impl MessageUsernames {
+    /// `None` when neither username is present, so a message without any
+    /// allocates nothing.
+    pub fn boxed(
+        sender: Option<CompactString>,
+        recipient: Option<CompactString>,
+    ) -> Option<Box<Self>> {
+        (sender.is_some() || recipient.is_some()).then(|| {
+            Box::new(
+                Self::builder()
+                    .maybe_sender(sender)
+                    .maybe_recipient(recipient)
+                    .build(),
+            )
+        })
+    }
+}
+
+impl crate::stats::HeapSize for MessageUsernames {
+    fn heap_bytes(&self) -> usize {
+        use crate::stats::HeapSize;
+        [&self.sender, &self.recipient]
+            .iter()
+            .filter_map(|username| username.as_ref())
+            .map(HeapSize::heap_bytes)
+            .sum()
+    }
 }
 
 impl crate::stats::HeapSize for MessageSource {
@@ -610,6 +677,7 @@ impl crate::stats::HeapSize for MessageInfo {
             + boxed(&self.meta_info)
             + boxed(&self.verified_name)
             + boxed(&self.device_sent_meta)
+            + boxed(&self.usernames)
             + self
                 .unavailable_request_id
                 .as_ref()
@@ -662,6 +730,17 @@ impl MessageInfo {
     /// the common message does not allocate it.
     pub fn meta(&self) -> &MsgMetaInfo {
         self.meta_info.as_deref().unwrap_or(&EMPTY_META)
+    }
+
+    /// Username of `source.sender`, when the envelope carried one.
+    pub fn sender_username(&self) -> Option<&str> {
+        self.usernames.as_deref()?.sender.as_deref()
+    }
+
+    /// Username of the peer of our own one-to-one message synced from another
+    /// device, when the envelope carried one.
+    pub fn recipient_username(&self) -> Option<&str> {
+        self.usernames.as_deref()?.recipient.as_deref()
     }
 
     /// WA Web: expired status messages (>24h) are silently dropped — no retry receipts,
@@ -793,6 +872,7 @@ mod tests {
             name: Some(business.to_owned()),
             serial: None,
             issuer: None,
+            verified_level: None,
             certificate: Some(certificate.clone()),
         }));
         info.meta_info = Some(Box::new(MsgMetaInfo {
