@@ -151,9 +151,6 @@ pub fn stanza_type_from_message(msg: &wa::Message) -> &'static str {
     {
         return stanza::MSG_TYPE_POLL;
     }
-    if msg.protocol_message.chat_theme_setting.is_set() {
-        return stanza::MSG_TYPE_MEDIA;
-    }
     if msg.conversation.is_some()
         || msg.protocol_message.is_set()
         || msg.keep_in_chat_message.is_set()
@@ -442,9 +439,6 @@ pub fn media_type_from_message(msg: &wa::Message) -> Option<&'static str> {
     if msg.interactive_response_message.is_set() {
         return Some("native_flow_response");
     }
-    if msg.protocol_message.chat_theme_setting.is_set() {
-        return Some("chat_theme");
-    }
     if msg.message_history_bundle.is_set() {
         return Some("group_history");
     }
@@ -519,6 +513,7 @@ pub fn should_hide_decrypt_fail(msg: &wa::Message) -> bool {
                 p.r#type,
                 Some(t) if t == ProtocolType::EphemeralSyncResponse
                     || t == ProtocolType::GroupMemberLabelChange
+                    || t == ProtocolType::ChatThemeSetting
                     || t == ProtocolType::MessageUnschedule
             ) || p.edited_message.is_set()
         })
