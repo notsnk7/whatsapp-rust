@@ -13,13 +13,13 @@ use thiserror::Error;
 use wacore::appstate::schemas::{self, IndexPart, Schema};
 #[cfg(debug_assertions)]
 use wacore::types::events::app_state::AppStateEventContext;
+use wacore::types::events::{AppStateSyncOrigin, ContactRemoved, Event};
 #[cfg(not(debug_assertions))]
 use wacore::types::events::{
     ArchiveUpdate, ClearChatUpdate, ContactUpdate, DeleteChatUpdate, DeleteMessageForMeUpdate,
     LockChatUpdate, MarkChatAsReadUpdate, MuteUpdate, PinUpdate, StarUpdate, UserStatusMuteUpdate,
 };
-use wacore::types::events::{ContactRemoved, Event};
-use wacore_binary::Jid;
+use wacore_binary::{Jid, JidExt as _};
 use waproto::whatsapp as wa;
 
 /// Error returned by app-state (syncd) requests — the shared failure domain of
@@ -163,23 +163,23 @@ const CHAT_ACTION_KINDS: &[&str] = &[
 /// silently. Never log a `SyncActionValue` through this: it can carry names,
 /// message text, contacts and salts.
 ///
-/// `event_full_sync` is public event provenance (lands on
-/// `*.from_full_sync`); it is never a logging level (see
+/// `sync_origin` is public event provenance (lands on
+/// `*.sync_origin`); it is never a logging level (see
 /// `dispatch_app_state_mutation_inner`).
 #[cfg(test)]
 pub(crate) fn dispatch_chat_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_chat_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
+    dispatch_chat_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     if m.index.is_empty() {
         return AppStateDispatchOutcome::Unclaimed;
@@ -237,7 +237,7 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
     let context = AppStateEventContext {
         timestamp: time,
         action_timestamp,
-        from_full_sync: event_full_sync,
+        sync_origin,
     };
 
     macro_rules! chat_event {
@@ -254,7 +254,7 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action($action)
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 )
             }
@@ -263,8 +263,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
 
     match kind.as_str() {
         "mute" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.mute_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.mute_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(MuteUpdate, mute, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("MuteUpdate")
@@ -273,8 +273,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "pin" | "pin_v1" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.pin_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.pin_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(PinUpdate, pin, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("PinUpdate")
@@ -283,8 +283,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "archive" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.archive_chat_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.archive_chat_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     ArchiveUpdate,
@@ -307,8 +307,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             else {
                 return AppStateDispatchOutcome::Skipped("bad-message-key");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.star_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.star_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     StarUpdate,
@@ -332,14 +332,14 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
                     .jid(jid)
                     .timestamp(time)
                     .maybe_action_timestamp(action_timestamp)
-                    .from_full_sync(event_full_sync)
+                    .sync_origin(sync_origin)
                     .build(),
             ));
             AppStateDispatchOutcome::Event("ContactRemoved")
         }
         "contact" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.contact_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.contact_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     ContactUpdate,
@@ -353,8 +353,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "mark_chat_as_read" | "markChatAsRead" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.mark_chat_as_read_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.mark_chat_as_read_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     MarkChatAsReadUpdate,
@@ -368,8 +368,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "deleteChat" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.delete_chat_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.delete_chat_action.as_option().cloned()
             {
                 // delete_media is in index[2], not in the proto (which only has messageRange)
                 let delete_media = m.index.get(2).is_none_or(|v| v != "0");
@@ -385,8 +385,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "clearChat" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.clear_chat_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.clear_chat_action.as_option().cloned()
             {
                 // deleteStarred/deleteMedia live in the index (index[2]/index[3]),
                 // not in ClearChatAction (which only has messageRange). WA Web's send
@@ -426,8 +426,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "userStatusMute" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.user_status_mute_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.user_status_mute_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     UserStatusMuteUpdate,
@@ -448,8 +448,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             else {
                 return AppStateDispatchOutcome::Skipped("bad-message-key");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.delete_message_for_me_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.delete_message_for_me_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     DeleteMessageForMeUpdate,
@@ -627,13 +627,14 @@ impl<'a> ChatActions<'a> {
         Self { client }
     }
 
+    /// Archive the chat and clear its pin in the same patch.
     pub async fn archive_chat(
         &self,
         jid: &Jid,
         message_range: Option<SyncActionMessageRange>,
     ) -> Result<(), AppStateError> {
         debug!("Archiving chat {}", redact_jid(jid));
-        self.send_archive_mutation(jid, true, message_range).await
+        self.send_archive_and_pin(jid, true, message_range).await
     }
 
     pub async fn unarchive_chat(
@@ -642,17 +643,71 @@ impl<'a> ChatActions<'a> {
         message_range: Option<SyncActionMessageRange>,
     ) -> Result<(), AppStateError> {
         debug!("Unarchiving chat {}", redact_jid(jid));
-        self.send_archive_mutation(jid, false, message_range).await
+        let value =
+            Self::archive_value(false, message_range, self.client.runtime.wall_time_millis());
+        self.client
+            .send_app_state_action(&schemas::ARCHIVE, &[&jid.to_string()], &value)
+            .await
     }
 
     pub async fn pin_chat(&self, jid: &Jid) -> Result<(), AppStateError> {
+        self.pin_chat_with_range(jid, None).await
+    }
+
+    /// Pin the chat and unarchive it using the supplied message range for conflict resolution.
+    pub async fn pin_chat_with_range(
+        &self,
+        jid: &Jid,
+        message_range: Option<SyncActionMessageRange>,
+    ) -> Result<(), AppStateError> {
         debug!("Pinning chat {}", redact_jid(jid));
-        self.send_pin_mutation(jid, true).await
+        self.send_archive_and_pin(jid, false, message_range).await
     }
 
     pub async fn unpin_chat(&self, jid: &Jid) -> Result<(), AppStateError> {
         debug!("Unpinning chat {}", redact_jid(jid));
-        self.send_pin_mutation(jid, false).await
+        let value = Self::pin_value(false, self.client.runtime.wall_time_millis());
+        self.client
+            .send_app_state_action(&schemas::PIN, &[&jid.to_string()], &value)
+            .await
+    }
+
+    /// Replace the account's favorite chats in display order. An empty slice clears the list.
+    /// Supply bare user or group JIDs. Known phone numbers use their cached LIDs.
+    /// A chat listed more than once keeps its first position.
+    pub async fn set_favorites(&self, chats: &[Jid]) -> Result<(), AppStateError> {
+        if chats.iter().any(|jid| {
+            jid.user.is_empty()
+                || jid.device != 0
+                || jid.agent != 0
+                || jid.integrator != 0
+                || !(jid.is_pn() || jid.is_lid() || jid.is_group())
+        }) {
+            return Err(AppStateError::InvalidRequest(
+                "favorites require bare user or group JIDs".into(),
+            ));
+        }
+        // WAWebFavoritesSync writes the whole ordered list, including an empty SET.
+        let mut action = wa::sync_action_value::FavoritesAction::default();
+        let mut seen = std::collections::HashSet::with_capacity(chats.len());
+        action.favorites = self
+            .client
+            .resolve_lid_mappings(chats)
+            .await
+            .into_iter()
+            .filter(|jid| seen.insert(jid.clone()))
+            .map(|jid| {
+                let mut favorite = wa::sync_action_value::favorites_action::Favorite::default();
+                favorite.id = Some(jid.to_string());
+                favorite
+            })
+            .collect();
+        let mut value = wa::SyncActionValue::default();
+        value.favorites_action = Some(action).into();
+        value.timestamp = Some(self.client.runtime.wall_time_millis());
+        self.client
+            .send_app_state_action(&schemas::FAVORITES, &[], &value)
+            .await
     }
 
     pub async fn mute_chat(&self, jid: &Jid) -> Result<(), AppStateError> {
@@ -967,44 +1022,64 @@ impl<'a> ChatActions<'a> {
             .await
     }
 
-    async fn send_archive_mutation(
+    fn archive_value(
+        archived: bool,
+        message_range: Option<SyncActionMessageRange>,
+        timestamp: i64,
+    ) -> wa::SyncActionValue {
+        let mut action = wa::sync_action_value::ArchiveChatAction::default();
+        action.archived = Some(archived);
+        action.message_range = message_range.into();
+        let mut value = wa::SyncActionValue::default();
+        value.archive_chat_action = Some(action).into();
+        value.timestamp = Some(timestamp);
+        value
+    }
+
+    fn pin_value(pinned: bool, timestamp: i64) -> wa::SyncActionValue {
+        let mut action = wa::sync_action_value::PinAction::default();
+        action.pinned = Some(pinned);
+        let mut value = wa::SyncActionValue::default();
+        value.pin_action = Some(action).into();
+        value.timestamp = Some(timestamp);
+        value
+    }
+
+    // WAWebArchiveChatSync and WAWebPinChatSync put the requested action first
+    // and clear the conflicting state at the same timestamp and collection version.
+    async fn send_archive_and_pin(
         &self,
         jid: &Jid,
         archived: bool,
         message_range: Option<SyncActionMessageRange>,
     ) -> Result<(), AppStateError> {
-        let value = {
-            let mut proto = wa::SyncActionValue::default();
-            proto.archive_chat_action = waproto::protobuf::MessageField::some({
-                let mut proto = wa::sync_action_value::ArchiveChatAction::default();
-                proto.archived = Some(archived);
-                proto.message_range = message_range.into();
-                proto
-            });
-            proto.timestamp = Some(self.client.runtime.wall_time_millis());
-            proto
-        };
+        let timestamp = self.client.runtime.wall_time_millis();
+        let archive = Self::archive_value(archived, message_range, timestamp);
+        let pin = Self::pin_value(!archived, timestamp);
         let jid = jid.to_string();
+        let archive_index = build_action_index(&schemas::ARCHIVE, &[&jid])?;
+        let pin_index = build_action_index(&schemas::PIN, &[&jid])?;
+        let set = wa::syncd_mutation::SyncdOperation::SET;
+        let mut actions = [
+            (
+                archive_index.as_slice(),
+                &archive,
+                schemas::ARCHIVE.version as i32,
+                set,
+            ),
+            (pin_index.as_slice(), &pin, schemas::PIN.version as i32, set),
+        ];
+        if !archived {
+            actions.swap(0, 1);
+        }
+        let mutations = self
+            .client
+            .encode_app_state_mutations(actions.into_iter())
+            .await?;
         self.client
-            .send_app_state_action(&schemas::ARCHIVE, &[jid.as_str()], &value)
+            .send_encoded_app_state_mutations(schemas::ARCHIVE.collection.as_str(), mutations, None)
             .await
-    }
-
-    async fn send_pin_mutation(&self, jid: &Jid, pinned: bool) -> Result<(), AppStateError> {
-        let value = {
-            let mut proto = wa::SyncActionValue::default();
-            proto.pin_action = waproto::protobuf::MessageField::some({
-                let mut proto = wa::sync_action_value::PinAction::default();
-                proto.pinned = Some(pinned);
-                proto
-            });
-            proto.timestamp = Some(self.client.runtime.wall_time_millis());
-            proto
-        };
-        let jid = jid.to_string();
-        self.client
-            .send_app_state_action(&schemas::PIN, &[jid.as_str()], &value)
-            .await
+            .map(|_| ())
     }
 
     async fn send_mute_mutation(
@@ -1162,8 +1237,15 @@ impl Client {
         for (index, value, version, operation) in actions {
             let mut iv = [0u8; 16];
             rng.fill_bytes(&mut iv);
-            let (mutation, _) =
-                encode_record(operation, index, value, &keys, &key_id, &iv, version);
+            let (mutation, _) = encode_record(
+                operation,
+                index,
+                value,
+                &keys,
+                key_id.as_slice(),
+                &iv,
+                version,
+            );
             mutations.push(mutation);
         }
         Ok(mutations)
@@ -1201,7 +1283,7 @@ impl Client {
     /// [`SyncActionValue`](wa::SyncActionValue) (its action sub-field, plus a
     /// `timestamp`) and supplies the non-literal index args in `index_parts`
     /// order. This is the generic escape hatch for actions without a dedicated
-    /// helper (e.g. `clear_chat`, `favorites`, `quick_reply`); the typed APIs
+    /// helper; the typed APIs
     /// like [`ChatActions`] and [`Labels`](crate::Labels) wrap it.
     ///
     /// ```no_run
@@ -1292,16 +1374,27 @@ where
     F: FnOnce(std::sync::Arc<Client>) -> Fut,
     Fut: Future<Output = Result<(), AppStateError>> + Send + 'static,
 {
+    let mut mutations = capture_app_state_patch(collection, send).await;
+    assert_eq!(mutations.len(), 1);
+    mutations.pop().unwrap()
+}
+
+#[cfg(test)]
+async fn capture_app_state_patch<F, Fut>(collection: &str, send: F) -> Vec<Mutation>
+where
+    F: FnOnce(std::sync::Arc<Client>) -> Fut,
+    Fut: Future<Output = Result<(), AppStateError>> + Send + 'static,
+{
     use wacore::appstate::{decode_record, expand_app_state_keys};
 
     let (client, transport) = crate::test_utils::create_iq_test_client().await;
-    let key_id = b"capture-key".to_vec();
+    let key_id = crate::AppStateKeyId::from_vec(b"capture-key".to_vec());
     let backend = client.persistence_manager.backend();
     backend
         .set_sync_key(
             &key_id,
             crate::store::traits::AppStateSyncKey {
-                key_data: vec![5u8; 32],
+                key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                 ..Default::default()
             },
         )
@@ -1317,7 +1410,7 @@ where
                 // transport cannot answer. A verb test is about the mutation the
                 // verb writes, not about reaching that state, so the fixture
                 // starts from a collection that has bootstrapped.
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )
@@ -1339,28 +1432,109 @@ where
         panic!("a <patch> carries bytes");
     };
     let patch = waproto::codec::syncd_patch_decode(bytes).expect("the patch should decode");
-    assert_eq!(patch.mutations.len(), 1, "verbs send one mutation each");
-    let mutation = &patch.mutations[0];
-    let operation = mutation
-        .operation
-        .expect("every mutation states its operation")
-        .as_known()
-        .expect("and it is a known one");
     let keys = expand_app_state_keys(&[5u8; 32]);
-    let (decoded, _) = decode_record(
-        operation,
-        mutation.record.as_option().expect("mutation has a record"),
-        &keys,
-        &key_id,
-        true,
-    )
-    .expect("the record we just wrote should decode and verify");
-    decoded
+    patch
+        .mutations
+        .iter()
+        .map(|mutation| {
+            let operation = mutation
+                .operation
+                .expect("every mutation states its operation")
+                .as_known()
+                .expect("and it is a known one");
+            let (decoded, _) = decode_record(
+                operation,
+                mutation.record.as_option().expect("mutation has a record"),
+                &keys,
+                key_id.as_slice(),
+                wacore::appstate::MacValidation::Enabled,
+            )
+            .expect("the record we just wrote should decode and verify");
+            decoded
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn archive_and_pin_clear_each_other_in_one_patch() {
+        for archive_first in [true, false] {
+            let range = message_range(1234, Some(1200), []);
+            let expected = range.clone();
+            let patch = capture_app_state_patch("regular_low", move |client| async move {
+                let chat = Jid::lid("1234");
+                if archive_first {
+                    client.chat_actions().archive_chat(&chat, Some(range)).await
+                } else {
+                    client
+                        .chat_actions()
+                        .pin_chat_with_range(&chat, Some(range))
+                        .await
+                }
+            })
+            .await;
+            assert_eq!(patch.len(), 2);
+            let (archive, pin) = if archive_first {
+                (&patch[0], &patch[1])
+            } else {
+                (&patch[1], &patch[0])
+            };
+            assert_eq!(archive.index, ["archive", "1234@lid"]);
+            assert_eq!(pin.index, ["pin_v1", "1234@lid"]);
+            assert_eq!(archive.operation, wa::syncd_mutation::SyncdOperation::SET);
+            assert_eq!(pin.operation, wa::syncd_mutation::SyncdOperation::SET);
+            let archive = archive.action_value.as_ref().unwrap();
+            let pin = pin.action_value.as_ref().unwrap();
+            assert!(archive.timestamp.is_some());
+            assert_eq!(archive.timestamp, pin.timestamp);
+            let action = archive.archive_chat_action.as_option().unwrap();
+            assert_eq!(action.archived, Some(archive_first));
+            assert_eq!(action.message_range.as_option(), Some(&expected));
+            assert_eq!(
+                pin.pin_action.as_option().unwrap().pinned,
+                Some(!archive_first)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unarchive_and_unpin_only_clear_the_requested_state() {
+        let archive = capture_app_state_mutation("regular_low", |client| async move {
+            client
+                .chat_actions()
+                .unarchive_chat(&Jid::group("1234"), None)
+                .await
+        })
+        .await;
+        assert_eq!(archive.index, ["archive", "1234@g.us"]);
+        assert_eq!(
+            archive
+                .action_value
+                .unwrap()
+                .archive_chat_action
+                .as_option()
+                .unwrap()
+                .archived,
+            Some(false)
+        );
+        let pin = capture_app_state_mutation("regular_low", |client| async move {
+            client.chat_actions().unpin_chat(&Jid::group("1234")).await
+        })
+        .await;
+        assert_eq!(pin.index, ["pin_v1", "1234@g.us"]);
+        assert_eq!(
+            pin.action_value
+                .unwrap()
+                .pin_action
+                .as_option()
+                .unwrap()
+                .pinned,
+            Some(false)
+        );
+    }
 
     #[tokio::test]
     async fn clear_chat_options_preserve_wire_flags_and_ranges() {
@@ -1809,15 +1983,19 @@ mod registry_tests {
                 // The whole payload, not just the JID: the event carries the
                 // mutation's own timestamp, not the moment it was dispatched.
                 assert_eq!(u.timestamp, wacore::time::from_millis_or_now(sent_at));
-                assert!(!u.from_full_sync, "this arrived as an incremental patch");
+                assert!(
+                    !u.sync_origin.is_full_sync(),
+                    "this arrived as an incremental patch"
+                );
             }
             other => panic!("expected ContactRemoved, got {other:?}"),
         }
 
         // ...and a full-sync replay is marked as one.
-        let (_, events) = dispatch_outcome_into_recorder_with(&mutation, true);
+        let (_, events) =
+            dispatch_outcome_into_recorder_with(&mutation, AppStateSyncOrigin::FullSync);
         match &*events[0] {
-            Event::ContactRemoved(u) => assert!(u.from_full_sync),
+            Event::ContactRemoved(u) => assert!(u.sync_origin.is_full_sync()),
             other => panic!("expected ContactRemoved, got {other:?}"),
         }
     }
@@ -1965,7 +2143,10 @@ mod registry_tests {
                         value
                     }),
                 };
-                let (outcome, events) = dispatch_outcome_into_recorder_with(&m, full_sync);
+                let (outcome, events) = dispatch_outcome_into_recorder_with(
+                    &m,
+                    AppStateSyncOrigin::from_full_sync(full_sync),
+                );
                 assert_eq!(
                     outcome,
                     AppStateDispatchOutcome::Malformed("LockChatUpdate")
@@ -2099,7 +2280,8 @@ mod registry_tests {
         let stamps: Vec<_> = mutations
             .iter()
             .map(|m| {
-                let (outcome, events) = dispatch_outcome_into_recorder_with(m, true);
+                let (outcome, events) =
+                    dispatch_outcome_into_recorder_with(m, AppStateSyncOrigin::FullSync);
                 let AppStateDispatchOutcome::Event(name) = outcome else {
                     panic!("{:?} dispatched no event: {outcome:?}", m.index);
                 };
@@ -2186,7 +2368,8 @@ mod registry_tests {
         let seen: Arc<Mutex<Vec<Arc<Event>>>> = Arc::new(Mutex::new(Vec::new()));
         bus.subscribe_handler(Arc::new(Recorder(seen.clone())))
             .detach();
-        let outcome = dispatch_chat_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome =
+            dispatch_chat_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
         let events = seen.lock().unwrap().clone();
         (outcome, events)
     }
@@ -2249,7 +2432,7 @@ mod registry_tests {
 
     fn dispatch_outcome_into_recorder_with(
         m: &Mutation,
-        full_sync: bool,
+        sync_origin: AppStateSyncOrigin,
     ) -> (AppStateDispatchOutcome, Vec<std::sync::Arc<Event>>) {
         use std::sync::{Arc, Mutex};
         use wacore::types::events::{CoreEventBus, EventHandler, EventInterest};
@@ -2268,7 +2451,7 @@ mod registry_tests {
         let seen: Arc<Mutex<Vec<Arc<Event>>>> = Arc::new(Mutex::new(Vec::new()));
         bus.subscribe_handler(Arc::new(Recorder(seen.clone())))
             .detach();
-        let outcome = dispatch_chat_mutation_outcome(&bus, &mut m.clone(), full_sync);
+        let outcome = dispatch_chat_mutation_outcome(&bus, &m.clone(), sync_origin);
         let events = seen.lock().unwrap().clone();
         (outcome, events)
     }

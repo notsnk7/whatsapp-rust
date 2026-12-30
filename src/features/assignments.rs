@@ -12,7 +12,7 @@ use wa::syncd_mutation::SyncdOperation;
 use wacore::appstate::schemas;
 use wacore::store::error::{Result as StoreResult, StoreError};
 pub use wacore::types::events::BusinessAgent;
-use wacore::types::events::{ChatAssignmentUpdate, DeviceAgentUpdate, Event};
+use wacore::types::events::{AppStateSyncOrigin, ChatAssignmentUpdate, DeviceAgentUpdate, Event};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -636,10 +636,162 @@ fn parse(m: &Mutation) -> Option<Change> {
 /// hosts that need the directory itself should use the `*_if_complete`
 /// reads, which evaluate completeness inside the same lock hold as the
 /// read instead of asking callers to revalidate across two calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ChatAssignmentsReadiness {
     Complete,
     Incomplete,
+}
+
+/// One chat's persisted assignment to a business agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ChatAssignment {
+    pub chat_jid: Jid,
+    /// The owning agent's ID, or `None` for an explicit clear
+    /// (unassignment). A clear is kept, not dropped: recorded under
+    /// one alias form, it can supersede an older assignment under
+    /// the other form, and dropping it would report that older
+    /// owner as current. The agent record itself may not have
+    /// synced yet, so an ID here is not guaranteed to appear in
+    /// [`ChatAssignmentsView::agents`].
+    pub agent_id: Option<String>,
+    /// Orders competing alias forms (PN and LID) of the same chat:
+    /// when both forms carry an entry, the higher sequence is the
+    /// later one. Only relative order within one view matters.
+    pub sequence: u64,
+}
+
+/// The persisted business agents directory, read without a live
+/// [`Client`]: the agents and chat assignments a store holds for a
+/// paused or logged-out account, an export, or an admin view.
+///
+/// `readiness` is always [`ChatAssignmentsReadiness::Incomplete`]
+/// here: completeness is earned only by an in-session snapshot
+/// discharge (see [`ChatAssignmentsReadiness`]), and no durable row
+/// proves it, so a persisted view never claims the collection is
+/// whole. Agents include soft-deleted records, sorted by ID, with
+/// `is_me` and the primary agent's name resolved from the stored
+/// device exactly as [`ChatAssignments::agents`] resolves them.
+/// Assignments are sorted lexically by chat JID and include
+/// explicit clears; both alias forms of a chat may appear, with
+/// [`ChatAssignment::sequence`] ordering them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ChatAssignmentsView {
+    pub readiness: ChatAssignmentsReadiness,
+    pub agents: Vec<BusinessAgent>,
+    pub assignments: Vec<ChatAssignment>,
+}
+
+impl ChatAssignmentsView {
+    /// Read the persisted directory from `backend`, without a live
+    /// [`Client`]. `Ok(None)` means the store holds no directory
+    /// row: the collection never synced into this store, or the
+    /// backend does not persist the directory. A row that cannot be
+    /// decoded is a typed [`StoreError::Serialization`], the same
+    /// error the live reads report for it.
+    pub async fn read_persisted<B: wacore::store::traits::Backend + ?Sized>(
+        backend: &B,
+    ) -> StoreResult<Option<Self>> {
+        let Some(bytes) = backend.read_business_directory().await? else {
+            return Ok(None);
+        };
+        let directory = decode_directory(&bytes)?;
+        // The device only resolves agent presentation (`is_me`, the
+        // primary agent's name); a store whose device row is gone
+        // still yields its directory, unresolved.
+        let device = backend.load().await?;
+        Ok(Some(Self::from_directory(&directory, device.as_ref())?))
+    }
+
+    fn from_directory(
+        directory: &Directory,
+        device: Option<&wacore::store::Device>,
+    ) -> StoreResult<Self> {
+        Ok(Self {
+            readiness: ChatAssignmentsReadiness::Incomplete,
+            agents: directory
+                .sorted_agents()
+                .into_iter()
+                .map(|(id, agent)| describe_agent(id, agent, device))
+                .collect(),
+            assignments: directory
+                .sorted_chats()
+                .into_iter()
+                .map(|(key, entry)| {
+                    Ok(ChatAssignment {
+                        chat_jid: parse_persisted_chat_key(key)?,
+                        agent_id: (!entry.agent.is_empty()).then(|| entry.agent.clone()),
+                        sequence: entry.sequence & !LIVE_ORDER_TAG,
+                    })
+                })
+                .collect::<StoreResult<Vec<_>>>()?,
+        })
+    }
+}
+
+/// Decode one persisted directory row. Pending comparisons are flat
+/// by invariant; a nested one is corruption, reported typed like
+/// any other unreadable row. The live loader and the persisted view
+/// share this so both reject exactly the same rows.
+fn decode_directory(bytes: &[u8]) -> StoreResult<Directory> {
+    let directory: Directory =
+        serde_json::from_slice(bytes).map_err(|e| StoreError::Serialization(Box::new(e)))?;
+    if let Some(pending) = directory.pending.as_ref()
+        && (pending.previous.is_some() || pending.pending.is_some())
+    {
+        return Err(StoreError::Serialization(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nested pending directory comparison",
+        ))));
+    }
+    // Chat keys deserialize as plain strings; sync only ever writes
+    // JIDs, so a key that is not one is corruption, reported typed
+    // instead of silently dropping that assignment from every read.
+    for key in directory.chats.keys().chain(
+        directory
+            .pending
+            .iter()
+            .flat_map(|pending| pending.chats.keys()),
+    ) {
+        parse_persisted_chat_key(key)?;
+    }
+    Ok(directory)
+}
+
+fn parse_persisted_chat_key(key: &str) -> StoreResult<Jid> {
+    key.parse::<Jid>()
+        .ok()
+        .filter(|jid| !jid.user.is_empty())
+        .ok_or_else(|| {
+            StoreError::Serialization(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "persisted assignment key is not a JID",
+            )))
+        })
+}
+
+/// Present one stored agent record. With the account's device, the
+/// primary agent takes the device push name and `is_me` marks the
+/// agent on this device; without it, the stored name stands and no
+/// agent is `is_me`.
+fn describe_agent(id: &str, a: &Agent, me: Option<&wacore::store::Device>) -> BusinessAgent {
+    let name = match me {
+        Some(me) if a.device_id == Some(0) && !me.push_name.is_empty() => &me.push_name,
+        _ => &a.name,
+    };
+    BusinessAgent::builder()
+        .id(id.to_owned())
+        .name(name.clone())
+        .maybe_device_id(a.device_id)
+        .deleted(a.deleted)
+        .is_me(me.is_some_and(|me| {
+            me.pn
+                .as_ref()
+                .or(me.lid.as_ref())
+                .is_some_and(|jid| Some(i32::from(jid.device)) == a.device_id)
+        }))
+        .build()
 }
 
 /// Linked agents and chat ownership on a WhatsApp Business account with
@@ -674,23 +826,7 @@ impl ChatAssignments<'_> {
 
     fn describe(&self, id: &str, a: &Agent) -> BusinessAgent {
         let me = self.0.persistence_manager.get_device_snapshot();
-        let name = if a.device_id == Some(0) && !me.push_name.is_empty() {
-            &me.push_name
-        } else {
-            &a.name
-        };
-        BusinessAgent::builder()
-            .id(id.to_owned())
-            .name(name.clone())
-            .maybe_device_id(a.device_id)
-            .deleted(a.deleted)
-            .is_me(
-                me.pn
-                    .as_ref()
-                    .or(me.lid.as_ref())
-                    .is_some_and(|jid| Some(i32::from(jid.device)) == a.device_id),
-            )
-            .build()
+        describe_agent(id, a, Some(&me.core))
     }
 
     #[inline(never)]
@@ -704,20 +840,8 @@ impl ChatAssignments<'_> {
         else {
             return Ok(None);
         };
-        let directory: Directory =
-            serde_json::from_slice(&bytes).map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        let directory = Some(directory);
-        // Pending comparisons are flat by invariant; a nested one is
-        // corruption, reported typed like any other unreadable row.
-        if let Some(pending) = directory.as_ref().and_then(|d| d.pending.as_ref())
-            && (pending.previous.is_some() || pending.pending.is_some())
-        {
-            return Err(StoreError::Serialization(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "nested pending directory comparison",
-            ))));
-        }
-        Ok(directory.map(|directory| (bytes, directory)))
+        let directory = decode_directory(&bytes)?;
+        Ok(Some((bytes, directory)))
     }
 
     #[cfg(test)]
@@ -2261,13 +2385,13 @@ impl ChatAssignments<'_> {
         // Phase 2: emit synchronously. No awaits remain in this phase, so
         // cancellation cannot land halfway through the announcements.
         for jid in chat_clears {
-            self.emit_chat(jid, None, true);
+            self.emit_chat(jid, None, AppStateSyncOrigin::FullSync);
         }
         for id in agent_removals {
             self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
                 DeviceAgentUpdate::builder()
                     .agent_id(id)
-                    .from_full_sync(true)
+                    .sync_origin(AppStateSyncOrigin::FullSync)
                     .build(),
             ));
         }
@@ -2328,7 +2452,7 @@ impl ChatAssignments<'_> {
     pub(crate) async fn dispatch(
         &self,
         m: &Mutation,
-        full: bool,
+        sync_origin: AppStateSyncOrigin,
         ctx: Option<(u64, u32, u32)>,
     ) -> AppStateDispatchOutcome {
         if m.index[0] == schemas::CHAT_ASSIGNMENT.name && m.operation == SyncdOperation::Remove {
@@ -2376,7 +2500,7 @@ impl ChatAssignments<'_> {
             .apply(
                 &mut current.directory,
                 change,
-                Some(full),
+                Some(sync_origin),
                 committed_alternate,
             )
             .await;
@@ -2422,12 +2546,12 @@ impl ChatAssignments<'_> {
         outcome
     }
 
-    fn emit_chat(&self, jid: Jid, id: Option<String>, full: bool) {
+    fn emit_chat(&self, jid: Jid, id: Option<String>, sync_origin: AppStateSyncOrigin) {
         self.0.core.event_bus.dispatch(Event::ChatAssignmentUpdate(
             ChatAssignmentUpdate::builder()
                 .chat_jid(jid)
                 .maybe_agent_id(id)
-                .from_full_sync(full)
+                .sync_origin(sync_origin)
                 .build(),
         ));
     }
@@ -2437,7 +2561,7 @@ impl ChatAssignments<'_> {
         &self,
         d: &mut Directory,
         change: Change,
-        emit: Option<bool>,
+        emit: Option<AppStateSyncOrigin>,
         committed_alternate: Option<CommittedAlternate>,
     ) -> (AppStateDispatchOutcome, Option<ChatTouch>, bool) {
         match change {
@@ -2455,12 +2579,12 @@ impl ChatAssignments<'_> {
                     }
                 }
                 let mut rank_changed = false;
-                if let Some(full) = emit {
+                if let Some(sync_origin) = emit {
                     self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
                         DeviceAgentUpdate::builder()
                             .agent_id(id.clone())
                             .maybe_agent(d.agent(&id).map(|a| self.describe(&id, a)))
-                            .from_full_sync(full)
+                            .sync_origin(sync_origin)
                             .build(),
                     ));
                     if new {
@@ -2502,7 +2626,7 @@ impl ChatAssignments<'_> {
                                 rank_changed |=
                                     d.refresh_announced_owner(key, &id, verified.as_deref());
                             }
-                            self.emit_chat(chat, Some(id.clone()), full);
+                            self.emit_chat(chat, Some(id.clone()), sync_origin);
                         }
                     }
                 }
@@ -2613,8 +2737,8 @@ impl ChatAssignments<'_> {
                     // does, even when the owner is unchanged.
                     rank_changed = d.refresh_announced_owner(&key, owner, verified_alt.as_deref());
                 }
-                if let Some(full) = emit {
-                    self.emit_chat(chat, id, full);
+                if let Some(sync_origin) = emit {
+                    self.emit_chat(chat, id, sync_origin);
                 }
                 (
                     AppStateDispatchOutcome::Event("ChatAssignmentUpdate"),
@@ -2704,7 +2828,7 @@ mod tests {
             .await
     }
 
-    async fn sync(client: &Client, mut batch: Vec<Mutation>, replace: bool) {
+    async fn sync(client: &Client, batch: Vec<Mutation>, replace: bool) {
         // Mirror the production lifecycle: one operation spans
         // preparation, commit, publication, and dispatch, and its
         // explicit end disarms the slot markers. Without the end, the
@@ -2724,8 +2848,8 @@ mod tests {
         hash[0] = version as u8;
         let state = wacore::appstate::hash::HashState {
             version,
-            hash,
-            bootstrapped: true,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = client
@@ -2744,11 +2868,11 @@ mod tests {
             client.chat_assignments().publish_replacement(attempt).await;
         }
         let total = batch.len();
-        for (n, m) in batch.iter_mut().enumerate() {
+        for (n, m) in batch.iter().enumerate() {
             client
                 .dispatch_app_state_mutation(
                     m,
-                    replace,
+                    AppStateSyncOrigin::from_full_sync(replace),
                     (schemas::WAPatchName::Regular, version, n + 1, total),
                 )
                 .await;
@@ -2991,6 +3115,138 @@ mod tests {
         );
         assert_eq!(api.agents_if_complete().await.unwrap(), Some(vec![]));
         assert!(api.agents().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn persisted_view_reads_the_directory_without_a_client() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![
+                agent("b", Some(2), true),
+                agent("a", Some(0), false),
+                chat("peer@lid", Some("a")),
+                chat("peer@s.whatsapp.net", Some("b")),
+                chat("alpha@s.whatsapp.net", None),
+                chat("ghost@s.whatsapp.net", Some("missing")),
+            ],
+            true,
+        )
+        .await;
+        finish_current(&api).await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+        // The stored device resolves the primary agent exactly as the
+        // live read does, even with no client holding the store.
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(
+                "owner@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetPushName("Owner".into()))
+            .await;
+        // Commands only mark the snapshot dirty; flush so the read
+        // below sees the device as persisted, not as cached.
+        client.persistence_manager.flush().await.unwrap();
+        drop(client);
+
+        let view = ChatAssignmentsView::read_persisted(&*backend)
+            .await
+            .unwrap()
+            .expect("the synced directory row is persisted");
+        // A durable row never proves completeness: the in-session
+        // discharge that earned `Complete` above does not persist.
+        assert_eq!(view.readiness, ChatAssignmentsReadiness::Incomplete);
+        assert_eq!(
+            view.agents
+                .iter()
+                .map(|agent| (
+                    agent.id.as_str(),
+                    agent.name.as_str(),
+                    agent.deleted,
+                    agent.is_me
+                ))
+                .collect::<Vec<_>>(),
+            vec![("a", "Owner", false, true), ("b", "b", true, false)],
+            "agents sort by ID, keep soft deletes, and resolve is_me"
+        );
+        assert_eq!(
+            view.assignments
+                .iter()
+                .map(|assignment| (
+                    assignment.chat_jid.to_string(),
+                    assignment.agent_id.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha@s.whatsapp.net".to_owned(), None),
+                ("ghost@s.whatsapp.net".to_owned(), Some("missing")),
+                ("peer@lid".to_owned(), Some("a")),
+                ("peer@s.whatsapp.net".to_owned(), Some("b")),
+            ],
+            "clears stay visible and an unsynced agent stays referenced"
+        );
+        let lid = &view.assignments[2];
+        let pn = &view.assignments[3];
+        assert!(
+            lid.sequence < pn.sequence,
+            "sequence orders the alias forms: the later assignment wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_view_is_none_without_a_row_and_typed_on_corruption() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        assert_eq!(
+            ChatAssignmentsView::read_persisted(&*backend)
+                .await
+                .unwrap(),
+            None,
+            "no directory row is absence, not an empty directory"
+        );
+
+        // Seed rows the live loader would reject: undecodable bytes,
+        // a nested pending comparison, and a chat key that is not a
+        // JID.
+        for bytes in [
+            b"not json".to_vec(),
+            br#"{"agents":{},"chats":{},"pending":{"agents":{},"chats":{},"pending":{"agents":{},"chats":{}}}}"#
+                .to_vec(),
+            br#"{"agents":{},"chats":{"not-a-jid":"a"}}"#.to_vec(),
+        ] {
+            let state = wacore::appstate::hash::HashState {
+                version: 1,
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
+                ..Default::default()
+            };
+            commit_prepared(
+                &(backend.clone() as Arc<dyn wacore::store::traits::Backend>),
+                state,
+                wacore::appstate_sync::PreparedBusinessAssignments {
+                    bytes,
+                    attempt: 0,
+                    replace: true,
+                    lease: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    ChatAssignmentsView::read_persisted(&*backend).await,
+                    Err(StoreError::Serialization(_))
+                ),
+                "a corrupt row is a typed error, never an empty view"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3429,7 +3685,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -4496,7 +4752,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -4515,12 +4771,25 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend2, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
-            .await;
-        api.dispatch(&chat(lid, None), true, Some((2, 2, 3))).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
-        api.dispatch(&chat(pn, Some("a")), true, Some((2, 3, 3)))
-            .await;
+        api.dispatch(
+            &chat(pn, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 3, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
         api.end_operation().await;
         drop(operation);
@@ -4568,7 +4837,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -4587,12 +4856,25 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&chat(lid, None), true, Some((2, 1, 3))).await;
+        api.dispatch(
+            &chat(lid, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
-        api.dispatch(&chat(pn, Some("c")), true, Some((2, 2, 3)))
-            .await;
-        api.dispatch(&agent("c", None, false), true, Some((2, 3, 3)))
-            .await;
+        api.dispatch(
+            &chat(pn, Some("c")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 3, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
         api.end_operation().await;
         drop(operation);
@@ -4983,7 +5265,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -4998,10 +5280,18 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation);
         assert!(
@@ -5058,7 +5348,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5069,9 +5359,18 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(lid, None), true, Some((2, 2, 2))).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation);
         assert!(
@@ -5115,7 +5414,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let unrelated = || Mutation {
@@ -5140,10 +5439,18 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 4)))
-            .await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 4)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 4)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 4)),
+        )
+        .await;
         // Positions 3 and 4 are foreign mutations. Production
         // routing never calls assignment dispatch for them.
         {
@@ -5196,7 +5503,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut malformed = chat(lid, None);
@@ -5209,9 +5516,15 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 2)))
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        let outcome = api
+            .dispatch(&malformed, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
             .await;
-        let outcome = api.dispatch(&malformed, true, Some((2, 2, 2))).await;
         assert_eq!(
             outcome,
             AppStateDispatchOutcome::Malformed("business assignment")
@@ -5254,7 +5567,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5292,10 +5605,18 @@ mod tests {
             .lid_pn_cache
             .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
             .await;
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5312,8 +5633,12 @@ mod tests {
         }
         // No preparation covered version 3. Dispatch resolves
         // the live cache, which now links the pair.
-        api.dispatch(&chat(lid, Some("a")), true, Some((3, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 1)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5361,7 +5686,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5378,8 +5703,12 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
         api.flush_pending_prune().await;
         {
             let slot = api.directory().lock().await;
@@ -5393,8 +5722,12 @@ mod tests {
                 "second position resolution survived the flush"
             );
         }
-        api.dispatch(&chat(lid2, Some("b")), true, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid2, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5452,7 +5785,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5469,10 +5802,18 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 3)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
         let stale = api
-            .dispatch(&chat(lid2, Some("b")), true, Some((1, 2, 3)))
+            .dispatch(
+                &chat(lid2, Some("b")),
+                AppStateSyncOrigin::FullSync,
+                Some((1, 2, 3)),
+            )
             .await;
         assert_eq!(
             stale,
@@ -5509,7 +5850,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5536,8 +5877,12 @@ mod tests {
         }
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid2, Some("b")), true, Some((3, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid2, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5577,7 +5922,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5586,8 +5931,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state, prepared).await.unwrap();
-        api.dispatch(&chat(lid, Some("a")), true, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5654,7 +6003,7 @@ mod tests {
         let patch_clear = vec![chat(lid2, None)];
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5668,7 +6017,7 @@ mod tests {
         api.confirm_business_commit(2, 4).await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5680,7 +6029,7 @@ mod tests {
         api.confirm_business_commit(3, 5).await;
         let state4 = wacore::appstate::hash::HashState {
             version: 4,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5706,7 +6055,7 @@ mod tests {
         for (index, mutation) in combined.iter().enumerate() {
             api.dispatch(
                 mutation,
-                true,
+                AppStateSyncOrigin::FullSync,
                 Some((4, u32::try_from(index + 1).unwrap(), total)),
             )
             .await;
@@ -5773,7 +6122,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5785,7 +6134,7 @@ mod tests {
         api.confirm_business_commit(2, 1).await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let failed = api
@@ -5800,8 +6149,12 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         api.clear_committed_alternates(2, 1).await;
         assert!(
             api.assigned_agent(&pn.parse().unwrap())
@@ -5867,7 +6220,7 @@ mod tests {
         let _ = (unrelated(), unrelated());
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5879,8 +6232,12 @@ mod tests {
         api.confirm_business_commit(3, 3).await;
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((3, 3, 3)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 3, 3)),
+        )
+        .await;
         api.clear_committed_alternates(3, 3).await;
         assert!(
             api.assigned_agent(&pn.parse().unwrap())
@@ -5935,7 +6292,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5961,7 +6318,7 @@ mod tests {
             .unwrap();
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         assert!(
@@ -5974,8 +6331,12 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         api.clear_committed_alternates(2, 1).await;
         assert!(
             api.assigned_agent(&pn.parse().unwrap())
@@ -6081,7 +6442,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -6106,7 +6467,7 @@ mod tests {
         let op2 = api2.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared2 = api2
@@ -6618,8 +6979,8 @@ mod tests {
                 true,
                 &wacore::appstate::hash::HashState {
                     version: 999,
-                    hash: [7u8; 128],
-                    bootstrapped: true,
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7u8; 128]),
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -6672,8 +7033,8 @@ mod tests {
                     true,
                     &wacore::appstate::hash::HashState {
                         version: 2,
-                        hash: [9u8; 128],
-                        bootstrapped: true,
+                        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([9u8; 128]),
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                 )
@@ -6749,11 +7110,19 @@ mod tests {
             "sync fixture ends its operation like a production sync task"
         );
         // A newer assignment dispatches first (reconnect won the race).
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 1)),
+        )
+        .await;
         // The delayed older assignment arrives afterwards.
-        api.dispatch(&chat(peer, Some("a")), false, Some((1, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            Some((1, 1, 1)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -6780,8 +7149,12 @@ mod tests {
         )
         .await;
         // Two valid changes in one version apply in position order.
-        api.dispatch(&chat(peer, Some("b")), false, Some((5, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((5, 1, 2)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -6790,8 +7163,12 @@ mod tests {
                 .id,
             "b"
         );
-        api.dispatch(&chat(peer, Some("a")), false, Some((5, 2, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            Some((5, 2, 2)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -6801,8 +7178,12 @@ mod tests {
             "a"
         );
         // A duplicate replay of the first item does not regress the view.
-        api.dispatch(&chat(peer, Some("b")), false, Some((5, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((5, 1, 2)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -6828,8 +7209,12 @@ mod tests {
             false,
         )
         .await;
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 1)),
+        )
+        .await;
         // A delayed snapshot completion publishes without a preceding
         // replacement preparation in this generation.
         api.publish_replacement(999).await;
@@ -6876,7 +7261,7 @@ mod tests {
             let _operation = api.begin_operation().await;
             let state = wacore::appstate::hash::HashState {
                 version,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             let prepared = api
@@ -6891,10 +7276,18 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state, prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((version, 1, 2)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 2)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((version, 1, 2)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((version, 2, 2)),
+            )
+            .await;
             finish_current(&api).await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(
@@ -6921,7 +7314,7 @@ mod tests {
             let _operation = api.begin_operation().await;
             let state = wacore::appstate::hash::HashState {
                 version: version + 1,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             let prepared = api
@@ -6932,8 +7325,12 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state, prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("b", None, false), true, Some((version + 1, 1, 1)))
-                .await;
+            api.dispatch(
+                &agent("b", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((version + 1, 1, 1)),
+            )
+            .await;
             finish_current(&api).await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(
@@ -6991,7 +7388,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -7021,7 +7418,7 @@ mod tests {
         // the commit lands durably but reports an error.
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let bytes = api
@@ -7054,7 +7451,7 @@ mod tests {
                 false,
                 &wacore::appstate::hash::HashState {
                     version: 3,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -7081,7 +7478,7 @@ mod tests {
         // reconciles the live view before anything serves from it.
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -7161,7 +7558,7 @@ mod tests {
         flag.store(true, Ordering::SeqCst);
         let state = wacore::appstate::hash::HashState {
             version: 99,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let bytes = api
@@ -7223,7 +7620,7 @@ mod tests {
             .map_or(1, |s| s.version + 1);
         let state = wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -7240,10 +7637,18 @@ mod tests {
         api.publish_replacement(attempt).await;
         // Batch positions run over ALL regular mutations: position 3 is an
         // unrelated action dispatched through other handlers.
-        api.dispatch(&agent("a", None, false), true, Some((version, 1, 3)))
-            .await;
-        api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 3)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((version, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((version, 2, 3)),
+        )
+        .await;
         finish_current(&api).await;
         let got = recorder.0.lock().unwrap();
         assert_eq!(
@@ -7285,7 +7690,7 @@ mod tests {
         };
         let state = wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -7319,8 +7724,18 @@ mod tests {
         let peer = "peer@s.whatsapp.net";
         // Live-only assignments, as on a backend without directory support:
         // mutations dispatch into the live view, nothing is durable.
-        api.dispatch(&agent("a", None, false), false, None).await;
-        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
         assert!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7334,7 +7749,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 5,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -7349,7 +7764,7 @@ mod tests {
                 false,
                 &wacore::appstate::hash::HashState {
                     version: 6,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -7383,7 +7798,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_a = api.prepare(&[], true, &state2).await.unwrap().unwrap();
@@ -7392,7 +7807,7 @@ mod tests {
         // A newer snapshot prepares before the delayed A publication lands.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_b = api
@@ -7436,8 +7851,18 @@ mod tests {
         let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
         let api = client.chat_assignments();
         let peer = "peer@s.whatsapp.net";
-        api.dispatch(&agent("a", None, false), false, None).await;
-        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
         assert!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7457,7 +7882,9 @@ mod tests {
             error: None,
         };
         let processor = client.get_app_state_processor().clone();
-        let result = processor.process_patch_list(list, false).await;
+        let result = processor
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await;
         assert!(result.is_err());
         // No manual reconcile or prepare ran in between.
         assert!(
@@ -7481,7 +7908,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -7524,7 +7951,7 @@ mod tests {
         let second = "second@s.whatsapp.net";
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Client 1: seed, then page 1 of a replacement snapshot (only
@@ -7571,12 +7998,24 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(2), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
-                .await;
-            api.dispatch(&chat(second, None), true, Some((2, 3, 3)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 1, 3)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 2, 3)),
+            )
+            .await;
+            api.dispatch(
+                &chat(second, None),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 3, 3)),
+            )
+            .await;
             api.flush_pending_prune().await;
             // A prepared replacement that never commits changes nothing.
             let _uncommitted = api
@@ -7639,10 +8078,18 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(3), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((3, 1, 2)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((3, 2, 2)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((3, 1, 2)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((3, 2, 2)),
+            )
+            .await;
             let prepared = api.prepare(&[], false, &state(4)).await.unwrap().unwrap();
             commit_prepared(&backend, state(4), prepared).await.unwrap();
             finish_current(&api).await;
@@ -7660,7 +8107,7 @@ mod tests {
                         })
                         .count(),
                     got.iter().all(|e| {
-                        !matches!(&**e, Event::DeviceAgentUpdate(a) if !a.from_full_sync)
+                        !matches!(&**e, Event::DeviceAgentUpdate(a) if !a.sync_origin.is_full_sync())
                     }),
                 )
             };
@@ -7722,7 +8169,7 @@ mod tests {
         let peer = "peer@s.whatsapp.net";
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Client 1: seed, complete replacement 1 (removing b) and finish
@@ -7765,10 +8212,18 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(2), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 2)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 1, 2)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 2, 2)),
+            )
+            .await;
             finish_current(&api).await;
             assert_eq!(
                 recorder
@@ -7966,7 +8421,7 @@ mod tests {
         let backend = client.persistence_manager.backend();
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
@@ -8027,7 +8482,7 @@ mod tests {
         let backend = client.persistence_manager.backend();
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Snapshot removes the chat assignment; publish but do not finish.
@@ -8039,8 +8494,12 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state(2), prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         let token = api.snapshot_attempt().await;
         store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let finisher = {
@@ -8123,7 +8582,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8136,8 +8595,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state, prepared).await.unwrap();
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
         drop(operation);
         // The next read reconciles with committed storage on its own.
         assert_eq!(
@@ -8157,8 +8620,12 @@ mod tests {
             "committed agent c visible after cancelled dispatch"
         );
         // A later unrelated mutation applies on the reconciled view.
-        api.dispatch(&chat(second, Some("b")), false, Some((3, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(second, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 1, 1)),
+        )
+        .await;
         assert_eq!(
             api.assigned_chats("b").await.unwrap(),
             vec![peer.parse::<Jid>().unwrap(), second.parse::<Jid>().unwrap(),]
@@ -8177,7 +8644,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8238,7 +8705,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -8255,7 +8722,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8299,7 +8766,7 @@ mod tests {
         );
         let state = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8319,7 +8786,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
@@ -8355,7 +8822,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8368,8 +8835,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state, prepared).await.unwrap();
-        api.dispatch(&chat(peer, Some("c")), false, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
         drop(operation);
         // A clean second operation before any read must still recover
         // the undispatched agent item, even though the live version
@@ -8377,7 +8848,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
@@ -8417,7 +8888,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8431,7 +8902,8 @@ mod tests {
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
-        api.dispatch(&remove_b, true, Some((2, 1, 1))).await;
+        api.dispatch(&remove_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
         api.flush_pending_prune().await;
         drop(operation);
         let stored: Directory =
@@ -8518,7 +8990,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8536,11 +9008,20 @@ mod tests {
         let mut remove_c = agent("c", None, false);
         remove_c.operation = SyncdOperation::Remove;
         remove_c.action_value = None;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
+        api.dispatch(&remove_c, AppStateSyncOrigin::FullSync, Some((2, 3, 3)))
             .await;
-        api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
-            .await;
-        api.dispatch(&remove_c, true, Some((2, 3, 3))).await;
         let _ = Ordering::SeqCst;
         PruneScenario {
             client,
@@ -8764,7 +9245,7 @@ mod tests {
         let garbage = b"{\"agents\":".to_vec();
         let state1 = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         backend
@@ -8779,7 +9260,7 @@ mod tests {
             .unwrap();
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Incremental preparation still needs the old directory.
@@ -8833,10 +9314,18 @@ mod tests {
             .await
             .unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), false, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("a")), false, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 2, 2)),
+        )
+        .await;
         assert!(api.finish_snapshot(Some(attempt)).await);
         assert_eq!(
             recorded_events(&recorder),
@@ -8855,7 +9344,7 @@ mod tests {
         // Empty genesis over a fresh malformed blob also recovers.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         backend
@@ -8897,7 +9386,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8912,11 +9401,19 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(backend, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent(id, None, false), true, Some((version, 1, 2)))
-            .await;
+        api.dispatch(
+            &agent(id, None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((version, 1, 2)),
+        )
+        .await;
         if dispatch_chat {
-            api.dispatch(&chat(peer, Some(id)), true, Some((version, 2, 2)))
-                .await;
+            api.dispatch(
+                &chat(peer, Some(id)),
+                AppStateSyncOrigin::FullSync,
+                Some((version, 2, 2)),
+            )
+            .await;
         }
         api.end_operation().await;
         drop(operation);
@@ -8997,7 +9494,7 @@ mod tests {
         // Final snapshot D contains only agent d, no chat assignment.
         let state4 = wacore::appstate::hash::HashState {
             version: 4,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let op_d = api.begin_operation().await;
@@ -9009,8 +9506,12 @@ mod tests {
         let attempt_d = prepared.attempt;
         commit_prepared(&backend, state4, prepared).await.unwrap();
         api.publish_replacement(attempt_d).await;
-        api.dispatch(&agent("d", None, false), true, Some((4, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("d", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((4, 1, 1)),
+        )
+        .await;
         assert!(api.finish_snapshot(Some(attempt_d)).await);
         api.end_operation().await;
         drop(op_d);
@@ -9055,7 +9556,7 @@ mod tests {
         let publish_only = |version: u64, id: &'static str| {
             let state = wacore::appstate::hash::HashState {
                 version,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             let api = &api;
@@ -9131,7 +9632,7 @@ mod tests {
         let op1 = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9144,14 +9645,23 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state2, prepared).await.unwrap();
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 3)))
-            .await;
-        api.dispatch(&chat(peer, Some("b")), true, Some((2, 2, 3)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
         let mut remove_a = agent("a", None, false);
         remove_a.operation = SyncdOperation::Remove;
         remove_a.action_value = None;
-        api.dispatch(&remove_a, true, Some((2, 3, 3))).await;
+        api.dispatch(&remove_a, AppStateSyncOrigin::FullSync, Some((2, 3, 3)))
+            .await;
         flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         api.end_operation().await;
@@ -9162,7 +9672,7 @@ mod tests {
         let op2 = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9177,10 +9687,18 @@ mod tests {
         let attempt2 = prepared.attempt;
         commit_prepared(&backend, state3, prepared).await.unwrap();
         api.publish_replacement(attempt2).await;
-        api.dispatch(&agent("c", None, false), true, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("c")), true, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 2, 2)),
+        )
+        .await;
         flag.store(false, Ordering::SeqCst);
         api.flush_pending_prune().await;
         assert!(api.finish_snapshot(Some(attempt2)).await);
@@ -9254,7 +9772,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let _prepared = api
@@ -9330,7 +9848,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut remove_c = agent("c", None, false);
@@ -9344,9 +9862,14 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(&remove_c, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
             .await;
-        api.dispatch(&remove_c, true, Some((2, 2, 2))).await;
         cas_flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         assert_eq!(
@@ -9365,7 +9888,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared2 = api
@@ -9470,7 +9993,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut remove_c = agent("c", None, false);
@@ -9484,9 +10007,14 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(&remove_c, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
             .await;
-        api.dispatch(&remove_c, true, Some((2, 2, 2))).await;
         cas_flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         let committed_row = backing
@@ -9501,7 +10029,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared2 = api
@@ -9531,7 +10059,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 9,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -9567,7 +10095,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 10,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -9620,7 +10148,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9699,7 +10227,7 @@ mod tests {
         let op1 = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9712,14 +10240,23 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state2, prepared).await.unwrap();
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 3)))
-            .await;
-        api.dispatch(&chat(peer, Some("b")), true, Some((2, 2, 3)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
         let mut remove_a = agent("a", None, false);
         remove_a.operation = SyncdOperation::Remove;
         remove_a.action_value = None;
-        api.dispatch(&remove_a, true, Some((2, 3, 3))).await;
+        api.dispatch(&remove_a, AppStateSyncOrigin::FullSync, Some((2, 3, 3)))
+            .await;
         flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         api.end_operation().await;
@@ -9729,7 +10266,7 @@ mod tests {
         let op2 = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9776,10 +10313,18 @@ mod tests {
         );
         assert_eq!(assigned_before, None);
         // Dispatch now emits d exactly once.
-        api.dispatch(&agent("d", None, false), true, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("d")), true, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("d", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("d")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 2, 2)),
+        )
+        .await;
         flag.store(false, Ordering::SeqCst);
         api.flush_pending_prune().await;
         assert!(api.finish_snapshot(Some(attempt2)).await);
@@ -9835,7 +10380,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9846,9 +10391,18 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, None), true, Some((2, 2, 2))).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.flush_pending_prune().await;
         assert!(
             api.finish_snapshot(Some(attempt)).await,
@@ -9913,7 +10467,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9924,12 +10478,17 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
-        api.dispatch(&remove_b, true, Some((2, 2, 2))).await;
+        api.dispatch(&remove_b, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
+            .await;
         // Row vanishes after having been seen: not unsupported, retryable.
         drop_flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
@@ -10011,7 +10570,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10022,8 +10581,12 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         assert!(api.finish_snapshot(Some(attempt)).await);
         assert_eq!(
             recorded_events(&recorder),
@@ -10051,7 +10614,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10102,7 +10665,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10126,7 +10689,7 @@ mod tests {
         let op2 = api2.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api2
@@ -10135,8 +10698,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state3, prepared).await.unwrap();
-        api2.dispatch(&agent("b", None, false), true, Some((3, 1, 1)))
-            .await;
+        api2.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 1)),
+        )
+        .await;
         assert!(api2.finish_snapshot(None).await);
         assert_eq!(
             recorded_events(&recorder2),
@@ -10163,7 +10730,7 @@ mod tests {
         .await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_a = api
@@ -10195,7 +10762,7 @@ mod tests {
         // stays held by the prepared value.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_b = api
@@ -10255,7 +10822,7 @@ mod tests {
         let a_operation = a.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = a
@@ -10269,13 +10836,14 @@ mod tests {
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
-        a.dispatch(&remove_b, true, Some((2, 1, 1))).await;
+        a.dispatch(&remove_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
         // B finishes its own replacement over the same seeded
         // comparison first, clearing the durable pending obligation.
         let b_operation = b.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = b
@@ -10286,8 +10854,12 @@ mod tests {
         let attempt_b = prepared.attempt;
         commit_prepared(&backend, state, prepared).await.unwrap();
         b.publish_replacement(attempt_b).await;
-        b.dispatch(&agent("a", None, false), true, Some((3, 1, 1)))
-            .await;
+        b.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 1)),
+        )
+        .await;
         finish_current(&b).await;
         drop(b_operation);
         let stored: Directory =
@@ -10345,7 +10917,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
@@ -10530,7 +11102,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 2,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -10607,7 +11179,7 @@ mod tests {
         let operation_a = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_a = api
@@ -10659,8 +11231,12 @@ mod tests {
         // A same-version dispatch landing on its final position while
         // A is still parked is accepted into the live view, but must
         // not disarm A's active lease on version equality.
-        api.dispatch(&agent("b", None, false), false, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 1)),
+        )
+        .await;
         assert!(
             api.directory()
                 .lock()
@@ -10701,7 +11277,7 @@ mod tests {
         // B builds on the landed state.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_b = api
@@ -10741,10 +11317,18 @@ mod tests {
             .expect("B commit landed")
             .unwrap()
             .unwrap();
-        api.dispatch(&agent("c", None, false), false, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("c")), false, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation_b);
         assert_eq!(
@@ -10806,7 +11390,7 @@ mod tests {
         let operation_a = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_a = api
@@ -10851,8 +11435,7 @@ mod tests {
                 )),
                 wacore::appstate::patch_decode::WAPatchName::CriticalBlock,
                 false,
-                false,
-                false,
+                wacore::types::events::AppStateDispatchProvenance::default(),
             )
             .await;
         // Lease intact: a competing writer still waits for A to land
@@ -10898,7 +11481,7 @@ mod tests {
         let operation_b = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_b = api
@@ -10938,10 +11521,18 @@ mod tests {
             .expect("B commit landed")
             .unwrap()
             .unwrap();
-        api.dispatch(&agent("c", None, false), false, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("c")), false, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation_b);
         assert_eq!(
@@ -10981,7 +11572,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -11024,10 +11615,18 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state2, prepared).await.unwrap();
-        api.dispatch(&agent("b", None, false), false, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation);
         assert_eq!(
@@ -11062,7 +11661,7 @@ mod tests {
         remove_b.action_value = None;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -11187,8 +11786,18 @@ mod tests {
         // Legacy memory-only semantics: dispatch populates the live view
         // with no durable directory row behind it. An abandoned armed
         // operation must not wipe that view on the next read.
-        api.dispatch(&agent("a", None, false), false, None).await;
-        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
         let operation = api.begin_operation().await;
         drop(operation);
         assert_eq!(
@@ -11219,7 +11828,7 @@ mod tests {
         let second = "second@s.whatsapp.net";
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         {
@@ -11261,10 +11870,20 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(2), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&remove_a, true, Some((2, 1, 3))).await;
-            api.dispatch(&chat(peer, None), true, Some((2, 2, 3))).await;
-            api.dispatch(&chat(second, Some("a")), true, Some((2, 3, 3)))
+            api.dispatch(&remove_a, AppStateSyncOrigin::FullSync, Some((2, 1, 3)))
                 .await;
+            api.dispatch(
+                &chat(peer, None),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 2, 3)),
+            )
+            .await;
+            api.dispatch(
+                &chat(second, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 3, 3)),
+            )
+            .await;
             api.flush_pending_prune().await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(
@@ -11334,7 +11953,7 @@ mod tests {
                     "regular",
                     wacore::appstate::hash::HashState {
                         version,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                     wacore::store::traits::AppStateCommit::Version,

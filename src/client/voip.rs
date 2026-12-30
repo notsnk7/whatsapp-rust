@@ -3,7 +3,7 @@
 
 #[cfg(feature = "voip-control")]
 use std::sync::Arc;
-#[cfg(feature = "voip-control")]
+#[cfg(feature = "voip-engine-wacore")]
 use std::time::Duration;
 
 #[cfg(not(feature = "voip-control"))]
@@ -297,7 +297,7 @@ impl Client {
             .apply_group_update_if_current(update, generation)
     }
 
-    /// Lock the striped answer-transition lane for `call_id`. Incoming answer registration and
+    /// Lock the answer-transition lane for `call_id`. Incoming answer registration and
     /// answer teardown both use this, preventing a replacement generation from being installed
     /// after the old one is claimed but before its terminal stanza reaches the wire.
     #[cfg(feature = "voip-control")]
@@ -323,14 +323,9 @@ pub enum CallError {
     Send(#[from] ClientError),
     #[error("call_id cannot be empty")]
     EmptyCallId,
-    /// `accept` was called with an `IncomingCall` that is not an `<offer>` (nothing to answer).
-    #[cfg(feature = "voip-control")]
+    /// The event is not an answerable offer.
     #[error("not an incoming call offer")]
     NotAnOffer,
-    /// `accept().start()` was called without PCM or encoded audio endpoints.
-    #[cfg(feature = "voip-control")]
-    #[error("accept() requires audio(...) or encoded_audio(...) before start()")]
-    MissingAudio,
     /// The selected media profile was not present in the incoming offer.
     #[cfg(feature = "voip-control")]
     #[error("incoming offer does not advertise the selected audio rate {0}")]
@@ -412,6 +407,9 @@ impl std::fmt::Debug for CallError {
 impl Voip<'_> {
     /// Reject an incoming call. Fire-and-forget — no server response is expected.
     pub async fn reject(&self, incoming: &IncomingCall) -> Result<(), CallError> {
+        if incoming.is_voice_chat_announcement() {
+            return Err(CallError::NotAnOffer);
+        }
         self.reject_call_inner(
             incoming.action.call_id(),
             &incoming.from,
@@ -422,11 +420,8 @@ impl Voip<'_> {
         .await
     }
 
-    /// Reject a call when its signaling identifiers are already available.
-    /// `peer` is the outer `<call to>` target, while `call_creator` is the
-    /// action's `call-creator` attribute; preserve them separately because
-    /// they may differ for companion-device signaling.
-    /// Fire-and-forget — no server response is expected.
+    /// Reject by signaling identifiers without waiting for a reply. Preserve both the outer
+    /// `peer` and the action's `call_creator`: they can differ for companion devices.
     pub async fn reject_call(
         &self,
         call_id: &str,
@@ -499,7 +494,7 @@ impl Voip<'_> {
     }
 
     /// Begin a native call bound to an existing group. The current roster is resolved at
-    /// [`start`](crate::voip::GroupBoundCall::start), with this account excluded automatically.
+    /// [`start`](crate::voip::ReadyGroupBoundCall::start), with this account excluded automatically.
     /// A two-person group rings its one other member, as WhatsApp's own clients call it.
     #[cfg(feature = "voip-control")]
     pub fn group_call_by_id<'b>(&'b self, group_jid: &'b Jid) -> crate::voip::GroupBoundCall<'b> {
@@ -1497,7 +1492,7 @@ mod tests {
             1,
             "the rejected screen-share transition must stay off the wire"
         );
-        assert!(registry.set_is_video(call_id, generation, true));
+        assert!(registry.set_media(call_id, generation, wacore::types::call::CallMedia::Video));
 
         client
             .voip()
@@ -1655,7 +1650,7 @@ mod tests {
                 .build(),
         );
         let generation = registry.insert(session);
-        assert!(registry.set_is_video(call_id, generation, true));
+        assert!(registry.set_media(call_id, generation, wacore::types::call::CallMedia::Video));
         let transition_lock = registry
             .group_transition_lock(call_id, generation)
             .expect("group transition lane");

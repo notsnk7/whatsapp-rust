@@ -529,7 +529,7 @@ async fn handle_pair_success<'a>(
             // is the same mistake in the other direction: a rejected response
             // would take the displayed code down with it, and nothing puts one
             // back.
-            let signed_identity_for_event = match waproto::codec::adv_signed_device_identity_decode(
+            let mut signed_identity = match waproto::codec::adv_signed_device_identity_decode(
                 self_signed_identity_bytes.as_slice(),
             ) {
                 Ok(identity) => identity,
@@ -558,7 +558,7 @@ async fn handle_pair_success<'a>(
                     &device_snapshot,
                     &jid,
                     persisted_lid.as_ref(),
-                    &signed_identity_for_event,
+                    &signed_identity,
                 )
             {
                 warn!("Rejected native companion paired identity: {error}");
@@ -607,7 +607,7 @@ async fn handle_pair_success<'a>(
                         device.lid_migrated = migrated;
                     }
                     device.pn = Some(jid.clone());
-                    device.account = Some(Arc::new(signed_identity_for_event.clone()));
+                    device.account = Some(Arc::new(signed_identity.clone()));
                     device.lid = persisted_lid;
                     device.server_has_prekeys = false;
                     #[cfg(feature = "mobile-core")]
@@ -700,9 +700,11 @@ async fn handle_pair_success<'a>(
                 return;
             }
 
+            // WA Web retains the account key locally and omits it from the pairing ACK.
+            signed_identity.account_signature_key = None;
             let response_node = PairUtils::build_pair_success_response(
                 &req_id,
-                self_signed_identity_bytes,
+                waproto::codec::adv_signed_device_identity_to_vec(&signed_identity),
                 key_index,
             );
 
@@ -861,7 +863,8 @@ mod tests {
             proto_value.account_signature = Some(signature.to_vec());
             proto_value
         });
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&device.adv_secret_key).unwrap();
+        let mut mac =
+            hmac::Hmac::<sha2::Sha256>::new_from_slice(device.adv_secret_key.as_bytes()).unwrap();
         mac.update(&identity);
         let payload = {
             let mut proto_value = wa::ADVSignedDeviceIdentityHMAC::default();
@@ -951,7 +954,7 @@ mod tests {
         let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
         let dial_count = Arc::new(AtomicUsize::new(0));
         let (client, _receiver) = Client::builder()
-            .with_runtime_arc(Arc::new(crate::ClockedRuntime::new(
+            .with_runtime_arc(Arc::new(crate::ClockedRuntime::new_erased(
                 Arc::new(crate::TokioRuntime),
                 clock,
             )))
@@ -1006,7 +1009,8 @@ mod tests {
         f.release.send(()).await.unwrap();
         assert!(pairing.await);
         let restored = f.stored.load().await.unwrap().unwrap();
-        assert!(restored.account.is_some());
+        let account = restored.account.as_deref().unwrap();
+        assert!(account.account_signature_key.is_some());
         assert_eq!(
             restored.pn.as_ref().unwrap().to_string(),
             "15550001111:1@s.whatsapp.net"
@@ -1023,7 +1027,23 @@ mod tests {
         assert_eq!(payload.device, Some(1));
         assert_eq!(payload.username, Some(15550001111));
         assert!(payload.device_pairing_data.is_unset());
-        assert!(!f.transport.sent().is_empty());
+        let frames = crate::test_utils::decrypt_wire_frames(&f.transport.sent(), &[0; 32]);
+        let unpacked = wacore_binary::util::unpack(&frames[0]).unwrap();
+        let ack = wacore_binary::OwnedNodeRef::new(unpacked.into_owned()).unwrap();
+        let identity = ack
+            .get()
+            .get_optional_child("pair-device-sign")
+            .unwrap()
+            .get_optional_child("device-identity")
+            .unwrap();
+        let mut proof =
+            waproto::codec::adv_signed_device_identity_decode(identity.content_bytes().unwrap())
+                .unwrap();
+        assert!(proof.account_signature_key.is_none());
+        proof
+            .account_signature_key
+            .clone_from(&account.account_signature_key);
+        assert_eq!(&proof, account);
     }
 
     #[cfg(feature = "mobile-core")]
@@ -1685,7 +1705,7 @@ mod tests {
         assert!(handle_iq(&client, &iq.as_node_ref()).await);
         poll_until("the first QR code", || qr_codes_seen(&collector) >= 1).await;
 
-        let rotated = [7u8; 32];
+        let rotated = crate::AdvSecretKey::from_bytes([7u8; 32]);
         client
             .persistence_manager
             .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(
@@ -1732,7 +1752,7 @@ mod tests {
         assert!(handle_iq(&client, &iq.as_node_ref()).await);
         poll_until("the first QR code", || qr_codes_seen(&collector) >= 1).await;
 
-        let rotated = [7u8; 32];
+        let rotated = crate::AdvSecretKey::from_bytes([7u8; 32]);
         client
             .persistence_manager
             .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(

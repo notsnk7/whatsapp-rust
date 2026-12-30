@@ -1,3 +1,4 @@
+use e2e_tests::is_last_history_chunk;
 use e2e_tests::{
     TestClient, has_child, restricted_push_name, scenario_push_name, send_and_expect_text, text_msg,
 };
@@ -7,7 +8,6 @@ use wacore::store::traits::TcTokenEntry;
 use wacore::types::events::Event;
 use wacore_binary::OwnedNodeRef;
 use wacore_binary::node::Node;
-use whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType;
 use whatsapp_rust::{MessageId, NodeFilter, SendOptions, SendRequest};
 
 fn has_descendant(node: &Node, tag: &str) -> bool {
@@ -328,7 +328,7 @@ async fn test_prune_expired_tc_tokens_removes_only_stale_entries() -> anyhow::Re
         .put_tc_token(
             &expired_key,
             &TcTokenEntry {
-                token: vec![0x01],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0x01]),
                 token_timestamp: 1,
                 sender_timestamp: None,
             },
@@ -338,7 +338,7 @@ async fn test_prune_expired_tc_tokens_removes_only_stale_entries() -> anyhow::Re
         .put_tc_token(
             &fresh_key,
             &TcTokenEntry {
-                token: vec![0x02],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0x02]),
                 token_timestamp: now,
                 sender_timestamp: Some(now),
             },
@@ -818,10 +818,6 @@ async fn test_nct_salt_survives_reconnect_and_still_allows_first_contact() -> an
     let mut client_b = TestClient::connect_as("e2e_cstok_recon_b", &sender_name).await?;
 
     let before_reconnect = client_b.wait_for_nct_salt(10).await?;
-    let is_last_history_chunk = |event: &Event| {
-        matches!(event, Event::HistorySync(sync)
-            if sync.sync_type() == HistorySyncType::NON_BLOCKING_DATA as i32)
-    };
     client_b
         .wait_for_event(15, is_last_history_chunk)
         .await
@@ -998,7 +994,9 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     client_a
         .client
         .profile()
-        .set_profile_picture(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10,
+        ]))
         .await?;
 
     let jid_a = client_a.jid().await;

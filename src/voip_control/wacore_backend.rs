@@ -105,7 +105,7 @@ fn with_audio_codec(engine: CallEngine, installed: Option<&SharedAudioCodecFacto
 /// Build the engine from the neutral spec, applying the group media the spec carries.
 fn build_engine(
     spec: MediaSessionSpec,
-    tx_ids: Box<dyn wacore::voip::engine::TxIdSource>,
+    tx_ids: wacore::voip::engine::TxIdSource,
     codecs: Option<&SharedAudioCodecFactory>,
 ) -> Result<CallEngine, MediaSetupError> {
     // The non-lossy split: the group and the key come back beside the config, because `CallConfig`
@@ -331,7 +331,7 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         let endpoint = RelayEndpointParams::from_spec(&spec).ok_or(MediaSetupError::BadEndpoint)?;
         let mut engine = build_engine(
             spec,
-            Box::new(crate::voip::driver::RandTxIds),
+            wacore::voip::engine::TxIdSource::random(crate::voip::driver::RandTxIds::next_tx_id),
             self.audio_codecs.as_ref(),
         )?;
         // An epoch the caller already authenticated and fanned out is installed before media
@@ -616,7 +616,7 @@ mod tests {
             .direction(CallDirection::Incoming)
             .self_lid("1:0@lid".into())
             .peer_lid("2:0@lid".into())
-            .call_key(vec![0u8; 32])
+            .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
             .ssrc(7)
             .audio(
                 MediaAudioSpec::builder()
@@ -624,11 +624,11 @@ mod tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![1, 2, 3])
-            .auth_token(vec![])
+            .relay_token(crate::RelayToken::from_vec(vec![1, 2, 3]))
+            .auth_token(crate::VoipAuthToken::from_vec(vec![]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(b"key".into())
+            .integrity_key(crate::VoipIntegrityKey::from_vec(b"key".to_vec()))
             .warp_mi_tag_len(4)
             .enable_media(false)
             .enable_video(false)
@@ -636,8 +636,8 @@ mod tests {
             .build()
     }
 
-    fn tx_ids() -> Box<dyn wacore::voip::engine::TxIdSource> {
-        Box::new(wacore::voip::engine::SequentialTxIds::new())
+    fn tx_ids() -> wacore::voip::engine::TxIdSource {
+        wacore::voip::engine::TxIdSource::sequential()
     }
 
     /// A runtime that is never asked to run anything: these tests reserve and open sessions, they do
@@ -647,6 +647,11 @@ mod tests {
     use std::future::Future;
 
     impl wacore::runtime::Runtime for IdleRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -825,11 +830,14 @@ mod tests {
     }
 
     /// The media pipeline a remote participant on `device` sends with, under the group epoch.
-    fn participant_audio(device: &str, epoch: &[u8]) -> wacore::voip::session::MediaPipeline {
+    fn participant_audio(
+        device: &str,
+        epoch: &crate::GroupEpochKey,
+    ) -> wacore::voip::session::MediaPipeline {
         use wacore::voip::ssrc;
         let id = ssrc::format_e2e_srtp_participant_id(device);
         wacore::voip::session::MediaPipeline::new(&wacore::voip::session::MediaPipelineParams {
-            call_key: epoch,
+            key_material: wacore::voip::e2e_srtp::SrtpKeyMaterial::GroupEpoch(epoch),
             self_lid: device,
             peer_lid: "1:0@lid",
             ssrc: ssrc::derive_wasm_participant_ssrc("SEAM-1", &id, 0),
@@ -868,9 +876,9 @@ mod tests {
         );
         let mut engine =
             build_engine(spec, tx_ids(), Some(&shared)).expect("a group spec builds an engine");
-        let epoch = [0x42u8; 32];
+        let epoch = crate::GroupEpochKey::from_vec(vec![0x42u8; 32]);
         engine
-            .apply_group_raw_epoch(1, &epoch)
+            .apply_group_raw_epoch(1, epoch.as_slice())
             .expect("install the epoch");
         assert_eq!(codecs.created(), 1, "only the direct path's codec at build");
 
@@ -941,6 +949,11 @@ mod tests {
     }
 
     impl wacore::runtime::Runtime for RecordingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -1297,7 +1310,7 @@ mod tests {
     #[test]
     fn a_short_call_key_is_refused_without_building() {
         let mut bad = spec();
-        bad.call_key = vec![0u8; 8];
+        bad.call_key = crate::CallKey::from_vec(vec![0u8; 8]);
         assert_eq!(
             build_engine(bad, tx_ids(), None).err(),
             Some(MediaSetupError::BadCallKey)

@@ -28,6 +28,9 @@ use wacore::net::{HttpClient, HttpRequest, HttpResponse};
 use wacore::runtime::{BoxFuture, Runtime};
 use wacore::store::{MobileDeviceKeys, MobileSessionBinding, StoredMobilePlatform};
 use wacore::time::Clock;
+use wacore::types::byte_roles::{
+    MobileRegistrationCheckpoint, MobileRegistrationContext, RegistrationProfileFingerprint,
+};
 use wacore_binary::{Jid, Server};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -156,7 +159,7 @@ const DYNAMIC_CONTEXT_HEADROOM: usize = 1024;
 #[serde(deny_unknown_fields)]
 struct DriverContext {
     schema_version: u32,
-    profile_fingerprint: [u8; 32],
+    profile_fingerprint: RegistrationProfileFingerprint,
     material: String,
     code_not_before: [u64; 5],
     #[serde(default)]
@@ -170,21 +173,21 @@ impl Drop for DriverContext {
 }
 impl DriverContext {
     fn decode(binding: &MobileSessionBinding) -> Result<Self, MobileRegistrationError> {
-        let value: Self = serde_json::from_slice(&binding.registration_context)
+        let value: Self = serde_json::from_slice(binding.registration_context.as_slice())
             .map_err(|_| MobileRegistrationError::BindingMismatch)?;
         if value.schema_version != 1 {
             return Err(MobileRegistrationError::BindingMismatch);
         }
         Ok(value)
     }
-    fn encode(&self) -> Result<Vec<u8>, MobileRegistrationError> {
+    fn encode(&self) -> Result<MobileRegistrationContext, MobileRegistrationError> {
         let mut bytes =
             serde_json::to_vec(self).map_err(|_| MobileRegistrationError::InvalidCheckpoint)?;
         if bytes.len() > REGISTRATION_CONTEXT_LIMIT {
             bytes.zeroize();
             return Err(RegistrationWireError::SizeLimit.into());
         }
-        Ok(bytes)
+        Ok(MobileRegistrationContext::from_vec(bytes))
     }
 }
 
@@ -282,7 +285,7 @@ pub struct MobileRegistrationClient {
     environment: MobileEnvironment,
     identity: RegistrationIdentity,
     store: Arc<PersistenceManager>,
-    http: Arc<dyn HttpClient>,
+    http: crate::http::AnyHttpClient,
     clock: Arc<dyn Clock>,
     runtime: Arc<dyn Runtime>,
     binding: MobileSessionBinding,
@@ -362,8 +365,8 @@ impl MobileRegistrationClient {
             return Err(RegistrationWireError::SizeLimit.into());
         }
         let binding = MobileSessionBinding::new(
-            *environment.binding().as_bytes(),
-            *identity.as_bytes(),
+            environment.binding().hash(),
+            identity.hash(),
             platform,
             initial_context,
             Some(encode(&workflow)?),
@@ -377,7 +380,7 @@ impl MobileRegistrationClient {
             environment,
             identity,
             store,
-            http,
+            http: crate::http::AnyHttpClient::erased(http),
             clock,
             runtime,
             binding,
@@ -427,7 +430,7 @@ impl MobileRegistrationClient {
             environment,
             identity,
             store,
-            http,
+            http: crate::http::AnyHttpClient::erased(http),
             clock,
             runtime,
             binding,
@@ -1200,8 +1203,8 @@ fn validate_binding(
     identity: RegistrationIdentity,
     builder: &RegistrationRequestBuilder<'_>,
 ) -> Result<(), MobileRegistrationError> {
-    if binding.environment_hash != *environment.binding().as_bytes()
-        || binding.identity_hash != *identity.as_bytes()
+    if binding.environment_hash != environment.binding().hash()
+        || binding.identity_hash != identity.hash()
         || builder.registration_identity() != identity
         || binding.platform != stored_platform(builder.platform())
         || DriverContext::decode(binding)?.profile_fingerprint != builder.context_fingerprint()?
@@ -1210,8 +1213,11 @@ fn validate_binding(
     }
     Ok(())
 }
-fn encode(workflow: &RegistrationWorkflow) -> Result<Vec<u8>, MobileRegistrationError> {
+fn encode(
+    workflow: &RegistrationWorkflow,
+) -> Result<MobileRegistrationCheckpoint, MobileRegistrationError> {
     serde_json::to_vec(&workflow.checkpoint())
+        .map(MobileRegistrationCheckpoint::from_vec)
         .map_err(|_| MobileRegistrationError::InvalidCheckpoint)
 }
 fn decode(
@@ -1219,8 +1225,8 @@ fn decode(
     environment: &MobileEnvironment,
     identity: RegistrationIdentity,
 ) -> Result<RegistrationWorkflow, MobileRegistrationError> {
-    if binding.environment_hash != *environment.binding().as_bytes()
-        || binding.identity_hash != *identity.as_bytes()
+    if binding.environment_hash != environment.binding().hash()
+        || binding.identity_hash != identity.hash()
     {
         return Err(MobileRegistrationError::BindingMismatch);
     }
@@ -1228,8 +1234,8 @@ fn decode(
         .registration_checkpoint
         .as_ref()
         .ok_or(MobileRegistrationError::InvalidCheckpoint)?;
-    let checkpoint =
-        serde_json::from_slice(bytes).map_err(|_| MobileRegistrationError::InvalidCheckpoint)?;
+    let checkpoint = serde_json::from_slice(bytes.as_slice())
+        .map_err(|_| MobileRegistrationError::InvalidCheckpoint)?;
     Ok(RegistrationWorkflow::restore(
         checkpoint,
         environment.binding(),

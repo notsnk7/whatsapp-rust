@@ -59,11 +59,13 @@ impl Client {
     async fn send_plaintext_on_socket_accepted(
         &self,
         plaintext: bytes::Bytes,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
+        let observer = observer
+            .map(|observer| observer as Box<dyn wacore::socket::noise_socket::SendObserver>);
         // Account-bound admission is decided at queue insertion,
         // not in a separate poll: each poll rechecks the binding
         // inside the published-snapshot read guard (which fences
@@ -82,8 +84,7 @@ impl Client {
                 let epoch = admission
                     .account_binding
                     .as_ref()
-                    .expect("binding checked present")
-                    .epoch;
+                    .and_then(AccountBinding::pending_sync_epoch);
                 let enqueue = socket.enqueue_send_observed(plaintext, observer);
                 let retired = admission.wait_account_binding_retired();
                 futures::pin_mut!(enqueue, retired);
@@ -99,7 +100,7 @@ impl Client {
                     if admission.ensure_current().is_err() {
                         return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
                     }
-                    let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
+                    let mut admit = || {
                         let snapshot = self.persistence_manager.lock_published_snapshot();
                         if !admission.account_binding_matches(&snapshot) {
                             return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
@@ -108,8 +109,14 @@ impl Client {
                             .as_mut()
                             .poll(cx)
                             .map(|result| result.map_err(ClientError::from))
-                    });
-                    admitted.unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration)))
+                    };
+                    match epoch {
+                        Some(epoch) => self
+                            .pending_device_sync
+                            .admit_under_epoch(epoch, admit)
+                            .unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration))),
+                        None => admit(),
+                    }
                 })
                 .await?
             }
@@ -224,13 +231,17 @@ impl Client {
     pub(crate) async fn send_node_observed(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
     ) -> Result<(), ClientError> {
-        let plaintext = self.marshal_node_for_send(node)?;
-        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
         let receiver = socket
-            .enqueue_send_observed(plaintext.into(), observer)
+            .enqueue_send_observed(
+                plaintext.into(),
+                observer.map(|observer| {
+                    observer as Box<dyn wacore::socket::noise_socket::SendObserver>
+                }),
+            )
             .await?;
         NoiseSocket::await_send(receiver).await?;
         Ok(())
@@ -241,7 +252,7 @@ impl Client {
     pub(crate) async fn send_node_observed_in_scope(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         generation: u64,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
@@ -256,7 +267,7 @@ impl Client {
     pub(crate) async fn send_node_observed_in_scope_accepted(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         generation: u64,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
@@ -275,7 +286,7 @@ impl Client {
     pub(crate) async fn send_node_on_socket_observed(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
         self.send_node_on_socket_observed_accepted(node, observer, socket, None, None)
@@ -285,13 +296,12 @@ impl Client {
     pub(crate) async fn send_node_on_socket_observed_accepted(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
-        let plaintext = self.marshal_node_for_send(node)?;
-        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        let plaintext = self.marshal_checked_node(node)?;
         self.send_plaintext_on_socket_accepted(
             plaintext.into(),
             observer,
@@ -300,6 +310,12 @@ impl Client {
             admission,
         )
         .await
+    }
+
+    pub(crate) fn marshal_checked_node(&self, node: Node) -> Result<Vec<u8>, ClientError> {
+        let plaintext = self.marshal_node_for_send(node)?;
+        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        Ok(plaintext)
     }
 
     pub(crate) fn sent_node_observed(&self) -> bool {
@@ -376,14 +392,17 @@ impl Client {
         if let Some((creator, secret)) = request.encryption {
             if creator.user.is_empty() || !(creator.is_pn() || creator.is_lid()) {
                 return Err(crate::SendError::InvalidRequest(
-                    "invalid original creator".into(),
+                    crate::error::InvalidSendRequest::InvalidRecipient {
+                        jid: Some(creator.clone()),
+                        requirement: crate::error::RecipientRequirement::UserJid,
+                    },
                 ));
             }
             // Secret-specific routing must not enlarge the ordinary edit frame.
             return Box::pin(self.edit_message_encrypted_inner(
                 to.clone(),
                 id,
-                secret.as_bytes(),
+                secret,
                 *request.content,
                 Some(creator),
                 stanza_id,
@@ -392,7 +411,9 @@ impl Client {
         }
         if to.is_group() && self.is_community_announce_group(to).await? {
             return Err(crate::SendError::InvalidRequest(
-                "community announcement group edits require EditRequest::with_secret and the original message secret".into(),
+                crate::error::InvalidSendRequest::MissingMaterial(
+                    crate::error::MissingMaterial::OriginalMessageSecret,
+                ),
             ));
         }
         self.edit_message_inner(to.clone(), id, move || request.content, stanza_id)
@@ -494,15 +515,15 @@ impl Client {
         &self,
         to: impl Into<Jid>,
         original_id: impl Into<String>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         new_content: wa::Message,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         let id = crate::MessageId::try_from(original_id.into())?;
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         self.edit_message_encrypted_inner(
             to.into(),
             id.into_string(),
-            secret.as_bytes(),
+            &secret,
             new_content,
             None,
             None,
@@ -515,7 +536,7 @@ impl Client {
         &self,
         to: Jid,
         original_id: String,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         new_content: wa::Message,
         original_creator: Option<&Jid>,
         request_id: Option<String>,
@@ -526,17 +547,13 @@ impl Client {
         // a clear boundary error instead of the cryptic downstream rejection.
         if to.is_newsletter() {
             return Err(SendError::InvalidRequest(
-                "edit_message_encrypted is not valid for newsletters/channels; use newsletter().edit_message"
-                    .into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "edit_message_encrypted",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::NotNewsletter,
+                },
             ));
         }
-        if message_secret.len() != 32 {
-            return Err(SendError::InvalidRequest(format!(
-                "message_secret must be exactly 32 bytes, got {}",
-                message_secret.len()
-            )));
-        }
-
         let self_jid = if to.is_group() {
             self.get_own_jid_for_group(&to).await?.to_non_ad()
         } else {
@@ -663,25 +680,30 @@ impl Client {
         expected: wacore_binary::CompactString,
         jid: Jid,
         invalidate_group_cache: bool,
-        dm_devices: Option<Arc<wacore::send::ResolvedDmDevices>>,
+        dm_devices: Option<crate::send::DmSentFanout>,
         dm_unreached: Vec<Jid>,
     ) {
+        let (devices, primary) = dm_devices.map(|send| (send.devices, send.primary)).unzip();
         let mut waiters = self.response_waiters_guard();
         // Stamped with the sweep epoch under the lock the insert already holds:
         // a deadline derived from the instant the send started would already be
         // stale here when preparation is slow, and a wall clock can jump.
         let registered_epoch = waiters.current_epoch();
-        waiters.insert(
-            message_id.to_string(),
-            ResponseWaiter::Phash(PhashWaiter {
-                expected,
-                jid,
-                invalidate_group_cache,
-                dm_devices,
-                ack_devices: dm_unreached,
-                registered_epoch,
-            }),
-        );
+        let waiter = PhashWaiter {
+            expected,
+            jid,
+            invalidate_group_cache,
+            dm_devices: devices,
+            ack_devices: dm_unreached,
+            registered_epoch,
+        };
+        let waiter = match primary.flatten() {
+            Some(primary) => {
+                ResponseWaiter::PhonePhash(Box::new(PhonePhashWaiter { waiter, primary }))
+            }
+            None => ResponseWaiter::Phash(waiter),
+        };
+        waiters.insert(message_id.to_string(), waiter);
     }
 
     /// Register the SKDM recipients of a status stanza until its ack lands.
@@ -905,7 +927,7 @@ fn build_secret_message_edit_at(
     participant: Option<String>,
     creator_jid_str: &str,
     self_jid_str: &str,
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     new_content: wa::Message,
     timestamp_ms: i64,
 ) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
@@ -966,7 +988,7 @@ fn build_secret_message_edit_at(
         });
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(message_secret.to_vec());
+            proto.message_secret = Some(message_secret.as_slice().to_vec());
             proto
         });
         proto
@@ -980,7 +1002,7 @@ fn build_secret_message_edit(
     participant: Option<String>,
     creator_jid_str: &str,
     self_jid_str: &str,
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     new_content: wa::Message,
 ) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
     build_secret_message_edit_at(
@@ -998,28 +1020,6 @@ fn build_secret_message_edit(
 #[cfg(test)]
 mod secret_message_edit_tests {
     use super::*;
-
-    #[test]
-    fn secret_message_edit_preserves_invalid_secret_error() {
-        let to: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
-        let error = build_secret_message_edit(
-            &to,
-            "ORIGINAL",
-            None,
-            "15550000002@s.whatsapp.net",
-            "15550000002@s.whatsapp.net",
-            &[0; 3],
-            wa::Message::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            wacore::secret_enc_addon::AddonError::InvalidSecretSize {
-                expected: 32,
-                got: 3
-            }
-        ));
-    }
 
     #[tokio::test]
     async fn ordinary_edit_inner_frame_is_bounded_and_preserves_login_validation() {
@@ -1046,7 +1046,7 @@ mod secret_message_edit_tests {
         let to = Jid::pn("15550000001");
         let creator = "100000000000001@lid";
         let editor = "15550000002@s.whatsapp.net";
-        let secret = [0x33; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33; 32]);
         for variant in 0..8 {
             let mut content = wa::Message::default();
             match variant {
@@ -1148,7 +1148,7 @@ mod secret_message_edit_tests {
 
     #[test]
     fn secret_message_edit_roundtrip() {
-        let secret = [0x33u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33u8; 32]);
         let to: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
         let self_str = "5511999999999@s.whatsapp.net";
         let new_content = {
@@ -1179,7 +1179,7 @@ mod secret_message_edit_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(&secret[..])
+            Some(secret.as_slice())
         );
 
         // The recipient decrypts with the original message's secret + same ctx.
@@ -1205,7 +1205,7 @@ mod secret_message_edit_tests {
 
     #[test]
     fn secret_message_edit_wrong_secret_fails_to_decrypt() {
-        let secret = [0x33u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33u8; 32]);
         let to: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
         let self_str = "5511999999999@s.whatsapp.net";
         let envelope =
@@ -1225,7 +1225,7 @@ mod secret_message_edit_tests {
             wacore::message_edit::decrypt_message_edit(
                 sem.enc_payload.as_deref().unwrap(),
                 sem.enc_iv.as_deref().unwrap(),
-                &[0x00u8; 32],
+                &crate::MessageSecret::from_bytes([0x00; 32]),
                 &ctx,
             )
             .is_err()

@@ -9,7 +9,7 @@ use crate::node::{Attrs, Node, NodeRef, NodeStr, NodeValue, ValueRef};
 /// as `"true"`/`"false"`; `str::parse::<bool>()` only accepts the latter and
 /// would silently reject `"1"`. Mirrors whatsmeow's `strconv.ParseBool` and WA
 /// Web's gating coercion. Returns `None` for any other value.
-fn coerce_protocol_bool(s: &str) -> Option<bool> {
+pub fn coerce_protocol_bool(s: &str) -> Option<bool> {
     match s {
         "1" | "true" | "True" | "t" | "T" | "TRUE" => Some(true),
         "0" | "false" | "False" | "f" | "F" | "FALSE" => Some(false),
@@ -176,6 +176,14 @@ impl<'a> AttrParserRef<'a> {
                     None
                 }
             })
+    }
+
+    /// Count attribute for the frozen `i32` event surface: absence or a
+    /// malformed value is zero, and a count past `i32::MAX` saturates
+    /// instead of wrapping or reading as an empty backlog.
+    pub fn count_i32(&mut self, key: &str) -> i32 {
+        self.optional_u64(key)
+            .map_or(0, |value| i32::try_from(value).unwrap_or(i32::MAX))
     }
 
     pub fn unix_time(&mut self, key: &str) -> i64 {

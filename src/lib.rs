@@ -415,8 +415,11 @@ pub(crate) mod test_alloc {
 }
 
 pub use features::ChatLabelsRebuild;
-pub use features::{BusinessAgent, ChatAssignments, ChatAssignmentsReadiness};
+pub use features::{
+    BusinessAgent, ChatAssignment, ChatAssignments, ChatAssignmentsReadiness, ChatAssignmentsView,
+};
 pub use features::{ChatLabelChange, GuardedLabels, LabelWriteOutcome};
+pub use types::byte_role_exports::*;
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
 ///
@@ -439,17 +442,12 @@ pub use wacore::types::message_secret::{InvalidMessageSecret, MessageSecret};
 pub use wacore::{
     iq::privacy as privacy_settings, proto_helpers, sticker_pack, store::traits, webp,
 };
-pub use wacore_binary::CompactString;
-pub use wacore_binary::OwnedNodeRef;
-pub use wacore_binary::builder::NodeBuilder;
-pub use wacore_binary::{Jid, Server};
+pub use wacore_binary::{CompactString, Jid, OwnedNodeRef, Server, builder::NodeBuilder};
 
 // Whole-crate re-exports so a git consumer needs a single dependency:
 // every `wacore::…`/`wacore_binary::…`/`waproto::…` path is reachable as
 // `whatsapp_rust::wacore::…` (etc.) without declaring the sibling crates.
-pub use wacore;
-pub use wacore_binary;
-pub use waproto;
+pub use {wacore, wacore_binary, waproto};
 
 // Third-party re-exports: these crates' types appear in the public API, so
 // consumers must name them; a direct dependency would have to version-match
@@ -535,7 +533,10 @@ pub use wacore::types::link_preview::{
 };
 pub mod download;
 pub mod error;
-pub use error::{ErrorChainExt, ServerRejection, Sources};
+pub use error::{
+    ChatRequirement, EmptyField, ErrorChainExt, GroupHistoryStale, InvalidArgument,
+    InvalidSendRequest, KeyField, MissingMaterial, RecipientRequirement, ServerRejection, Sources,
+};
 pub mod handlers;
 pub use handlers::chatstate::ChatStateEvent;
 pub mod handshake;
@@ -582,15 +583,24 @@ pub mod runtime_impl;
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
 pub use runtime_impl::TokioRuntime;
 pub use wacore::runtime::Runtime;
+
+// Keep a caller's future on its stack while sharing the polling machinery.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type PinnedFuture<'a, T> = std::pin::Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type PinnedFuture<'a, T> = std::pin::Pin<&'a mut (dyn Future<Output = T> + 'a)>;
+
 #[cfg(feature = "instance-clock")]
 pub use wacore::{
     runtime::ClockedRuntime,
     time::{Clock, ClockError, ClockReading, VirtualClock},
 };
 pub mod send;
+pub(crate) mod send_observer;
+pub use retry::RetryPrepareError;
 pub use send::{
-    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendOptions, SendRequest,
-    SendResult,
+    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendInternalError, SendOptions,
+    SendRequest, SendResult,
 };
 pub use wacore::send::StanzaType;
 pub mod media;
@@ -637,22 +647,23 @@ pub use features::{
     CatalogOptions, ChatActions, ChatActivity, ChatStateError, ChatTheme, ChatThemeError,
     ChatThemeValidationError, ChatThemes, ChatWallpaper, Chatstate, ClearChatOptions, Collection,
     CollectionOptions, Collections, Comments, Community, CommunityConfigurationStep,
-    CommunityError, CommunitySubgroup, ContactError, Contacts, CoverPhotoUpload,
-    CreateCommunityOptions, CreateCommunityResult, CreateGroupResult, CreateSubgroupOptions,
-    DayOfWeek, EncType, EncryptedEdit, EventCreationParams, EventResponseType, Events,
-    GroupAppealStatus, GroupCreateOptions, GroupDescription, GroupEphemeralSettings, GroupError,
-    GroupHierarchy, GroupHistoryAddResult, GroupHistoryRetryToken, GroupHistoryShareOutcome,
-    GroupHistorySkipReason, GroupJoinError, GroupLookupResult, GroupMessageReporter, GroupMetadata,
-    GroupMetadataResult, GroupOverview, GroupOverviewResult, GroupParticipant,
-    GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
-    GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
-    ImporterAddress, InviteInfoError, IsOnWhatsAppResult, JoinGroupResult, Labels,
-    LinkPreviewOptions, LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult,
-    MediaReupload, MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode,
-    MemberLinkMode, MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest,
-    MessageEditError, MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec,
-    MexError, MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse,
-    NackReason, NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
+    CommunityCreateSettings, CommunityError, CommunitySubgroup, ContactError, Contacts,
+    CoverPhotoUpload, CreateCommunityOptions, CreateCommunityResult, CreateGroupResult,
+    CreateSubgroupOptions, DayOfWeek, EncType, EncryptedEdit, EventCreationParams,
+    EventResponseType, Events, GroupAppealStatus, GroupCreateOptions, GroupCreationKind,
+    GroupDescription, GroupEphemeralSettings, GroupError, GroupHierarchy, GroupHistoryAddResult,
+    GroupHistoryRetryToken, GroupHistoryShareOutcome, GroupHistorySkipReason, GroupJoinError,
+    GroupLookupResult, GroupMessageReporter, GroupMetadata, GroupMetadataResult, GroupOverview,
+    GroupOverviewResult, GroupParticipant, GroupParticipantDetails, GroupParticipantOptions,
+    GroupPictureEntry, GroupProfilePicture, GroupProfilePictureOutcome, GroupSubject, Groups,
+    GrowthLockInfo, HistorySharePreparation, ImporterAddress, InviteInfoError, IsOnWhatsAppResult,
+    JoinGroupResult, Labels, LinkPreviewOptions, LinkSubgroupOptions, LinkSubgroupsResult,
+    MediaDeletion, MediaKey, MediaRetryResult, MediaReupload, MediaReuploadError,
+    MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
+    MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, MessageEditError,
+    MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec, MexError,
+    MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse, NackReason,
+    NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
     NewsletterError, NewsletterFollower, NewsletterMediaType, NewsletterMessage,
     NewsletterMessageAssociationType, NewsletterMessageType, NewsletterMetadata,
     NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction, NewsletterPollVote,

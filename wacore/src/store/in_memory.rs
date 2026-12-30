@@ -3,6 +3,7 @@
 //! Intended for testing and as a reference implementation for FFI bridges.
 //! All data lives in RAM behind a single [`async_lock::Mutex`] and is lost
 //! when the struct is dropped.
+use crate::types::byte_roles::{AppStateKeyId, GroupRetirementToken, IdentityKeyBytes};
 
 use hashbrown::hash_map::{Entry, EntryRef};
 use hashbrown::{Equivalent, HashMap as HbHashMap, HashSet as HbHashSet};
@@ -25,8 +26,10 @@ use crate::types::labels::{
 use async_lock::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
-use wacore_appstate::processor::AppStateMutationMAC;
+use wacore_appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
 use waproto::whatsapp::ADVEncryptionType;
+
+mod lid_pn_index;
 
 /// Key for the sent-message store: `(chat_jid, message_id)`.
 type SentMessageKey = (String, String);
@@ -373,7 +376,7 @@ impl Equivalent<BaseKeyKey> for BaseKeyKeyRef<'_> {
 }
 
 /// Stored msg-secret value: `(secret_bytes, expires_at_secs, message_ts_secs)`.
-type MsgSecretRow = (MessageSecretBytes, i64, i64);
+type MsgSecretRow = (MessageSecret, i64, i64);
 
 #[cfg(target_pointer_width = "64")]
 type MsgIdStorage = wacore_binary::CompactString;
@@ -498,7 +501,7 @@ impl InMemoryMessageSecrets {
                 sender: &active.sender_jid,
                 msg_id: &active.root_id,
             })
-            .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
+            .map(|(secret, _, _)| *secret)
     }
 }
 
@@ -526,13 +529,13 @@ struct StoredDeviceList {
 #[derive(Default)]
 struct GroupMetadataEntry {
     blob: Option<Vec<u8>>,
-    retirement_token: Option<[u8; 16]>,
+    retirement_token: Option<GroupRetirementToken>,
 }
 
 #[derive(Default)]
 struct InMemoryState {
     // --- Signal ---
-    identities: HashMap<String, [u8; 32]>,
+    identities: HashMap<String, IdentityKeyBytes>,
     sessions: HashMap<String, Bytes>,
     prekeys: PreKeyTable,
     // A device holds one or two signed prekeys (the current one and the one
@@ -545,7 +548,7 @@ struct InMemoryState {
     kyber: Option<Box<InMemoryKyberState>>,
 
     // --- AppSync ---
-    sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
+    sync_keys: HashMap<AppStateKeyId, AppStateSyncKey>,
     latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
@@ -630,13 +633,13 @@ impl InMemoryState {
         }
     }
 
-    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<Vec<u8>> {
+    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<AppStateValueMac> {
         self.mutation_macs
             .get(&MutationMacKeyRef {
                 collection: name,
                 index_mac,
             })
-            .map(|mac| mac.to_vec())
+            .map(|mac| AppStateValueMac::from_vec(mac.to_vec()))
     }
 
     fn commit_snapshot_locked(
@@ -664,7 +667,7 @@ impl InMemoryState {
         name: &str,
         state: HashState,
         prev: Option<&HashState>,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) {
@@ -685,11 +688,11 @@ impl InMemoryState {
         self.versions.insert(name.to_string(), state);
     }
 
-    fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
+    fn delete_macs(&mut self, name: &str, keys: &[AppStateIndexMac]) {
         for index_mac in keys {
             self.mutation_macs.remove(&MutationMacKeyRef {
                 collection: name,
-                index_mac,
+                index_mac: index_mac.as_slice(),
             });
         }
     }
@@ -1138,7 +1141,7 @@ impl InMemoryBackend {
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
     #[cfg(any(test, feature = "test-util"))]
-    pub async fn remove_sync_key_for_test(&self, key_id: &[u8]) -> bool {
+    pub async fn remove_sync_key_for_test(&self, key_id: &AppStateKeyId) -> bool {
         self.state.lock().await.sync_keys.remove(key_id).is_some()
     }
 
@@ -1162,7 +1165,7 @@ impl Default for InMemoryBackend {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+    async fn put_identity(&self, address: &str, key: IdentityKeyBytes) -> Result<()> {
         #[cfg(test)]
         self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
@@ -1174,7 +1177,10 @@ impl SignalStore for InMemoryBackend {
     }
 
     /// One lock acquisition for the whole batch instead of one per anchor.
-    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+    async fn put_identities_batch(
+        &self,
+        identities: &[(Arc<str>, IdentityKeyBytes)],
+    ) -> Result<()> {
         #[cfg(test)]
         self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock().await;
@@ -1184,14 +1190,14 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
+    async fn load_identity(&self, address: &str) -> Result<Option<IdentityKeyBytes>> {
         Ok(self.state.lock().await.identities.get(address).copied())
     }
 
     async fn load_identities_batch(
         &self,
         addresses: &[Arc<str>],
-    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+    ) -> Result<Option<Vec<(Arc<str>, IdentityKeyBytes)>>> {
         let state = self.state.lock().await;
         Ok(Some(
             addresses
@@ -1291,7 +1297,11 @@ impl SignalStore for InMemoryBackend {
         }
         if let Some(kyber) = state.kyber.as_mut() {
             for id in consumed {
-                if kyber.keys.get(id).is_some_and(|key| !key.last_resort) {
+                if kyber
+                    .keys
+                    .get(id)
+                    .is_some_and(|key| key.kind == KyberKeyKind::OneTime)
+                {
                     kyber.keys.remove(id);
                 }
             }
@@ -1341,7 +1351,12 @@ impl SignalStore for InMemoryBackend {
         Ok(addresses.into_iter().map(Arc::from).collect())
     }
 
-    async fn store_prekey(&self, id: u32, record: &[u8], _uploaded: bool) -> Result<()> {
+    async fn store_prekey(
+        &self,
+        id: u32,
+        record: &[u8],
+        _uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         self.state
             .lock()
             .await
@@ -1357,12 +1372,20 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn store_prekeys_batch(&self, keys: &[(u32, Bytes)], _uploaded: bool) -> Result<()> {
+    async fn store_prekeys_batch(
+        &self,
+        keys: &[(u32, Bytes)],
+        _uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         self.state.lock().await.prekeys.insert_batch(keys);
         Ok(())
     }
 
-    async fn store_packed_prekeys(&self, keys: PackedPreKeys, _uploaded: bool) -> Result<()> {
+    async fn store_packed_prekeys(
+        &self,
+        keys: PackedPreKeys,
+        _uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         self.state.lock().await.prekeys.insert_packed(keys);
         Ok(())
     }
@@ -1519,7 +1542,7 @@ impl SignalStore for InMemoryBackend {
         }
         for key in keys {
             kyber.keys.entry(key.id).or_insert_with(|| KyberPreKeyRow {
-                uploaded: false,
+                upload_state: PreKeyUploadState::Pending,
                 ..key.clone()
             });
         }
@@ -1536,7 +1559,7 @@ impl SignalStore for InMemoryBackend {
         if let Some(kyber) = state.kyber.as_mut() {
             for id in ids {
                 if let Some(key) = kyber.keys.get_mut(id) {
-                    key.uploaded = true;
+                    key.upload_state = PreKeyUploadState::Uploaded;
                 }
             }
         }
@@ -1555,14 +1578,14 @@ impl SignalStore for InMemoryBackend {
 
     async fn load_latest_kyber_last_resort(
         &self,
-        uploaded: bool,
+        uploaded: PreKeyUploadState,
     ) -> Result<Option<KyberPreKeyRow>> {
         let state = self.state.lock().await;
         Ok(state.kyber.as_ref().and_then(|kyber| {
             kyber
                 .keys
                 .values()
-                .filter(|key| key.last_resort && key.uploaded == uploaded)
+                .filter(|key| key.kind == KyberKeyKind::LastResort && key.upload_state == uploaded)
                 .max_by_key(|key| (key.created_at_ms, key.id))
                 .cloned()
         }))
@@ -1666,8 +1689,7 @@ fn apply_in_memory_label_commit(
     if name != crate::appstate::schemas::WAPatchName::Regular.as_str() {
         return;
     }
-    let fresh_genesis =
-        prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
+    let fresh_genesis = prev_version.is_none_or(|prev| prev.version == 0 && prev.hash.is_zero());
     if commit.replace || fresh_genesis {
         if let Some(proj) = s.regular.as_deref_mut() {
             proj.chat_labels.clear();
@@ -1716,7 +1738,7 @@ fn apply_in_memory_label_commit(
     }
     proj.sync_state = Some((
         state.version,
-        state.bootstrapped && !state.mac_mismatch_fatal,
+        state.bootstrap.is_complete() && !state.mac_trust.is_mismatch_fatal(),
     ));
 }
 
@@ -1748,14 +1770,14 @@ impl AppSyncStore for InMemoryBackend {
             Ok(false)
         }
     }
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
+    async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
 
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
+    async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()> {
         let mut s = self.state.lock().await;
-        s.sync_keys.insert(key_id.to_vec(), key);
-        s.latest_sync_key_id = Some(Box::from(key_id));
+        s.sync_keys.insert(key_id.clone(), key);
+        s.latest_sync_key_id = Some(Box::from(key_id.as_slice()));
         Ok(())
     }
 
@@ -1806,15 +1828,23 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.state.lock().await.mutation_mac(name, index_mac))
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &AppStateIndexMac,
+    ) -> Result<Option<AppStateValueMac>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .mutation_mac(name, index_mac.as_slice()))
     }
 
     async fn get_mutation_macs(
         &self,
         name: &str,
         index_macs: &[[u8; 32]],
-    ) -> Result<HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<HashMap<[u8; 32], AppStateValueMac>> {
         if index_macs.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1828,7 +1858,11 @@ impl AppSyncStore for InMemoryBackend {
         Ok(found)
     }
 
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
+    async fn delete_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[AppStateIndexMac],
+    ) -> Result<()> {
         self.state.lock().await.delete_macs(name, index_macs);
         Ok(())
     }
@@ -1837,7 +1871,7 @@ impl AppSyncStore for InMemoryBackend {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
         self.commit_patch_with_labels(name, state, removed_index_macs, added, None)
@@ -1853,21 +1887,16 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .latest_sync_key_id
-            .as_deref()
-            .map(<[u8]>::to_vec))
+    async fn get_latest_sync_key_id(&self) -> Result<Option<AppStateKeyId>> {
+        let state = self.state.lock().await;
+        Ok(state.latest_sync_key_id.as_deref().map(AppStateKeyId::from))
     }
 
     async fn commit_patch_with_labels(
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
@@ -2063,19 +2092,15 @@ impl ProtocolStore for InMemoryBackend {
     }
 
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
-        let mut s = self.state.lock().await;
-        // Remove stale reverse entry if the LID was previously mapped to a different phone number
-        if let Some(old_phone) = s
-            .lid_mappings
-            .get(&entry.lid)
-            .filter(|old| old.phone_number != entry.phone_number)
-            .map(|old| old.phone_number.clone())
-        {
-            s.pn_to_lid.remove(&old_phone);
+        self.state.lock().await.store_lid_mapping(entry);
+        Ok(())
+    }
+
+    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        for entry in entries {
+            state.store_lid_mapping(entry);
         }
-        s.pn_to_lid
-            .insert(entry.phone_number.clone(), entry.lid.clone());
-        s.lid_mappings.insert(entry.lid.clone(), entry.clone());
         Ok(())
     }
 
@@ -2274,7 +2299,11 @@ impl ProtocolStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &GroupRetirementToken,
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         state
             .group_metadata
@@ -2284,7 +2313,10 @@ impl ProtocolStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        group_jid: &str,
+    ) -> Result<Option<GroupRetirementToken>> {
         Ok(self
             .state
             .lock()
@@ -2297,7 +2329,7 @@ impl ProtocolStore for InMemoryBackend {
     async fn clear_group_retirement_intent(
         &self,
         group_jid: &str,
-        token: &[u8; 16],
+        token: &GroupRetirementToken,
     ) -> Result<bool> {
         let mut state = self.state.lock().await;
         let Some(entry) = state.group_metadata.get_mut(group_jid) else {
@@ -2368,7 +2400,7 @@ impl ProtocolStore for InMemoryBackend {
                 s.tc_tokens.insert(
                     jid.to_string(),
                     TcTokenEntry {
-                        token: Vec::new(),
+                        token: crate::types::byte_roles::TcToken::default(),
                         token_timestamp: sender_timestamp,
                         sender_timestamp: Some(sender_timestamp),
                     },
@@ -2381,7 +2413,7 @@ impl ProtocolStore for InMemoryBackend {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &crate::types::byte_roles::TcToken,
         token_timestamp: i64,
     ) -> Result<()> {
         let mut s = self.state.lock().await;
@@ -2390,7 +2422,7 @@ impl ProtocolStore for InMemoryBackend {
                 // Newer-wins (see the trait doc): don't let a stale write
                 // clobber a fresher token.
                 if entry.token.is_empty() || token_timestamp >= entry.token_timestamp {
-                    entry.token = token.to_vec();
+                    entry.token = token.clone();
                     entry.token_timestamp = token_timestamp;
                     // sender_timestamp left untouched
                 }
@@ -2399,7 +2431,7 @@ impl ProtocolStore for InMemoryBackend {
                 s.tc_tokens.insert(
                     jid.to_string(),
                     TcTokenEntry {
-                        token: token.to_vec(),
+                        token: token.clone(),
                         token_timestamp,
                         sender_timestamp: None,
                     },
@@ -2502,7 +2534,9 @@ impl ProtocolStore for InMemoryBackend {
 
     async fn delete_pending_inbound(&self, chat: &str, sender: &str, id: &str) -> Result<()> {
         let key = PendingInboundKey { chat, sender, id };
-        self.state.lock().await.pending_inbound.remove(&key);
+        let mut state = self.state.lock().await;
+        state.pending_inbound.remove(&key);
+        release_pending_inbound_capacity(&mut state);
         Ok(())
     }
 
@@ -2666,6 +2700,7 @@ impl ProtocolStore for InMemoryBackend {
         if let EntryRef::Occupied(entry) = slot {
             entry.remove();
         }
+        release_pending_inbound_capacity(&mut state);
         #[cfg(any(test, feature = "test-util"))]
         if fail == 2 {
             return Err(crate::store::error::StoreError::Io(std::io::Error::other(
@@ -2680,7 +2715,17 @@ impl ProtocolStore for InMemoryBackend {
         let before = s.pending_inbound.len();
         s.pending_inbound
             .retain(|_, entry| entry.inserted_at >= cutoff_timestamp);
+        release_pending_inbound_capacity(&mut s);
         Ok((before - s.pending_inbound.len()) as u32)
+    }
+}
+
+/// The pending journal is transient: once a burst drains, its table
+/// capacity is idle retention. Release only burst-sized tables so the
+/// steady one-row live path keeps its small allocation.
+fn release_pending_inbound_capacity(state: &mut InMemoryState) {
+    if state.pending_inbound.is_empty() && state.pending_inbound.capacity() > 32 {
+        state.pending_inbound.shrink_to_fit();
     }
 }
 
@@ -2808,9 +2853,7 @@ impl MsgSecretStore for InMemoryBackend {
                 sender,
                 msg_id,
             })
-            .map(|(secret, _, message_ts)| {
-                StoredMessageSecret::new(MessageSecret::from_bytes(*secret), Some(*message_ts))
-            }))
+            .map(|(secret, _, message_ts)| StoredMessageSecret::new(*secret, Some(*message_ts))))
     }
 
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32> {
@@ -2895,7 +2938,7 @@ impl MsgSecretStore for InMemoryBackend {
             let next = secrets.rows.get(&key).map_or(now, |(_, _, existing_ts)| {
                 merge_msg_secret_message_ts(*existing_ts, now)
             });
-            secrets.rows.insert(key, (*secret.as_bytes(), 0, next));
+            secrets.rows.insert(key, (*secret, 0, next));
         }
 
         let new_state = outcome.new_state.unwrap_or_default();
@@ -3075,7 +3118,8 @@ impl DeviceStore for InMemoryBackend {
             }};
         }
 
-        account!(state.identities, |k: &String, _: &[u8; 32]| k.capacity());
+        account!(state.identities, |k: &String, _: &IdentityKeyBytes| k
+            .capacity());
         account!(state.sessions, |k: &String, v: &Bytes| k.capacity()
             + v.len());
         // The batch encoder hands every record a slice of one shared buffer, so
@@ -3098,7 +3142,7 @@ impl DeviceStore for InMemoryBackend {
         }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
             + v.capacity());
-        account!(state.sync_keys, |k: &Vec<u8>, v: &AppStateSyncKey| k
+        account!(state.sync_keys, |k: &AppStateKeyId, v: &AppStateSyncKey| k
             .capacity()
             + v.key_data.capacity()
             + v.fingerprint.capacity());
@@ -3603,31 +3647,34 @@ mod tests {
         use crate::store::{MobileSessionBinding, StoredMobilePlatform};
         let mut device = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![1],
-            Some(vec![2]),
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
+            Some(crate::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![2])),
         )
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
         let stale = InMemoryBackend::new();
-        stale.put_identity("15551234567", [3; 32]).await.unwrap();
+        stale
+            .put_identity("15551234567", IdentityKeyBytes::from_bytes([3; 32]))
+            .await
+            .unwrap();
         assert!(stale.initialize_mobile_device(&device).await.is_err());
         assert!(stale.load().await.unwrap().is_none());
         assert_eq!(
             stale.load_identity("15551234567").await.unwrap(),
-            Some([3; 32])
+            Some(IdentityKeyBytes::from_bytes([3; 32]))
         );
         let fresh = InMemoryBackend::new();
         fresh.initialize_mobile_device(&device).await.unwrap();
         assert!(fresh.initialize_mobile_device(&device).await.is_err());
         let invalid = InMemoryBackend::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
-            [0; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
+            crate::types::byte_roles::MobileIdentityHash::from_bytes([0; 32]),
             StoredMobilePlatform::Android,
-            vec![1],
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
             None,
         )
         .unwrap();
@@ -4053,7 +4100,10 @@ mod tests {
         let batch: Vec<(u32, Bytes)> = (1..=COUNT)
             .map(|id| (id, Bytes::from(format!("record-{id}"))))
             .collect();
-        backend.store_prekeys_batch(&batch, false).await.unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
 
         for id in 1..=COUNT {
             assert_eq!(
@@ -4065,7 +4115,10 @@ mod tests {
         assert_eq!(backend.get_max_prekey_id().await.unwrap(), COUNT);
 
         backend
-            .store_prekeys_batch(&[(7, Bytes::from_static(b"rewritten"))], true)
+            .store_prekeys_batch(
+                &[(7, Bytes::from_static(b"rewritten"))],
+                PreKeyUploadState::Uploaded,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -4092,7 +4145,7 @@ mod tests {
         backend
             .store_packed_prekeys(
                 PackedPreKeys::new(first, bytes.into(), ends).unwrap(),
-                false,
+                PreKeyUploadState::Pending,
             )
             .await
             .unwrap();
@@ -4100,7 +4153,7 @@ mod tests {
         backend.remove_prekey(first).await.unwrap();
         backend.remove_prekey(first + 63).await.unwrap();
         backend
-            .store_prekey(first + 1, b"new", false)
+            .store_prekey(first + 1, b"new", PreKeyUploadState::Pending)
             .await
             .unwrap();
         assert_eq!(backend.get_max_prekey_id().await.unwrap(), first + 62);
@@ -4267,11 +4320,20 @@ mod tests {
         let batch: Vec<_> = (first..=u32::MAX)
             .map(|id| (id, Bytes::from_static(b"original")))
             .collect();
-        backend.store_prekeys_batch(&batch, false).await.unwrap();
-        backend.store_prekey(1, b"sparse", false).await.unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
+        backend
+            .store_prekey(1, b"sparse", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         backend.remove_prekey(u32::MAX).await.unwrap();
         assert_eq!(backend.get_max_prekey_id().await.unwrap(), u32::MAX - 1);
-        backend.store_prekey(u32::MAX, b"", false).await.unwrap();
+        backend
+            .store_prekey(u32::MAX, b"", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         assert_eq!(
             backend.load_prekeys_batch(&[u32::MAX, 2, 1]).await.unwrap(),
             [(u32::MAX, Bytes::new()), (1, Bytes::from_static(b"sparse"))]
@@ -4302,7 +4364,10 @@ mod tests {
             let batch: Vec<(u32, Bytes)> = (first..first + COUNT)
                 .map(|id| (id * 2, Bytes::from_static(b"record")))
                 .collect();
-            backend.store_prekeys_batch(&batch, false).await.unwrap();
+            backend
+                .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
+                .await
+                .unwrap();
             for id in first..first + COUNT {
                 control.insert(id * 2, ());
             }
@@ -4330,12 +4395,21 @@ mod tests {
             .map(|id| (id, Bytes::from_static(b"record")))
             .collect();
 
-        backend.store_prekeys_batch(&batch, false).await.unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         let settled = backend.state.lock().await.prekeys.sparse.capacity();
 
         // Same ids twice more: every row is an overwrite, so nothing is added.
-        backend.store_prekeys_batch(&batch, true).await.unwrap();
-        backend.store_prekeys_batch(&batch, true).await.unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Uploaded)
+            .await
+            .unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Uploaded)
+            .await
+            .unwrap();
 
         let state = backend.state.lock().await;
         assert_eq!(state.prekeys.len(), COUNT as usize, "no rows were added");
@@ -4358,7 +4432,10 @@ mod tests {
             .map(|i| (7, Bytes::from(format!("record-{i}"))))
             .collect();
 
-        backend.store_prekeys_batch(&batch, false).await.unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
 
         // One row survives — the last write for id 7 — so the table must be
         // sized for one row, not for the 812 entries that were handed over.
@@ -4411,12 +4488,12 @@ mod tests {
 
         assert_eq!(backend.group_retirement_intent(jid).await.unwrap(), None);
         backend
-            .put_group_retirement_intent(jid, &[7u8; 16])
+            .put_group_retirement_intent(jid, &GroupRetirementToken::from_bytes([7u8; 16]))
             .await
             .unwrap();
         assert_eq!(
             backend.group_retirement_intent(jid).await.unwrap(),
-            Some([7u8; 16])
+            Some(GroupRetirementToken::from_bytes([7u8; 16]))
         );
         assert_eq!(backend.group_retirement_intent(other).await.unwrap(), None);
 
@@ -4424,24 +4501,24 @@ mod tests {
         backend.delete_group_metadata(jid).await.unwrap();
         assert_eq!(
             backend.group_retirement_intent(jid).await.unwrap(),
-            Some([7u8; 16]),
+            Some(GroupRetirementToken::from_bytes([7u8; 16])),
             "deleting the blob must not clear the intent"
         );
 
         assert!(
             !backend
-                .clear_group_retirement_intent(jid, &[9u8; 16])
+                .clear_group_retirement_intent(jid, &GroupRetirementToken::from_bytes([9u8; 16]))
                 .await
                 .unwrap(),
             "a stale token must not clear a newer intent"
         );
         assert_eq!(
             backend.group_retirement_intent(jid).await.unwrap(),
-            Some([7u8; 16])
+            Some(GroupRetirementToken::from_bytes([7u8; 16]))
         );
         assert!(
             backend
-                .clear_group_retirement_intent(jid, &[7u8; 16])
+                .clear_group_retirement_intent(jid, &GroupRetirementToken::from_bytes([7u8; 16]))
                 .await
                 .unwrap()
         );
@@ -4453,8 +4530,8 @@ mod tests {
         let backend = InMemoryBackend::new();
         for (name, value) in [("regular", 3), ("critical", 4)] {
             let rows = [1, 2].map(|key| AppStateMutationMAC {
-                index_mac: vec![key; 32],
-                value_mac: vec![value; key as usize],
+                index_mac: AppStateIndexMac::from_vec(vec![key; 32]),
+                value_mac: AppStateValueMac::from_vec(vec![value; key as usize]),
             });
             backend.put_mutation_macs(name, 1, &rows).await.unwrap();
         }
@@ -4462,7 +4539,11 @@ mod tests {
         for name in ["regular", "critical", "missing"] {
             let mut expected = HashMap::new();
             for key in keys {
-                if let Some(value) = backend.get_mutation_mac(name, &key).await.unwrap() {
+                if let Some(value) = backend
+                    .get_mutation_mac(name, &AppStateIndexMac::from_vec(key.to_vec()))
+                    .await
+                    .unwrap()
+                {
                     expected.insert(key, value);
                 }
             }
@@ -4485,8 +4566,8 @@ mod tests {
         use crate::store::traits::AppSyncStore;
         let backend = InMemoryBackend::new();
         let mac = |i: u8, v: u8| AppStateMutationMAC {
-            index_mac: vec![i],
-            value_mac: vec![v],
+            index_mac: AppStateIndexMac::from_vec(vec![i]),
+            value_mac: AppStateValueMac::from_vec(vec![v]),
         };
         backend
             .put_mutation_macs("regular", 1, &[mac(1, 10)])
@@ -4501,14 +4582,17 @@ mod tests {
 
         assert!(
             backend
-                .get_mutation_mac("regular", &[1])
+                .get_mutation_mac("regular", &AppStateIndexMac::from_vec(vec![1]))
                 .await
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            backend.get_mutation_mac("critical", &[2]).await.unwrap(),
-            Some(vec![20])
+            backend
+                .get_mutation_mac("critical", &AppStateIndexMac::from_vec(vec![2]))
+                .await
+                .unwrap(),
+            Some(AppStateValueMac::from_vec(vec![20]))
         );
     }
 
@@ -4520,48 +4604,60 @@ mod tests {
             let value = vec![9; len + 3];
             for name in ["", "regular", "regular\0", "同步"] {
                 let mutation = AppStateMutationMAC {
-                    index_mac: index.clone(),
-                    value_mac: value.clone(),
+                    index_mac: AppStateIndexMac::from_vec(index.clone()),
+                    value_mac: AppStateValueMac::from_vec(value.clone()),
                 };
                 backend
                     .put_mutation_macs(name, 1, &[mutation])
                     .await
                     .unwrap();
-                let mut returned: Vec<u8> = backend
-                    .get_mutation_mac(name, &index)
+                let mut returned = backend
+                    .get_mutation_mac(name, &AppStateIndexMac::from_vec(index.clone()))
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(returned, value);
+                assert_eq!(returned.as_slice(), value.as_slice());
                 returned.clear();
                 assert_eq!(
-                    backend.get_mutation_mac(name, &index).await.unwrap(),
-                    Some(value.clone())
+                    backend
+                        .get_mutation_mac(name, &AppStateIndexMac::from_vec(index.clone()))
+                        .await
+                        .unwrap(),
+                    Some(AppStateValueMac::from_vec(value.clone()))
                 );
             }
             backend
-                .delete_mutation_macs("regular", std::slice::from_ref(&index))
+                .delete_mutation_macs("regular", &[AppStateIndexMac::from_vec(index.clone())])
                 .await
                 .unwrap();
             assert_eq!(
-                backend.get_mutation_mac("regular", &index).await.unwrap(),
+                backend
+                    .get_mutation_mac("regular", &AppStateIndexMac::from_vec(index.clone()),)
+                    .await
+                    .unwrap(),
                 None
             );
             assert_eq!(
-                backend.get_mutation_mac("regular\0", &index).await.unwrap(),
-                Some(value)
+                backend
+                    .get_mutation_mac("regular\0", &AppStateIndexMac::from_vec(index.clone()),)
+                    .await
+                    .unwrap(),
+                Some(AppStateValueMac::from_vec(value))
             );
             let replacement = AppStateMutationMAC {
-                index_mac: index.clone(),
-                value_mac: vec![],
+                index_mac: AppStateIndexMac::from_vec(index.clone()),
+                value_mac: AppStateValueMac::from_vec(vec![]),
             };
             backend
                 .put_mutation_macs("同步", 2, &[replacement])
                 .await
                 .unwrap();
             assert_eq!(
-                backend.get_mutation_mac("同步", &index).await.unwrap(),
-                Some(vec![])
+                backend
+                    .get_mutation_mac("同步", &AppStateIndexMac::from_vec(index.clone()))
+                    .await
+                    .unwrap(),
+                Some(AppStateValueMac::from_vec(vec![]))
             );
         }
         assert_eq!(backend.resource_report().await.pages, Some(18));
@@ -4596,8 +4692,8 @@ mod tests {
                 name,
                 1,
                 &[AppStateMutationMAC {
-                    index_mac: index_mac.clone(),
-                    value_mac: value_mac.clone(),
+                    index_mac: AppStateIndexMac::from_vec(index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(value_mac.clone()),
                 }],
             )
             .await
@@ -4700,9 +4796,12 @@ mod tests {
 
         // Non-zero device is keyed `user:dev@server`; identity-only also counts.
         let dev = InMemoryBackend::new();
-        dev.put_identity("5511999990000:5@s.whatsapp.net", [7u8; 32])
-            .await
-            .unwrap();
+        dev.put_identity(
+            "5511999990000:5@s.whatsapp.net",
+            IdentityKeyBytes::from_bytes([7u8; 32]),
+        )
+        .await
+        .unwrap();
         assert!(dev.has_signal_state_for_user(user).await.unwrap());
     }
 
@@ -4865,7 +4964,7 @@ mod tests {
     #[tokio::test]
     async fn msg_secret_round_trip() {
         let backend = InMemoryBackend::new();
-        let secret = [7u8; 32];
+        let secret = MessageSecret::from_bytes([7u8; 32]);
         backend
             .put_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1", &secret)
             .await
@@ -4874,7 +4973,7 @@ mod tests {
             .get_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1")
             .await
             .unwrap();
-        assert_eq!(got.as_deref(), Some(&secret[..]));
+        assert_eq!(got, Some(secret));
     }
 
     #[tokio::test]
@@ -4897,19 +4996,39 @@ mod tests {
         // Same sender+msg_id, different chat → independent entries.
         let backend = InMemoryBackend::new();
         backend
-            .put_msg_secret("chatA", "senderX", "M1", &[1u8; 32])
+            .put_msg_secret(
+                "chatA",
+                "senderX",
+                "M1",
+                &MessageSecret::from_bytes([1u8; 32]),
+            )
             .await
             .unwrap();
         backend
-            .put_msg_secret("chatA", "senderX", "M2", &[2u8; 32])
+            .put_msg_secret(
+                "chatA",
+                "senderX",
+                "M2",
+                &MessageSecret::from_bytes([2u8; 32]),
+            )
             .await
             .unwrap();
         backend
-            .put_msg_secret("chatA", "senderY", "M1", &[3u8; 32])
+            .put_msg_secret(
+                "chatA",
+                "senderY",
+                "M1",
+                &MessageSecret::from_bytes([3u8; 32]),
+            )
             .await
             .unwrap();
         backend
-            .put_msg_secret("chatB", "senderX", "M1", &[4u8; 32])
+            .put_msg_secret(
+                "chatB",
+                "senderX",
+                "M1",
+                &MessageSecret::from_bytes([4u8; 32]),
+            )
             .await
             .unwrap();
 
@@ -4919,7 +5038,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![1u8; 32]
+            MessageSecret::from_bytes([1u8; 32])
         );
         assert_eq!(
             backend
@@ -4927,7 +5046,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![2u8; 32]
+            MessageSecret::from_bytes([2u8; 32])
         );
         assert_eq!(
             backend
@@ -4935,7 +5054,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![3u8; 32]
+            MessageSecret::from_bytes([3u8; 32])
         );
         assert_eq!(
             backend
@@ -4943,7 +5062,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![4u8; 32]
+            MessageSecret::from_bytes([4u8; 32])
         );
     }
 
@@ -4956,7 +5075,9 @@ mod tests {
                     chat: "chat".into(),
                     sender: "sender".into(),
                     msg_id: "M1".into(),
-                    secret: [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -4964,7 +5085,9 @@ mod tests {
                     chat: "chat".into(),
                     sender: "sender".into(),
                     msg_id: "M2".into(),
-                    secret: [2u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [2u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -4972,7 +5095,9 @@ mod tests {
                     chat: "chat".into(),
                     sender: "sender".into(),
                     msg_id: "M1".into(),
-                    secret: [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -4987,7 +5112,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![9u8; 32]
+            MessageSecret::from_bytes([9u8; 32])
         );
         assert_eq!(
             backend
@@ -4995,7 +5120,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![2u8; 32]
+            MessageSecret::from_bytes([2u8; 32])
         );
     }
 
@@ -5025,7 +5150,7 @@ mod tests {
     async fn delete_expired_msg_secrets_removes_only_old_rows() {
         let backend = InMemoryBackend::new();
         backend
-            .put_msg_secret("c", "s", "OLD", &[1u8; 32])
+            .put_msg_secret("c", "s", "OLD", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         // Set a deadline already in the past to simulate an expired row.
@@ -5046,7 +5171,7 @@ mod tests {
         }
         // NEW keeps the default `expires_at = 0` (never), so it survives.
         backend
-            .put_msg_secret("c", "s", "NEW", &[2u8; 32])
+            .put_msg_secret("c", "s", "NEW", &MessageSecret::from_bytes([2u8; 32]))
             .await
             .unwrap();
 
@@ -5087,7 +5212,7 @@ mod tests {
                     &chat,
                     &chat,
                     &format!("m{i:07}"),
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     now + i as i64,
                     now,
                 )])
@@ -5140,7 +5265,7 @@ mod tests {
                 &chat,
                 &chat,
                 &format!("m{i:07}"),
-                [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                 now + i as i64,
                 now,
             )
@@ -5223,7 +5348,9 @@ mod tests {
                                 &chat,
                                 sender,
                                 &id,
-                                [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                                MessageSecret::from_bytes(
+                                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                                ),
                                 deadline,
                                 now,
                             )
@@ -5306,7 +5433,7 @@ mod tests {
                     &chat,
                     sender,
                     &id,
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     // Deadlines fall as the batch goes on, so the row sitting on
                     // a chunk boundary is always among the soonest to expire and
                     // is evicted by the very next trim -- deterministically,
@@ -5362,7 +5489,7 @@ mod tests {
                 &chat,
                 sender,
                 &format!("m{i:07}"),
-                [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                 deadline - i as i64,
                 now,
             )
@@ -5407,7 +5534,7 @@ mod tests {
                     &chat,
                     &chat,
                     &id,
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     expires_at,
                     now,
                 )])
@@ -5450,7 +5577,7 @@ mod tests {
                     &chat,
                     &chat,
                     &format!("m{i:07}"),
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     0,
                     0,
                 )])
@@ -5473,11 +5600,11 @@ mod tests {
     async fn msg_secret_overwrite_on_same_key() {
         let backend = InMemoryBackend::new();
         backend
-            .put_msg_secret("chat", "sender", "M", &[1u8; 32])
+            .put_msg_secret("chat", "sender", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         backend
-            .put_msg_secret("chat", "sender", "M", &[9u8; 32])
+            .put_msg_secret("chat", "sender", "M", &MessageSecret::from_bytes([9u8; 32]))
             .await
             .unwrap();
         assert_eq!(
@@ -5486,7 +5613,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![9u8; 32],
+            MessageSecret::from_bytes([9u8; 32]),
             "last write wins for the same composite key"
         );
     }
@@ -5508,7 +5635,7 @@ mod tests {
             .put_tc_token(
                 "u1",
                 &TcTokenEntry {
-                    token: vec![7, 8, 9],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![7, 8, 9]),
                     token_timestamp: 2000,
                     sender_timestamp: None,
                 },
@@ -5523,7 +5650,7 @@ mod tests {
         let merged = backend.get_tc_token("u1").await.unwrap().unwrap();
         assert_eq!(
             merged.token,
-            vec![7, 8, 9],
+            crate::types::byte_roles::TcToken::from_vec(vec![7, 8, 9]),
             "touch must not clobber the real token"
         );
         assert_eq!(merged.token_timestamp, 2000);
@@ -5564,12 +5691,19 @@ mod tests {
 
         // Notification stores the real token; the sender bucket must survive.
         backend
-            .store_received_tc_token("u2", &[1, 2, 3], 4000)
+            .store_received_tc_token(
+                "u2",
+                &crate::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
+                4000,
+            )
             .await
             .unwrap();
 
         let entry = backend.get_tc_token("u2").await.unwrap().unwrap();
-        assert_eq!(entry.token, vec![1, 2, 3]);
+        assert_eq!(
+            entry.token,
+            crate::types::byte_roles::TcToken::from_vec(vec![1, 2, 3])
+        );
         assert_eq!(entry.token_timestamp, 4000);
         assert_eq!(
             entry.sender_timestamp,
@@ -5579,7 +5713,11 @@ mod tests {
 
         // No prior entry: sender_timestamp starts unset.
         backend
-            .store_received_tc_token("u3", &[9], 4000)
+            .store_received_tc_token(
+                "u3",
+                &crate::types::byte_roles::TcToken::from_vec(vec![9]),
+                4000,
+            )
             .await
             .unwrap();
         let fresh = backend.get_tc_token("u3").await.unwrap().unwrap();
@@ -5592,27 +5730,46 @@ mod tests {
 
         // First real token at t=5000.
         backend
-            .store_received_tc_token("c", &[1, 1, 1], 5000)
+            .store_received_tc_token(
+                "c",
+                &crate::types::byte_roles::TcToken::from_vec(vec![1, 1, 1]),
+                5000,
+            )
             .await
             .unwrap();
 
         // A stale write (older timestamp) must not clobber the fresher token —
         // this is what lets concurrent history-sync chunks converge lock-free.
         backend
-            .store_received_tc_token("c", &[2, 2, 2], 3000)
+            .store_received_tc_token(
+                "c",
+                &crate::types::byte_roles::TcToken::from_vec(vec![2, 2, 2]),
+                3000,
+            )
             .await
             .unwrap();
         let e = backend.get_tc_token("c").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![1, 1, 1], "older write must not overwrite");
+        assert_eq!(
+            e.token,
+            crate::types::byte_roles::TcToken::from_vec(vec![1, 1, 1]),
+            "older write must not overwrite"
+        );
         assert_eq!(e.token_timestamp, 5000);
 
         // A newer write wins.
         backend
-            .store_received_tc_token("c", &[3, 3, 3], 7000)
+            .store_received_tc_token(
+                "c",
+                &crate::types::byte_roles::TcToken::from_vec(vec![3, 3, 3]),
+                7000,
+            )
             .await
             .unwrap();
         let e = backend.get_tc_token("c").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![3, 3, 3]);
+        assert_eq!(
+            e.token,
+            crate::types::byte_roles::TcToken::from_vec(vec![3, 3, 3])
+        );
         assert_eq!(e.token_timestamp, 7000);
 
         // A byte-less placeholder (sender epoch t=9000) never blocks a real token,
@@ -5622,13 +5779,17 @@ mod tests {
             .await
             .unwrap();
         backend
-            .store_received_tc_token("p", &[4, 4, 4], 6000)
+            .store_received_tc_token(
+                "p",
+                &crate::types::byte_roles::TcToken::from_vec(vec![4, 4, 4]),
+                6000,
+            )
             .await
             .unwrap();
         let e = backend.get_tc_token("p").await.unwrap().unwrap();
         assert_eq!(
             e.token,
-            vec![4, 4, 4],
+            crate::types::byte_roles::TcToken::from_vec(vec![4, 4, 4]),
             "placeholder must accept first real token"
         );
         assert_eq!(e.token_timestamp, 6000);
@@ -5655,7 +5816,7 @@ mod tests {
             .put_tc_token(
                 "expired_tok_live_sender",
                 &TcTokenEntry {
-                    token: vec![1],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![1]),
                     token_timestamp: 1,
                     sender_timestamp: Some(2500),
                 },
@@ -5667,7 +5828,7 @@ mod tests {
             .put_tc_token(
                 "orphan_expired",
                 &TcTokenEntry {
-                    token: vec![2],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![2]),
                     token_timestamp: 1,
                     sender_timestamp: None,
                 },
@@ -5679,7 +5840,7 @@ mod tests {
             .put_tc_token(
                 "fresh_tok",
                 &TcTokenEntry {
-                    token: vec![3],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![3]),
                     token_timestamp: 5000,
                     sender_timestamp: None,
                 },
@@ -5742,7 +5903,10 @@ mod tests {
                 )
             })
             .collect();
-        backend.store_prekeys_batch(&batch, false).await.unwrap();
+        backend
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
 
         let report = backend.resource_report().await;
         assert_eq!(report.pages, Some(COUNT as u64), "every row is counted");
@@ -5775,7 +5939,9 @@ mod tests {
                     chat: chat_for(i),
                     sender: chat_for(i),
                     msg_id: format!("m{i:04}").into(),
-                    secret: [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 })
@@ -5864,8 +6030,8 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
-                    bootstrapped: true,
+                    hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
+                    bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],
@@ -5896,8 +6062,8 @@ mod tests {
         let backend = InMemoryBackend::new();
         let state = || HashState {
             version: 1,
-            hash: [1; 128],
-            bootstrapped: true,
+            hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
+            bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
 
@@ -5986,8 +6152,8 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
-                    bootstrapped: true,
+                    hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
+                    bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],
@@ -6000,12 +6166,12 @@ mod tests {
         assert!(backend.state.lock().await.regular.is_none());
     }
 
-    fn kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+    fn kyber_row(id: u32, kind: KyberKeyKind, created_at_ms: i64) -> KyberPreKeyRow {
         KyberPreKeyRow {
             id,
             record: Bytes::from(vec![id as u8; 4]),
-            last_resort,
-            uploaded: true,
+            kind,
+            upload_state: PreKeyUploadState::Uploaded,
             created_at_ms,
         }
     }
@@ -6022,32 +6188,59 @@ mod tests {
         let store = InMemoryBackend::new();
         assert!(store.supports_kyber_prekeys());
         store
-            .store_kyber_prekeys(&[kyber_row(1, false, 10), kyber_row(2, false, 10)])
+            .store_kyber_prekeys(&[
+                kyber_row(1, KyberKeyKind::OneTime, 10),
+                kyber_row(2, KyberKeyKind::OneTime, 10),
+            ])
             .await
             .unwrap();
         // A fresh row is stored as not uploaded until the server accepts it.
-        assert!(!store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        assert_eq!(
+            store
+                .load_kyber_prekey(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Pending
+        );
         // Storing the same record again is a no-op; a different record under a
         // live id is refused and leaves the batch unstored.
         store
-            .store_kyber_prekeys(&[kyber_row(1, false, 10)])
+            .store_kyber_prekeys(&[kyber_row(1, KyberKeyKind::OneTime, 10)])
             .await
             .unwrap();
         let conflict = KyberPreKeyRow {
             record: Bytes::from_static(b"other"),
-            ..kyber_row(2, false, 10)
+            ..kyber_row(2, KyberKeyKind::OneTime, 10)
         };
         assert!(
             store
-                .store_kyber_prekeys(&[kyber_row(3, false, 10), conflict])
+                .store_kyber_prekeys(&[kyber_row(3, KyberKeyKind::OneTime, 10), conflict])
                 .await
                 .is_err()
         );
         assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
 
         store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
-        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
-        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        assert_eq!(
+            store
+                .load_kyber_prekey(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Uploaded
+        );
+        assert_eq!(
+            store
+                .load_kyber_prekey(2)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Pending
+        );
         store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
         assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
     }
@@ -6057,17 +6250,17 @@ mod tests {
         let store = InMemoryBackend::new();
         assert!(
             store
-                .load_latest_kyber_last_resort(true)
+                .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
                 .await
                 .unwrap()
                 .is_none()
         );
         store
             .store_kyber_prekeys(&[
-                kyber_row(900, true, 10),
-                kyber_row(5, true, 20),
-                kyber_row(7, true, 30),
-                kyber_row(8, false, 40),
+                kyber_row(900, KyberKeyKind::LastResort, 10),
+                kyber_row(5, KyberKeyKind::LastResort, 20),
+                kyber_row(7, KyberKeyKind::LastResort, 30),
+                kyber_row(8, KyberKeyKind::OneTime, 40),
             ])
             .await
             .unwrap();
@@ -6078,13 +6271,13 @@ mod tests {
             .await
             .unwrap();
         let latest = store
-            .load_latest_kyber_last_resort(true)
+            .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, 5);
         let pending = store
-            .load_latest_kyber_last_resort(false)
+            .load_latest_kyber_last_resort(PreKeyUploadState::Pending)
             .await
             .unwrap()
             .unwrap();
@@ -6128,7 +6321,7 @@ mod tests {
                 &bot.parse().unwrap(),
                 &sender.parse().unwrap(),
                 "PROMPT-MSG-1",
-                [0x99; 32],
+                MessageSecret::from_bytes([0x99; 32]),
                 1_900_000_000,
                 100,
             )])
@@ -6353,11 +6546,11 @@ mod tests {
         use crate::store::{MobileSessionBinding, StoredMobilePlatform};
         let mut device = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![1],
-            Some(vec![2]),
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
+            Some(crate::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![2])),
         )
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
@@ -6380,11 +6573,11 @@ mod tests {
 
         let mut device = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![1],
-            Some(vec![2]),
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
+            Some(crate::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![2])),
         )
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
@@ -6393,8 +6586,8 @@ mod tests {
         let row = KyberPreKeyRow {
             id: 7,
             record: Bytes::from_static(b"kyber-row"),
-            last_resort: false,
-            uploaded: false,
+            kind: KyberKeyKind::OneTime,
+            upload_state: PreKeyUploadState::Pending,
             created_at_ms: 1,
         };
         backend.store_kyber_prekeys(&[row]).await.unwrap();
@@ -6460,8 +6653,8 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
-                    bootstrapped: true,
+                    hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
+                    bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],

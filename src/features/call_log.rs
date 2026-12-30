@@ -43,7 +43,7 @@
 use crate::appstate_sync::Mutation;
 use crate::client::{AppStateDispatchOutcome, fingerprint_id};
 use wacore::appstate::schemas;
-use wacore::types::events::{CallLogSync, Event};
+use wacore::types::events::{AppStateSyncOrigin, CallLogSync, Event};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -51,20 +51,20 @@ use waproto::whatsapp as wa;
 /// returning the [`crate::client::AppStateDispatchOutcome`] for the semantic
 /// per-mutation log line.
 ///
-/// `event_full_sync` is public event provenance (lands on
-/// `CallLogSync::from_full_sync`), never a logging level.
+/// `sync_origin` is public event provenance (lands on
+/// `CallLogSync::sync_origin`), never a logging level.
 #[cfg(test)]
 pub(crate) fn dispatch_call_log_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
     is_own_jid: impl FnOnce(&Jid) -> bool,
 ) -> AppStateDispatchOutcome {
     dispatch_call_log_mutation_outcome_with_clock(
         wacore::time::now_utc,
         event_bus,
         m,
-        event_full_sync,
+        sync_origin,
         is_own_jid,
     )
 }
@@ -72,8 +72,8 @@ pub(crate) fn dispatch_call_log_mutation_outcome(
 pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
     is_own_jid: impl FnOnce(&Jid) -> bool,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set
@@ -111,9 +111,9 @@ pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
 
     let Some(record) = m
         .action_value
-        .as_mut()
-        .and_then(|value| value.call_log_action.as_option_mut())
-        .and_then(|action| action.call_log_record.take())
+        .as_ref()
+        .and_then(|value| value.call_log_action.as_option())
+        .and_then(|action| action.call_log_record.as_option().cloned())
     else {
         // Warned once centrally by `report`; see quick_replies for the policy.
         return AppStateDispatchOutcome::Malformed("CallLogSync");
@@ -126,7 +126,7 @@ pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
             .from_me(from_me)
             .timestamp(timestamp)
             .record(Box::new(record))
-            .from_full_sync(event_full_sync)
+            .sync_origin(sync_origin)
             .build(),
     ));
 
@@ -192,21 +192,21 @@ mod tests {
 
     fn dispatch(
         mutation: &Mutation,
-        full_sync: bool,
+        sync_origin: AppStateSyncOrigin,
     ) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
-        dispatch_as(mutation, full_sync, is_own)
+        dispatch_as(mutation, sync_origin, is_own)
     }
 
     fn dispatch_as(
         mutation: &Mutation,
-        full_sync: bool,
+        sync_origin: AppStateSyncOrigin,
         is_own_jid: impl FnOnce(&Jid) -> bool,
     ) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
         let bus = CoreEventBus::new();
         let recorder = Arc::new(Recorder::default());
         bus.subscribe_handler(recorder.clone()).detach();
         let outcome =
-            dispatch_call_log_mutation_outcome(&bus, &mut mutation.clone(), full_sync, is_own_jid);
+            dispatch_call_log_mutation_outcome(&bus, &mutation.clone(), sync_origin, is_own_jid);
         let events = recorder.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -247,7 +247,10 @@ mod tests {
             proto.is_video = Some(true);
             proto
         };
-        let (outcome, events) = dispatch(&call_log_mutation(&full_index(), Some(record)), true);
+        let (outcome, events) = dispatch(
+            &call_log_mutation(&full_index(), Some(record)),
+            AppStateSyncOrigin::FullSync,
+        );
 
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert_eq!(events.len(), 1);
@@ -257,7 +260,7 @@ mod tests {
         assert_eq!(update.record.call_id.as_deref(), Some("call-42"));
         assert_eq!(update.record.duration, Some(91));
         assert_eq!(update.record.is_video, Some(true));
-        assert!(update.from_full_sync);
+        assert!(update.sync_origin.is_full_sync());
     }
 
     /// The index is the only place the call's own identity is guaranteed to be:
@@ -268,7 +271,7 @@ mod tests {
         // A record with none of it, which is what an outbound call can arrive as.
         let (outcome, events) = dispatch(
             &call_log_mutation(&full_index(), Some(wa::CallLogRecord::default())),
-            false,
+            AppStateSyncOrigin::Incremental,
         );
 
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
@@ -295,7 +298,10 @@ mod tests {
                 proto
             };
             let index = ["call_log", creator, "call-7", "0"];
-            let (_, events) = dispatch(&call_log_mutation(&index, Some(record)), false);
+            let (_, events) = dispatch(
+                &call_log_mutation(&index, Some(record)),
+                AppStateSyncOrigin::Incremental,
+            );
 
             let Event::CallLogSync(update) = events[0].as_ref() else {
                 panic!("expected CallLogSync event");
@@ -321,7 +327,10 @@ mod tests {
                 proto
             };
             let index = ["call_log", PEER, "call-7", index_part];
-            let (_, events) = dispatch(&call_log_mutation(&index, Some(record)), false);
+            let (_, events) = dispatch(
+                &call_log_mutation(&index, Some(record)),
+                AppStateSyncOrigin::Incremental,
+            );
 
             let Event::CallLogSync(update) = events[0].as_ref() else {
                 panic!("expected CallLogSync event");
@@ -344,7 +353,7 @@ mod tests {
         ] {
             let (outcome, events) = dispatch(
                 &call_log_mutation(&index, Some(wa::CallLogRecord::default())),
-                false,
+                AppStateSyncOrigin::Incremental,
             );
 
             assert!(outcome != AppStateDispatchOutcome::Unclaimed);
@@ -358,7 +367,10 @@ mod tests {
 
     #[test]
     fn missing_record_is_claimed_without_event() {
-        let (outcome, events) = dispatch(&call_log_mutation(&full_index(), None), false);
+        let (outcome, events) = dispatch(
+            &call_log_mutation(&full_index(), None),
+            AppStateSyncOrigin::Incremental,
+        );
 
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());
@@ -377,7 +389,7 @@ mod tests {
         ] {
             let (outcome, events) = dispatch(
                 &call_log_mutation(index, Some(wa::CallLogRecord::default())),
-                false,
+                AppStateSyncOrigin::Incremental,
             );
 
             assert!(
@@ -398,7 +410,7 @@ mod tests {
             index: vec!["setting_pushName".into()],
             action_value: Some(wa::SyncActionValue::default()),
         };
-        let (outcome, events) = dispatch(&mutation, false);
+        let (outcome, events) = dispatch(&mutation, AppStateSyncOrigin::Incremental);
 
         assert_eq!(outcome, AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());

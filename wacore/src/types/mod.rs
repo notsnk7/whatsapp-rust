@@ -1,3 +1,4 @@
+pub mod byte_roles;
 pub mod call;
 pub mod chat_theme;
 pub mod events;
@@ -17,3 +18,13 @@ pub mod wire_enums;
 
 pub use lid_pn::{LearningSource, LidPnEntry};
 pub use spam_report::{SpamFlow, SpamReportRequest, SpamReportResult, build_spam_list_node};
+
+impl wire_enums::GroupParticipantType {
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Admin | Self::SuperAdmin)
+    }
+
+    pub fn is_super_admin(self) -> bool {
+        self == Self::SuperAdmin
+    }
+}

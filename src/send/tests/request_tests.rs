@@ -39,7 +39,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
             (
                 created.send_result().clone(),
                 created.creator().clone(),
-                created.secret().clone(),
+                *created.secret(),
             )
         } else {
             let created = fixture
@@ -51,7 +51,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
             (
                 created.send_result().clone(),
                 created.creator().clone(),
-                created.secret().clone(),
+                *created.secret(),
             )
         };
         let mut update = (*original.message).clone();
@@ -106,7 +106,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
                     .edit_message_encrypted_raw(
                         &fixture.group,
                         original.message_id.as_str(),
-                        secret.as_bytes(),
+                        &secret,
                         update.clone(),
                     )
                     .await
@@ -140,7 +140,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
             let inner = wacore::message_edit::decrypt_secret_encrypted(
                 envelope.enc_payload.as_deref().unwrap(),
                 envelope.enc_iv.as_deref().unwrap(),
-                secret.as_bytes(),
+                &secret,
                 modification,
                 &context,
             );
@@ -167,7 +167,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
                 wacore::message_edit::decrypt_message_edit(
                     envelope.enc_payload.as_deref().unwrap(),
                     envelope.enc_iv.as_deref().unwrap(),
-                    secret.as_bytes(),
+                    &secret,
                     &context,
                 )
                 .is_err(),
@@ -220,7 +220,7 @@ async fn bot_secret_edit_uses_lid_editor_and_requires_known_namespace() {
                 .edit_message_encrypted_raw(
                     &bot,
                     created.send_result().message_id.as_str(),
-                    created.secret().as_bytes(),
+                    created.secret(),
                     wa::Message::text("updated"),
                 )
                 .await
@@ -266,7 +266,7 @@ async fn bot_secret_edit_uses_lid_editor_and_requires_known_namespace() {
         let inner = wacore::message_edit::decrypt_message_edit(
             envelope.enc_payload.as_deref().unwrap(),
             envelope.enc_iv.as_deref().unwrap(),
-            created.secret().as_bytes(),
+            created.secret(),
             &context,
         )
         .expect("the bot-observed LID editor must authenticate");
@@ -286,7 +286,7 @@ async fn bot_secret_edit_uses_lid_editor_and_requires_known_namespace() {
             wacore::message_edit::decrypt_message_edit(
                 envelope.enc_payload.as_deref().unwrap(),
                 envelope.enc_iv.as_deref().unwrap(),
-                created.secret().as_bytes(),
+                created.secret(),
                 &wrong_editor,
             )
             .is_err(),
@@ -318,7 +318,7 @@ async fn bot_secret_edit_uses_lid_editor_and_requires_known_namespace() {
     let inner = wacore::message_edit::decrypt_message_edit(
         envelope.enc_payload.as_deref().unwrap(),
         envelope.enc_iv.as_deref().unwrap(),
-        created.secret().as_bytes(),
+        created.secret(),
         &context,
     )
     .unwrap();
@@ -338,7 +338,7 @@ async fn bot_secret_edit_uses_lid_editor_and_requires_known_namespace() {
         wacore::message_edit::decrypt_message_edit(
             envelope.enc_payload.as_deref().unwrap(),
             envelope.enc_iv.as_deref().unwrap(),
-            created.secret().as_bytes(),
+            created.secret(),
             &substituted_creator,
         )
         .is_err()
@@ -365,7 +365,7 @@ async fn bot_secret_edit_uses_lid_editor_and_requires_known_namespace() {
             .edit_message_encrypted_raw(
                 &bot,
                 created.send_result().message_id.as_str(),
-                created.secret().as_bytes(),
+                created.secret(),
                 wa::Message::text("unroutable"),
             )
             .await,
@@ -607,19 +607,6 @@ async fn invalid_request_targets_and_raw_ids_or_secrets_send_nothing() {
             crate::MessageRefError::EmptyMessageId
         ))
     ));
-    for length in [0, 31, 33] {
-        assert!(matches!(
-            client
-                .edit_message_encrypted_raw(
-                    &chat,
-                    "TARGET",
-                    &vec![177; length],
-                    wa::Message::text("bad")
-                )
-                .await,
-            Err(SendError::InvalidSecret(_))
-        ));
-    }
     assert_eq!(transport.sent_count(), 0);
 }
 
@@ -753,7 +740,7 @@ async fn secret_edit_keeps_original_creator_across_actual_group_addressing_modes
     let inner = wacore::message_edit::decrypt_message_edit(
         envelope.enc_payload.as_deref().unwrap(),
         envelope.enc_iv.as_deref().unwrap(),
-        created.secret().as_bytes(),
+        created.secret(),
         &context,
     )
     .unwrap();
@@ -773,7 +760,7 @@ async fn secret_edit_keeps_original_creator_across_actual_group_addressing_modes
         wacore::message_edit::decrypt_message_edit(
             envelope.enc_payload.as_deref().unwrap(),
             envelope.enc_iv.as_deref().unwrap(),
-            created.secret().as_bytes(),
+            created.secret(),
             &reconstructed
         )
         .is_err()
@@ -799,6 +786,21 @@ async fn secret_edit_request_uses_captured_creator_and_preserves_borrowed_id_sta
             .unwrap();
         assert_eq!(created.creator(), &fixture.own_sending.to_non_ad());
         let original = created.send_result();
+        // The record is written only on the agreeing ack; drive it
+        // and wait for the gated writer before reading.
+        let stanza = fixture.stanza(0).await;
+        let phash = attr_value(&stanza, "phash").expect("group stanza carries a phash");
+        assert!(
+            fixture
+                .deliver_ack(original.message_id.as_str(), Some(phash.as_str()))
+                .await
+        );
+        assert!(
+            fixture
+                .client
+                .wait_for_audience_commit(&fixture.group, original.message_id.as_str())
+                .await
+        );
         let before = fixture
             .client
             .recent_message_bytes(&fixture.group, original.message_id.as_str())
@@ -847,7 +849,7 @@ async fn secret_edit_request_uses_captured_creator_and_preserves_borrowed_id_sta
         let inner = wacore::message_edit::decrypt_message_edit(
             envelope.enc_payload.as_deref().unwrap(),
             envelope.enc_iv.as_deref().unwrap(),
-            created.secret().as_bytes(),
+            created.secret(),
             &context,
         )
         .unwrap();
@@ -872,7 +874,7 @@ async fn secret_edit_request_uses_captured_creator_and_preserves_borrowed_id_sta
             wacore::message_edit::decrypt_message_edit(
                 envelope.enc_payload.as_deref().unwrap(),
                 envelope.enc_iv.as_deref().unwrap(),
-                created.secret().as_bytes(),
+                created.secret(),
                 &wrong_context,
             )
             .is_err(),

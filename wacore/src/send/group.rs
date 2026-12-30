@@ -1,15 +1,13 @@
 //! Group stanza preparation, phash/stale-device helpers and sender-key distribution.
 
 use super::*;
+use crate::types::jid::{same_account_user, same_user_device};
 
 /// Retain devices that may receive a sender-key distribution. Reuses the
 /// caller's allocation and centralizes the exact-sender/hosted exclusions used
 /// by both normal and targeted sends.
 pub fn retain_skdm_distribution_targets(devices: &mut Vec<Jid>, own_sending_jid: &Jid) {
-    devices.retain(|device| {
-        !((device.user == own_sending_jid.user && device.device == own_sending_jid.device)
-            || device.is_hosted())
-    });
+    devices.retain(|device| !device.is_hosted() && !same_user_device(device, own_sending_jid));
 }
 
 /// Result of `prepare_group_stanza` — carries the stanza node and the exact
@@ -33,7 +31,7 @@ pub struct PreparedGroupStanza {
     pub stale_device_users: Vec<String>,
     /// Generated `MessageContextInfo.message_secret`; populated when the
     /// reporting token was produced for this send.
-    pub message_secret: Option<[u8; crate::reporting_token::MESSAGE_SECRET_SIZE]>,
+    pub message_secret: Option<crate::types::message_secret::MessageSecret>,
     /// The identity we addressed this group send under (LID for LID-mode
     /// groups, PN for PN-mode). Used to key the persisted `messageSecret`
     /// so msmsg bot replies referencing this msg_id hit the same row that
@@ -337,9 +335,15 @@ async fn prepare_group_stanza_inner(
             request_id,
             to_jid,
             to_jid,
-            existing_secret,
+            existing_secret.as_ref(),
         ),
-        None => generate_reporting_token(message, request_id, to_jid, to_jid, existing_secret),
+        None => generate_reporting_token(
+            message,
+            request_id,
+            to_jid,
+            to_jid,
+            existing_secret.as_ref(),
+        ),
     };
 
     let own_base_jid = own_sending_jid.to_non_ad();
@@ -396,15 +400,12 @@ async fn prepare_group_stanza_inner(
         } else {
             None
         };
-        let own_check_user = own_pn_mapping
-            .map(|pn| pn.user.as_str())
-            .unwrap_or(own_base_jid.user.as_str());
-
-        if !jids_to_resolve.iter().any(|p| p.user == own_check_user) {
-            jids_to_resolve.push(match own_pn_mapping {
-                Some(pn) => pn.to_non_ad(),
-                None => own_base_jid.clone(),
-            });
+        let own_lookup = own_pn_mapping.unwrap_or(&own_base_jid);
+        if !jids_to_resolve
+            .iter()
+            .any(|p| same_account_user(p, own_lookup))
+        {
+            jids_to_resolve.push(own_lookup.to_non_ad());
         }
 
         crate::types::jid::sort_dedup_by_user(&mut jids_to_resolve);
@@ -706,7 +707,7 @@ async fn prepare_group_stanza_inner(
             // Must match the rule applied to the main skmsg payload below: if SKDM carries
             // `decrypt-fail="hide"` but the payload does not (e.g. AdminRevoke), recipients
             // without a sender key never decrypt the skmsg and the revoke is silently dropped.
-            let skdm_hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
+            let skdm_decrypt_fail = decrypt_fail_visibility_for_send(edit, message);
             let EncryptAttempt {
                 result,
                 first_error,
@@ -718,7 +719,7 @@ async fn prepare_group_stanza_inner(
                 stores,
                 distribution_list,
                 &skdm_plaintext_to_encrypt,
-                skdm_hide_decrypt_fail,
+                skdm_decrypt_fail,
                 None,
                 plan,
             )
@@ -840,7 +841,7 @@ async fn prepare_group_stanza_inner(
                 if let Some(device_identity_bytes) = device_identity {
                     message_children.push(
                         NodeBuilder::new("device-identity")
-                            .bytes(device_identity_bytes)
+                            .bytes(device_identity_bytes.into_vec())
                             .build(),
                     );
                 }
@@ -890,7 +891,7 @@ async fn prepare_group_stanza_inner(
     let skmsg_ciphertext = skmsg.into_serialized();
 
     let mediatype = media_type_from_message(message);
-    let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
+    let decrypt_fail = decrypt_fail_visibility_for_send(edit, message);
 
     let mut enc_builder = NodeBuilder::new("enc")
         .attr("v", stanza::ENC_VERSION)
@@ -899,7 +900,7 @@ async fn prepare_group_stanza_inner(
         enc_builder = enc_builder.attr("mediatype", mt);
     }
     enc_builder = enc_builder.bytes(skmsg_ciphertext);
-    if hide_decrypt_fail {
+    if decrypt_fail.is_hidden() {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
     }
     let content_node = enc_builder.build();
@@ -1001,10 +1002,7 @@ fn retain_reportable_sender_key_devices(devices: &mut Vec<Jid>, encrypted: &[Jid
 /// order here is irrelevant.
 pub(crate) fn build_group_phash_set(devices: &[Jid], own_sending_jid: &Jid) -> Vec<Jid> {
     let mut set: Vec<Jid> = devices.iter().filter(|d| !d.is_hosted()).cloned().collect();
-    if !set
-        .iter()
-        .any(|d| d.user == own_sending_jid.user && d.device == own_sending_jid.device)
-    {
+    if !set.iter().any(|d| same_user_device(d, own_sending_jid)) {
         set.push(own_sending_jid.clone());
     }
     crate::types::jid::sort_dedup_by_device(&mut set);

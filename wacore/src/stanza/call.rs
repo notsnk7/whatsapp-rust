@@ -11,7 +11,8 @@ use wacore_binary::{Jid, Node, NodeRef};
 
 use crate::time::from_secs;
 use crate::types::call::{
-    CallAction, CallActionTag, CallAudioCodec, ElsewhereOutcome, IncomingCall, VideoState,
+    CallAction, CallActionTag, CallAudioCodec, CallMedia, ElsewhereOutcome, IncomingCall,
+    VideoState,
 };
 
 #[derive(thiserror::Error)]
@@ -180,12 +181,20 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
                 .build()
         })
         .map(Box::new);
-    let action = parse_action(child, action_tag)?;
+    let mut action = parse_action(child, action_tag)?;
     let group = if is_offer {
         super::group_call::parse_group_invite_snapshot(child)?.map(Box::new)
     } else {
         None
     };
+    let lightweight =
+        is_offer && child.attrs().optional_string("lightweight").as_deref() == Some("1");
+    if lightweight
+        && let Some(snapshot) = &group
+        && let CallAction::Offer { joinable, .. } = &mut action
+    {
+        *joinable = snapshot.joinable;
+    }
     #[cfg(feature = "voip-control")]
     let media = is_offer
         .then(|| parse_media_offer(node, child, participant.as_ref().unwrap_or(&from)))
@@ -202,11 +211,22 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_recipient(recipient)
         .maybe_timestamp(timestamp)
         .offline(offline)
-        .call_ended(call_ended)
-        .maybe_terminate_reason(terminate_reason)
+        .offer_state(if call_ended {
+            crate::types::call::OfferState::Ended { terminate_reason }
+        } else {
+            crate::types::call::OfferState::Live
+        })
         .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
+        .is_lightweight(lightweight)
+        .maybe_silence_reason(if is_offer {
+            child
+                .get_optional_child("silence")
+                .and_then(|s| s.attrs().optional_string("reason").map(|s| s.into_owned()))
+        } else {
+            None
+        })
         .maybe_caller_username(caller_username)
         .maybe_video_orientation(video_orientation)
         .maybe_group(group);
@@ -334,45 +354,8 @@ fn parse_offer_enc(enc_node: &NodeRef<'_>) -> Option<crate::types::call::OfferEn
 #[cfg(feature = "voip-control")]
 pub use crate::voip_control::relay_parse::find_relay;
 
-/// The `device_orientation` a `<video>` advertisement child carries, in quarter
-/// turns.
-///
-/// One definition for the offer and the accept, and deliberately the same
-/// filter the mid-call `<video>` parser applies: a value outside `0..=3` is a
-/// peer counting something other than quarter turns, and folding it into range
-/// would stamp every frame with a rotation nobody announced. `None` there means
-/// "not announced", which the caller already has to handle for a `<video>` that
-/// carries no rotation at all.
-fn parse_video_orientation(node: &NodeRef<'_>) -> Option<u8> {
-    node.attrs()
-        .optional_string("device_orientation")
-        .and_then(|s| s.parse::<u8>().ok())
-        .filter(|orientation| *orientation <= 3)
-}
-
-fn parse_audio_codec(node: &NodeRef<'_>) -> Result<CallAudioCodec, CallParseError> {
-    let mut a = node.attrs();
-    let enc = a
-        .required_string("enc")
-        .map_err(|source| {
-            CallParseError::MissingAudioEncoding(crate::error::BoxedErrorSource::new(source))
-        })?
-        .into_owned();
-    let rate_raw = a
-        .optional_u64("rate")
-        .ok_or_else(|| CallParseError::InvalidAudioRate {
-            encoding: enc.clone(),
-        })?;
-    let rate = u32::try_from(rate_raw).map_err(|_| CallParseError::AudioRateOverflow {
-        encoding: enc.clone(),
-        rate: rate_raw,
-    })?;
-    a.finish().map_err(|source| CallParseError::Attributes {
-        node: "audio",
-        source: crate::error::BoxedErrorSource::new(source),
-    })?;
-    Ok(CallAudioCodec { enc, rate })
-}
+mod offer_fields;
+use offer_fields::{parse_audio_codec, parse_video_orientation};
 
 #[inline(never)]
 fn finish_call_attrs(
@@ -826,26 +809,36 @@ pub struct OfferDeviceKey {
     pub enc_type: String,
 }
 
+/// How an offer addresses its encrypted device keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OfferAddressing {
+    SingleDevice,
+    MultiDevice,
+}
+
 pub struct OfferParams<'a> {
     pub call_id: &'a str,
     pub to: &'a Jid,
     pub call_creator: &'a Jid,
     pub device_keys: &'a [OfferDeviceKey],
-    pub privacy_token: Option<&'a [u8]>,
+    pub privacy_token: Option<&'a crate::types::byte_roles::TcToken>,
     pub capability: Option<&'a [u8]>,
-    pub device_identity: Option<&'a [u8]>,
+    pub device_identity: Option<&'a crate::types::byte_roles::DeviceIdentityBytes>,
     /// Stanza `id` on the `<call>` wrapper. Required for the server to ack-correlate the offer; the
     /// initiator's relay arrives in that `<ack type=offer>` reply, so without an id there is no ack
     /// to wait on. Pure builder, so the I/O layer supplies the generated id.
     pub id: Option<&'a str>,
-    /// True when the callee resolved to more than one device, even if only one survived encryption:
-    /// keep the `<destination><to jid>` shape so the surviving device stays explicitly addressed (a
-    /// bare `<enc>` drops its jid and could misroute to the primary device).
-    pub multi_device: bool,
-    /// Advertise a `<video>` child: a video-from-the-start call. The node shape and its position
+    /// How the encrypted device keys are addressed. `MultiDevice` when the
+    /// callee resolved to more than one device, even if only one survived
+    /// encryption: keep the `<destination><to jid>` shape so the surviving
+    /// device stays explicitly addressed (a bare `<enc>` drops its jid and
+    /// could misroute to the primary device).
+    pub addressing: OfferAddressing,
+    /// Advertise a `<video>` child for a video-from-the-start call. The node shape and its position
     /// (after the `<audio>` children) come from a WA Web capture; unvalidated against the real
     /// server's 439 child-order enforcement.
-    pub video: bool,
+    pub media: CallMedia,
     /// Advertised `<audio enc=opus rate=…>` formats, in preference order. WhatsApp uses the
     /// signaling rate to select its audio path; callers that need the legacy behavior pass
     /// `["8000", "16000"]`.
@@ -858,10 +851,14 @@ pub struct OfferParams<'a> {
 pub fn build_offer(p: &OfferParams<'_>) -> Node {
     let mut children: Vec<Node> = Vec::new();
     if let Some(privacy) = p.privacy_token {
-        children.push(NodeBuilder::new("privacy").bytes(privacy.to_vec()).build());
+        children.push(
+            NodeBuilder::new("privacy")
+                .bytes(privacy.as_slice().to_vec())
+                .build(),
+        );
     }
     children.extend(p.audio_rates.iter().map(|rate| audio_opus(rate)));
-    if p.video {
+    if p.media.is_video() {
         children.push(video_offer_node());
     }
     children.push(NodeBuilder::new("net").attr("medium", "3").build());
@@ -869,7 +866,7 @@ pub fn build_offer(p: &OfferParams<'_>) -> Node {
         children.push(capability_node(cap));
     }
 
-    if p.device_keys.len() > 1 || p.multi_device {
+    if p.device_keys.len() > 1 || p.addressing == OfferAddressing::MultiDevice {
         let to_nodes: Vec<Node> = p
             .device_keys
             .iter()
@@ -889,7 +886,7 @@ pub fn build_offer(p: &OfferParams<'_>) -> Node {
     if let Some(di) = p.device_identity {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(di.to_vec())
+                .bytes(di.as_slice().to_vec())
                 .build(),
         );
     }
@@ -941,7 +938,7 @@ pub struct AcceptParams<'a> {
     pub voip_settings: Option<&'a [u8]>,
     pub capability: Option<&'a [u8]>,
     /// Include the captured callee-side `<video>` child for a video-from-start accept.
-    pub video: bool,
+    pub media: CallMedia,
     pub peer_abtest_bucket: Option<&'a str>,
     pub peer_abtest_bucket_id_list: Option<&'a str>,
 }
@@ -950,7 +947,7 @@ pub struct AcceptParams<'a> {
 /// \[capability\] → \[rte\] → \[voip_settings\].
 pub fn build_accept(p: &AcceptParams<'_>) -> Node {
     let mut children: Vec<Node> = p.audio_rates.iter().map(|rate| audio_opus(rate)).collect();
-    if p.video {
+    if p.media.is_video() {
         children.push(video_accept_node());
     }
     if let Some(te) = p.relay_te {
@@ -1098,7 +1095,7 @@ pub fn build_preaccept(
     call_creator: &Jid,
     wrapper_id: &str,
     audio_rates: &[&str],
-    video: bool,
+    media: CallMedia,
 ) -> Node {
     build_preaccept_with_capability(
         call_id,
@@ -1106,12 +1103,12 @@ pub fn build_preaccept(
         call_creator,
         wrapper_id,
         audio_rates,
-        if video {
+        if media.is_video() {
             &CAPABILITY_OFFER
         } else {
             &CAPABILITY_PREACCEPT
         },
-        video,
+        media,
     )
 }
 
@@ -1123,10 +1120,10 @@ pub fn build_preaccept_with_capability(
     wrapper_id: &str,
     audio_rates: &[&str],
     capability: &[u8],
-    video: bool,
+    media: CallMedia,
 ) -> Node {
     let mut children: Vec<Node> = audio_rates.iter().map(|rate| audio_opus(rate)).collect();
-    if video {
+    if media.is_video() {
         children.push(video_preaccept_node());
     }
     children.push(encopt_node());
@@ -1774,7 +1771,10 @@ mod tests {
         assert_eq!(peer_device.capability, CAPABILITY_OFFER);
         let rd = media.relay.as_ref().expect("the <relay> must be parsed");
         assert_eq!(rd.warp_mi_tag_len, Some(4));
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb]);
+        assert_eq!(
+            rd.relay_tokens[0],
+            crate::types::byte_roles::RelayToken::from_vec(vec![0xaa, 0xbb])
+        );
         assert_eq!(rd.endpoints[0].relay_name, "gru1c02");
     }
 
@@ -2720,11 +2720,8 @@ mod tests {
                 .attr("is_call_ended", "1")
                 .attr("terminate_reason", "accepted_elsewhere"),
         );
-        assert!(ended.call_ended);
-        assert_eq!(
-            ended.terminate_reason.as_deref(),
-            Some("accepted_elsewhere")
-        );
+        assert!(ended.is_call_ended());
+        assert_eq!(ended.terminate_reason(), Some("accepted_elsewhere"));
 
         // WA Web reads the reason off <terminate_hint> when one is present, over the offer attr.
         let hinted = parse(
@@ -2735,19 +2732,16 @@ mod tests {
                     .attr("terminate_reason", "rejected_elsewhere")
                     .build()]),
         );
-        assert_eq!(
-            hinted.terminate_reason.as_deref(),
-            Some("rejected_elsewhere")
-        );
+        assert_eq!(hinted.terminate_reason(), Some("rejected_elsewhere"));
 
         let reasonless = parse(offer_builder_base().attr("is_call_ended", "1"));
-        assert!(reasonless.call_ended);
-        assert_eq!(reasonless.terminate_reason, None);
+        assert!(reasonless.is_call_ended());
+        assert_eq!(reasonless.terminate_reason(), None);
 
         // A live offer carries no terminate reason, whatever attrs it happens to bear.
         let live = parse(offer_builder_base().attr("terminate_reason", "accepted_elsewhere"));
-        assert!(!live.call_ended);
-        assert_eq!(live.terminate_reason, None);
+        assert!(!live.is_call_ended());
+        assert_eq!(live.terminate_reason(), None);
     }
 
     #[test]
@@ -2862,7 +2856,7 @@ mod tests {
             rte: None,
             voip_settings: Some(settings),
             capability: Some(&CAPABILITY_STANDARD_OPUS_OFFER),
-            video: false,
+            media: CallMedia::Audio,
             peer_abtest_bucket: None,
             peer_abtest_bucket_id_list: None,
         });
@@ -2925,12 +2919,16 @@ mod tests {
             to: &peer,
             call_creator: &creator,
             device_keys: std::slice::from_ref(&dk),
-            privacy_token: Some(&[0xaa, 0xbb]),
+            privacy_token: Some(&crate::types::byte_roles::TcToken::from_vec(vec![
+                0xaa, 0xbb,
+            ])),
             capability: Some(&CAPABILITY_OFFER),
-            device_identity: Some(&[0xcc]),
+            device_identity: Some(&crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                vec![0xcc],
+            )),
             id: Some("OFFER-STANZA-ID"),
-            multi_device: false,
-            video: false,
+            addressing: OfferAddressing::SingleDevice,
+            media: CallMedia::Audio,
             audio_rates: DEFAULT_AUDIO_RATES,
         });
         // Single device key → bare <enc> (not <destination>).
@@ -2987,8 +2985,8 @@ mod tests {
             capability: None,
             device_identity: None,
             id: None,
-            multi_device: false,
-            video: false,
+            addressing: OfferAddressing::SingleDevice,
+            media: CallMedia::Audio,
             audio_rates: DEFAULT_AUDIO_RATES,
         });
         let tags = child_tags(&call);
@@ -3014,8 +3012,8 @@ mod tests {
             capability: None,
             device_identity: None,
             id: None,
-            multi_device: false,
-            video: false,
+            addressing: OfferAddressing::SingleDevice,
+            media: CallMedia::Audio,
             audio_rates: &["8000"],
         });
         let call_ref = call.as_node_ref();
@@ -3050,8 +3048,8 @@ mod tests {
             capability: None,
             device_identity: None,
             id: None,
-            multi_device: true,
-            video: false,
+            addressing: OfferAddressing::MultiDevice,
+            media: CallMedia::Audio,
             audio_rates: DEFAULT_AUDIO_RATES,
         });
         let tags = child_tags(&call);
@@ -3076,7 +3074,7 @@ mod tests {
             rte: None,
             voip_settings: None,
             capability: Some(&CAPABILITY_OFFER),
-            video: false,
+            media: CallMedia::Audio,
             peer_abtest_bucket: None,
             peer_abtest_bucket_id_list: None,
         });
@@ -3101,7 +3099,7 @@ mod tests {
             &creator,
             "abcd1234",
             &["8000", "16000"],
-            false,
+            CallMedia::Audio,
         );
         assert_eq!(child_tags(&pre), ["audio", "audio", "encopt", "capability"]);
         assert_eq!(
@@ -3116,7 +3114,7 @@ mod tests {
             "abcd1234",
             &["8000"],
             &CAPABILITY_STANDARD_OPUS_PREACCEPT,
-            false,
+            CallMedia::Audio,
         );
         let standard_ref = standard_opus.as_node_ref();
         let action = &standard_ref.children().unwrap()[0];
@@ -3140,7 +3138,14 @@ mod tests {
     fn video_preaccept_advertises_video_and_video_capability() {
         let peer = peer();
         let creator = creator();
-        let pre = build_preaccept("CID", &peer, &creator, "abcd1234", &["16000"], true);
+        let pre = build_preaccept(
+            "CID",
+            &peer,
+            &creator,
+            "abcd1234",
+            &["16000"],
+            CallMedia::Video,
+        );
         assert_eq!(child_tags(&pre), ["audio", "video", "encopt", "capability"]);
         let pre_ref = pre.as_node_ref();
         let action = &pre_ref.children().unwrap()[0];
@@ -3159,7 +3164,7 @@ mod tests {
         assert_eq!(cap.content_bytes().unwrap(), &CAPABILITY_OFFER);
 
         // An audio preaccept keeps the audio capability blob.
-        let audio_pre = build_preaccept("CID", &peer, &creator, "id", &["16000"], false);
+        let audio_pre = build_preaccept("CID", &peer, &creator, "id", &["16000"], CallMedia::Audio);
         let audio_ref = audio_pre.as_node_ref();
         let audio_action = &audio_ref.children().unwrap()[0];
         assert_eq!(
@@ -3598,8 +3603,8 @@ mod tests {
             capability: None,
             device_identity: None,
             id: None,
-            multi_device: false,
-            video: true,
+            addressing: OfferAddressing::SingleDevice,
+            media: CallMedia::Video,
             audio_rates: DEFAULT_AUDIO_RATES,
         };
         let offer = build_offer(&base);
@@ -3616,7 +3621,7 @@ mod tests {
         );
 
         let no_video = build_offer(&OfferParams {
-            video: false,
+            media: CallMedia::Audio,
             ..base
         });
         assert!(!child_tags(&no_video).contains(&"video".to_string()));
@@ -3631,7 +3636,7 @@ mod tests {
             rte: None,
             voip_settings: None,
             capability: None,
-            video: true,
+            media: CallMedia::Video,
             peer_abtest_bucket: None,
             peer_abtest_bucket_id_list: None,
         });
@@ -3696,7 +3701,7 @@ mod tests {
             rte: None,
             voip_settings: None,
             capability: None,
-            video: true,
+            media: CallMedia::Video,
             peer_abtest_bucket: Some("video_interop_holdout"),
             peer_abtest_bucket_id_list: Some("110001,110002"),
         });

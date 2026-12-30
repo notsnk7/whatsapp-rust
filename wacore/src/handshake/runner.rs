@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::net::{Transport, TransportEvent};
 use crate::runtime::{Runtime, timeout as rt_timeout};
 use crate::store::Device;
+use crate::types::byte_roles::NoiseCertKey;
 use wacore_binary::consts::WA_CONN_HEADER;
 use wacore_noise::{
     HandshakeError as CoreHandshakeError, IkHandshakeState, IkKemFsHandshakeState,
@@ -109,7 +110,7 @@ pub enum HandshakePattern {
     /// Cold start / pairing / forced fallback after an earlier IK failure.
     Xx,
     /// Cached server static + valid cert chain available; attempt IK.
-    Ik([u8; 32]),
+    Ik(NoiseCertKey),
 }
 
 pub fn select_pattern(
@@ -179,11 +180,12 @@ pub async fn run_xx_handshake(
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
-    let handshake_state = XxHandshakeState::new_with_cert_policy(
+    let handshake_state = XxHandshakeState::new(
         device.noise_key.clone(),
         client_payload,
         &WA_CONN_HEADER,
         cert_policy,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
@@ -209,7 +211,7 @@ pub async fn run_xx_handshake(
 pub async fn run_ik_handshake(
     runtime: &Arc<dyn Runtime>,
     device: &Device,
-    server_static_pub: [u8; 32],
+    server_static_pub: NoiseCertKey,
     transport: Arc<dyn Transport>,
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     fallback_taken: &mut bool,
@@ -221,9 +223,10 @@ pub async fn run_ik_handshake(
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
     let ik = IkHandshakeState::new(
         device.noise_key.clone(),
-        server_static_pub,
+        server_static_pub.into_bytes(),
         client_payload,
         &WA_CONN_HEADER,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
@@ -255,11 +258,8 @@ pub async fn run_ik_handshake(
                 "[socket] resumeNoiseHandshake failed: serverStaticCiphertext not null: \
                  doFallbackHandshake continuing handshake with given server hello"
             );
-            let fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
-                *inputs,
-                &WA_CONN_HEADER,
-                cert_policy,
-            )?;
+            let fb =
+                XxFallbackHandshakeState::from_ik_failure(*inputs, &WA_CONN_HEADER, cert_policy)?;
             let client_finish = fb.into_client_finish()?;
             debug!(
                 "[socket] continueFullHandshakeCore client finish and deriving secrets (XXfallback)"
@@ -329,11 +329,12 @@ pub async fn run_xxkem_fs_handshake(
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
-    let handshake_state = XxKemFsHandshakeState::new_with_cert_policy(
+    let handshake_state = XxKemFsHandshakeState::new(
         device.noise_key.clone(),
         client_payload,
         &WA_CONN_HEADER,
         cert_policy,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
@@ -342,7 +343,7 @@ pub async fn run_xxkem_fs_handshake(
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
     let buffered_bytes = boxed_buffered(frame_decoder.take_buffered());
-    let client_finish = handshake_state.into_client_finish(&resp_frame)?;
+    let client_finish = handshake_state.into_client_finish(&resp_frame, &mut rand::rng())?;
     let success = send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
     info!("Handshake complete (XXkem-FS), switching to encrypted communication");
     Ok(success)
@@ -382,11 +383,12 @@ pub async fn run_ikkem_fs_handshake(
         resumption.server_mlkem512_pub,
         client_payload,
         &WA_CONN_HEADER,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
     let awaiting = {
-        let (client_hello, awaiting) = ik.into_client_hello()?;
+        let (client_hello, awaiting) = ik.into_client_hello(&mut rand::rng())?;
         send_first_handshake_message(&transport, device, &client_hello).await?;
         awaiting
     };
@@ -405,12 +407,12 @@ pub async fn run_ikkem_fs_handshake(
         }
         IkKemFsServerHelloOutcome::Fallback(inputs) => {
             *fallback_taken = true;
-            let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+            let fb = XxKemFsFallbackHandshakeState::from_ik_failure(
                 *inputs,
                 &WA_CONN_HEADER,
                 cert_policy,
             )?;
-            let client_finish = fb.into_client_finish()?;
+            let client_finish = fb.into_client_finish(&mut rand::rng())?;
             let success =
                 send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
             info!("Handshake complete (XXkem-FSfallback), switching to encrypted communication");
@@ -448,7 +450,12 @@ pub async fn send_first_handshake_message(
     device: &Device,
     payload_bytes: &[u8],
 ) -> Result<()> {
-    let (header, used_edge_routing) = handshake_header(device.edge_routing_info.as_deref());
+    let (header, used_edge_routing) = handshake_header(
+        device
+            .edge_routing_info
+            .as_ref()
+            .map(|info| info.as_slice()),
+    );
     if used_edge_routing {
         debug!("Sending edge routing pre-intro for optimized reconnection");
     } else if device.edge_routing_info.is_some() {
@@ -521,6 +528,11 @@ mod mobile_boundary_tests {
 
     struct NoRuntime;
     impl Runtime for NoRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: BoxFuture<'static, ()>) -> AbortHandle {
             panic!("rejected handshake must not spawn")
         }
@@ -553,10 +565,10 @@ mod mobile_boundary_tests {
     fn web_runners_reject_mobile_bound_devices_before_io_with_mobile_feature_off_too() {
         let keys = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             keys.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![]),
             None,
         )
         .unwrap();
@@ -594,7 +606,7 @@ mod mobile_boundary_tests {
                 run_ik_handshake(
                     &runtime,
                     &device,
-                    [2; 32],
+                    NoiseCertKey::from_bytes([2; 32]),
                     transport,
                     &mut events,
                     &mut fallback_taken,
@@ -624,6 +636,11 @@ mod pq_runner_tests {
 
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

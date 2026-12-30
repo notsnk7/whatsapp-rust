@@ -26,6 +26,7 @@ impl Client {
         self: &Arc<Self>,
         node: &NodeRef<'_>,
         info: &Arc<MessageInfo>,
+        lane_shutdown: &wacore::runtime::ShutdownSignal,
     ) -> bool {
         let Some(plaintext_node) = node.get_optional_child_by_tag(&["plaintext"]) else {
             log::warn!(
@@ -45,7 +46,15 @@ impl Client {
                         info.source.chat.observe()
                     );
                     matches!(
-                        self.dispatch_parsed_message(msg, info, false).await,
+                        self.dispatch_shared_message_with_carrier(
+                            Arc::new(msg),
+                            info,
+                            false,
+                            None,
+                            None,
+                            (None, None, Some(lane_shutdown)),
+                        )
+                        .await,
                         InboundCommitState::Durable
                     )
                 }
@@ -76,7 +85,7 @@ impl Client {
         keys: &wa::message::AppStateSyncKeyShare,
     ) {
         struct KeyComponents<'a> {
-            key_id: &'a [u8],
+            key_id: crate::AppStateKeyId,
             data: &'a [u8],
             fingerprint_bytes: Vec<u8>,
             timestamp: i64,
@@ -89,7 +98,7 @@ impl Client {
             let fingerprint = key_data.fingerprint.as_option()?;
             let data = key_data.key_data.as_ref()?;
             Some(KeyComponents {
-                key_id,
+                key_id: crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 data,
                 fingerprint_bytes: waproto::codec::app_state_sync_key_fingerprint_to_vec(
                     fingerprint,
@@ -109,21 +118,25 @@ impl Client {
         for key in &keys.keys {
             if let Some(components) = extract_key_components(key) {
                 let new_key = crate::store::traits::AppStateSyncKey {
-                    key_data: components.data.to_vec(),
-                    fingerprint: components.fingerprint_bytes,
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(
+                        components.data.to_vec(),
+                    ),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(
+                        components.fingerprint_bytes,
+                    ),
                     timestamp: components.timestamp,
                 };
 
-                if let Err(e) = key_store.set_sync_key(components.key_id, new_key).await {
+                if let Err(e) = key_store.set_sync_key(&components.key_id, new_key).await {
                     log::error!(
                         "Failed to store app state sync key {:02x?}: {:?}",
-                        components.key_id,
+                        components.key_id.as_slice(),
                         e
                     );
                     failed_count += 1;
                 } else {
                     stored_count += 1;
-                    fulfilled_request_ids.push(components.key_id);
+                    fulfilled_request_ids.push(components.key_id.clone());
                 }
             }
         }
@@ -131,7 +144,7 @@ impl Client {
         if !fulfilled_request_ids.is_empty() {
             let mut requests = self.app_state_key_requests.lock().await;
             for key_id in fulfilled_request_ids {
-                requests.remove(key_id);
+                requests.remove(&key_id);
             }
         }
 
@@ -182,11 +195,16 @@ impl Client {
             let Some(key_id) = requested.key_id.as_deref() else {
                 continue;
             };
-            let key_data = if let Some(stored) = key_store.get_sync_key(key_id).await? {
-                match waproto::codec::app_state_sync_key_fingerprint_decode(&stored.fingerprint) {
+            let key_data = if let Some(stored) = key_store
+                .get_sync_key(&crate::AppStateKeyId::from_vec(key_id.to_vec()))
+                .await?
+            {
+                match waproto::codec::app_state_sync_key_fingerprint_decode(
+                    stored.fingerprint.as_slice(),
+                ) {
                     Ok(fingerprint) => waproto::protobuf::MessageField::some({
                         let mut proto = wa::message::AppStateSyncKeyData::default();
-                        proto.key_data = Some(stored.key_data);
+                        proto.key_data = Some(stored.key_data.into_vec());
                         proto.fingerprint = waproto::protobuf::MessageField::some(fingerprint);
                         proto.timestamp = Some(stored.timestamp);
                         proto
@@ -444,5 +462,33 @@ mod tests {
 
         let non_transport = std::io::Error::other("pre-wire failure");
         assert!(!app_state_key_share_requires_reconnect(&non_transport));
+    }
+}
+
+#[cfg(test)]
+mod enc_padding_version_tests {
+    use super::*;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn out_of_range_enc_padding_version_does_not_alias_version_3() {
+        // 259 narrows to 3 as a u8, and version 3 skips PKCS unpadding.
+        for (version, expected) in [
+            (None, 2u8),
+            (Some("3"), 3),
+            (Some("255"), 255),
+            (Some("256"), 2),
+            (Some("259"), 2),
+        ] {
+            let mut builder = NodeBuilder::new("enc")
+                .attr("type", "msg")
+                .bytes(vec![1, 2, 3]);
+            if let Some(version) = version {
+                builder = builder.attr("v", version);
+            }
+            let node = builder.build();
+            let payload = EncPayload::from_node_ref(&node.as_node_ref(), 0).expect("enc payload");
+            assert_eq!(payload.padding_version, expected, "v={version:?}");
+        }
     }
 }

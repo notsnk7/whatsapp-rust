@@ -20,8 +20,8 @@ pub(crate) use groups::GroupHistorySendContext;
 pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
     GroupMetadataGuard, GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
-    group_history_audience_is_current, notice_receivers_are_current, publish_failure_reason,
-    sender_key_failure_reason,
+    RetrySnapshot, SendRouting, group_history_audience_is_current, notice_receivers_are_current,
+    publish_failure_reason, sender_key_failure_reason,
 };
 pub(crate) mod assignments;
 pub(crate) mod labels;
@@ -108,22 +108,25 @@ pub use group_history::{GroupHistoryRetryToken, GroupHistoryShareOutcome, GroupH
 pub(crate) use group_history::{GroupHistoryShareKind, group_history_bundle_deadline};
 pub(crate) use groups::{
     account_matches_owner, group_history_post_join_deadline, group_participant_matches_jid,
-    post_join_history_join_deadline,
+    post_join_history_join_deadline, same_exact_jid, same_participant_jid,
 };
 
 pub use groups::{
-    CreateGroupResult, GroupAppealStatus, GroupCreateOptions, GroupDescription,
-    GroupEphemeralSettings, GroupError, GroupHierarchy, GroupHistoryAddResult, GroupJoinError,
-    GroupLookupResult, GroupMessageReporter, GroupMetadata, GroupMetadataResult, GroupOverview,
-    GroupOverviewResult, GroupParticipant, GroupParticipantDetails, GroupParticipantOptions,
-    GroupPictureEntry, GroupProfilePicture, GroupProfilePictureOutcome, GroupSubject, Groups,
-    GrowthLockInfo, HistorySharePreparation, InviteInfoError, JoinGroupResult, MemberAddMode,
-    MemberLinkMode, MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest,
-    ParticipantChangeResponse, ParticipantType, PictureType, PreparedGroupHistoryShare,
-    PreviousDescription, ReportedGroupMessage, ReportedGroupMessages, SubgroupKind,
+    CommunityCreateSettings, CreateGroupResult, GroupAppealStatus, GroupCreateOptions,
+    GroupCreationKind, GroupDescription, GroupEphemeralSettings, GroupError, GroupHierarchy,
+    GroupHistoryAddResult, GroupJoinError, GroupLookupResult, GroupMessageReporter, GroupMetadata,
+    GroupMetadataResult, GroupOverview, GroupOverviewResult, GroupParticipant,
+    GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
+    GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
+    InviteInfoError, JoinGroupResult, MemberAddMode, MemberLinkMode, MemberShareHistoryMode,
+    MembershipApprovalMode, MembershipRequest, ParticipantChangeResponse, ParticipantType,
+    PictureType, PreparedGroupHistoryShare, PreviousDescription, ReportedGroupMessage,
+    ReportedGroupMessages, SubgroupKind,
 };
 
-pub use assignments::{BusinessAgent, ChatAssignments, ChatAssignmentsReadiness};
+pub use assignments::{
+    BusinessAgent, ChatAssignment, ChatAssignments, ChatAssignmentsReadiness, ChatAssignmentsView,
+};
 pub use labels::{ChatLabelChange, ChatLabelsRebuild, GuardedLabels, LabelWriteOutcome, Labels};
 pub use link_preview::LinkPreviewOptions;
 pub use wacore::types::labels::{
@@ -132,7 +135,8 @@ pub use wacore::types::labels::{
 
 pub(crate) use media_reupload::MediaReuploadInFlight;
 pub use media_reupload::{
-    MediaRetryResult, MediaReupload, MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest,
+    MediaKey, MediaRetryResult, MediaReupload, MediaReuploadError, MediaReuploadPhase,
+    MediaReuploadRequest,
 };
 
 pub use message_edit::{

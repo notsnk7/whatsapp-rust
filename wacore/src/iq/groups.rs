@@ -25,6 +25,10 @@ pub enum GroupNodeError {
     },
     #[error("missing required attribute id")]
     MissingId,
+    #[error("missing or invalid leave result for the requested community")]
+    InvalidCommunityLeaveResult,
+    #[error("expected a group JID")]
+    InvalidGroupTarget,
     #[error("missing group or community create result")]
     MissingCreateResult,
     #[error("missing group or community invite result")]
@@ -105,6 +109,74 @@ impl From<crate::iq::node::IqParseError> for GroupNodeError {
 impl From<super::contextual::IqResponseError> for GroupNodeError {
     fn from(error: super::contextual::IqResponseError) -> Self {
         Self::Context(crate::error::BoxedErrorSource::new(error))
+    }
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for GroupNodeError {
+    fn from_node_error(tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        use crate::protocol::ProtocolNodeError as NodeError;
+        match error {
+            NodeError::UnexpectedTag {
+                expected: "group",
+                actual,
+            } => Self::UnexpectedGroupTag(actual),
+            NodeError::UnexpectedTag {
+                expected: "groups",
+                actual,
+            } => Self::UnexpectedParticipatingTag(actual),
+            NodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            NodeError::MissingAttribute { name: "id" } if tag == "group" || tag == "community" => {
+                Self::MissingId
+            }
+            NodeError::MissingAttribute { name: "jid" } if tag == "participant" => {
+                Self::MissingParticipantJid
+            }
+            NodeError::MissingAttribute { name } if tag == "add_request" => {
+                Self::MissingAddRequestAttribute(name)
+            }
+            NodeError::MissingAttribute { name } => Self::MissingNodeAttribute {
+                node: tag,
+                attribute: name,
+            },
+            NodeError::InvalidInteger {
+                name: "expiration",
+                source,
+                ..
+            } if tag == "add_request" => Self::InvalidAddRequestExpiration(source),
+            NodeError::InvalidInteger {
+                name,
+                value,
+                source,
+            } => Self::InvalidInteger {
+                name,
+                value,
+                source,
+            },
+            NodeError::AttributeOverflow {
+                name,
+                value,
+                maximum,
+            } => Self::AttributeOverflow {
+                name,
+                maximum: maximum as u32,
+                value,
+            },
+            NodeError::TooManyChildren {
+                tag: "participant",
+                count,
+                ..
+            } => Self::TooManyParticipants(count),
+            NodeError::UnknownWireValue(error) if error.enum_name == "GroupAppealStatus" => {
+                Self::InvalidAppealStatus(error.value)
+            }
+            NodeError::Binary(error) => error.into(),
+            NodeError::UnknownWireValue(error) => error.into(),
+            other => Self::Binary(crate::error::BoxedErrorSource::new(
+                wacore_binary::BinaryError::AttrParse(other.to_string()),
+            )),
+        }
     }
 }
 
@@ -190,9 +262,12 @@ pub enum GroupAppealStatus {
 }
 
 /// Growth lock info (system-managed, read-only).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "growth_locked", error = "GroupNodeError")]
 pub struct GrowthLockInfo {
+    #[attr(name = "type", default = "")]
     pub lock_type: String,
+    #[attr(name = "expiration", u64, default = "0")]
     pub expiration: u64,
 }
 
@@ -290,6 +365,10 @@ impl ParticipantType {
     pub fn is_admin(&self) -> bool {
         matches!(self, ParticipantType::Admin | ParticipantType::SuperAdmin)
     }
+
+    pub fn is_super_admin(&self) -> bool {
+        *self == ParticipantType::SuperAdmin
+    }
 }
 
 impl TryFrom<Option<&str>> for ParticipantType {
@@ -324,7 +403,7 @@ crate::define_validated_string! {
 pub struct GroupParticipantOptions {
     pub jid: Jid,
     pub phone_number: Option<Jid>,
-    pub privacy: Option<Vec<u8>>,
+    pub privacy: Option<crate::types::byte_roles::TcToken>,
 }
 
 /// `build()` finishes into anything the options convert into, not just `Self`.
@@ -354,10 +433,36 @@ impl GroupParticipantOptions {
         self
     }
 
-    pub fn with_privacy(mut self, privacy: Vec<u8>) -> Self {
+    pub fn with_privacy(mut self, privacy: crate::types::byte_roles::TcToken) -> Self {
         self.privacy = Some(privacy);
         self
     }
+}
+
+/// Community-only creation settings, carried by
+/// [`GroupCreationKind::Community`] and by the community create IQ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
+#[non_exhaustive]
+pub struct CommunityCreateSettings {
+    /// Whether the community is closed (requires approval to join).
+    pub closed: bool,
+    /// Allow non-admin members to create subgroups.
+    pub allow_non_admin_sub_group_creation: bool,
+    /// Create a general chat subgroup alongside the community.
+    pub create_general_chat: bool,
+}
+
+/// What a group creation creates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroupCreationKind {
+    #[default]
+    Standalone,
+    /// A community (parent group). Emits `<parent/>` in the create stanza.
+    Community(CommunityCreateSettings),
+    /// A subgroup linked to a parent community at creation; the atomic
+    /// alternative to creating then linking.
+    Subgroup { parent: Jid },
 }
 
 /// Options for creating a new group.
@@ -381,25 +486,13 @@ pub struct GroupCreateOptions {
     pub membership_approval_mode: Option<MembershipApprovalMode>,
     #[builder(required, default = Some(0), with = |v: u32| Some(v))]
     pub ephemeral_expiration: Option<u32>,
-    /// Create as a community (parent group). Emits `<parent/>` in the create stanza.
+    /// What is being created: a standalone group, a community, or a subgroup
+    /// linked to a parent community. The community-only settings and the
+    /// linked parent exist only on the variants that use them, so the
+    /// mutually exclusive combinations are unrepresentable.
     #[builder(default)]
-    pub is_parent: bool,
-    /// Whether the community is closed (requires approval to join).
-    /// Only used when `is_parent` is true.
-    #[builder(default)]
-    pub closed: bool,
-    /// Allow non-admin members to create subgroups.
-    /// Only used when `is_parent` is true.
-    #[builder(default)]
-    pub allow_non_admin_sub_group_creation: bool,
-    /// Create a general chat subgroup alongside the community.
-    /// Only used when `is_parent` is true.
-    #[builder(default)]
-    pub create_general_chat: bool,
-    /// Parent community to link this subgroup to. Atomic alternative to
-    /// creating then linking; mutually exclusive with `is_parent`.
-    #[builder(into)]
-    pub linked_parent: Option<Jid>,
+    pub kind: GroupCreationKind,
+
     /// Whether this subgroup is hidden from the community's subgroup list.
     /// Visibility is fixed when the subgroup is created or linked; this is not
     /// a post-creation group property.
@@ -432,11 +525,7 @@ impl GroupCreateOptions {
             member_add_mode: Some(MemberAddMode::AllMemberAdd),
             membership_approval_mode: Some(MembershipApprovalMode::Off),
             ephemeral_expiration: Some(0),
-            is_parent: false,
-            closed: false,
-            allow_non_admin_sub_group_creation: false,
-            create_general_chat: false,
-            linked_parent: None,
+            kind: GroupCreationKind::Standalone,
             hidden_group: false,
             description: None,
         }
@@ -532,7 +621,7 @@ pub fn build_create_group_node(options: &GroupCreateOptions) -> Node {
             NodeBuilder::new("participant")
                 .attrs(attrs)
                 .children([NodeBuilder::new("privacy")
-                    .string_content(hex::encode(privacy_bytes))
+                    .string_content(hex::encode(privacy_bytes.as_slice()))
                     .build()])
                 .build()
         } else {
@@ -560,41 +649,31 @@ pub fn build_create_group_node(options: &GroupCreateOptions) -> Node {
     }
 
     // `<parent>` (this group IS a community) and `<linked_parent>` (this
-    // group is a subgroup of X) are mutually exclusive. When both are
-    // requested, `linked_parent` wins; it carries an explicit target.
-    debug_assert!(
-        options.linked_parent.is_none() || !options.is_parent,
-        "GroupCreateOptions: linked_parent and is_parent are mutually exclusive"
-    );
-    if let Some(parent_jid) = &options.linked_parent {
-        if options.is_parent {
-            log::warn!(
-                "GroupCreateOptions has both linked_parent={parent_jid} and is_parent=true \
-                 (closed={}, allow_non_admin_sub_group_creation={}, create_general_chat={}); \
-                 dropping parent-only flags",
-                options.closed,
-                options.allow_non_admin_sub_group_creation,
-                options.create_general_chat,
+    // group is a subgroup of X) are mutually exclusive on the wire; the
+    // creation kind makes that structural.
+    match &options.kind {
+        GroupCreationKind::Standalone => {}
+        GroupCreationKind::Subgroup { parent } => {
+            children.push(
+                NodeBuilder::new("linked_parent")
+                    .attr("jid", parent)
+                    .build(),
             );
         }
-        children.push(
-            NodeBuilder::new("linked_parent")
-                .attr("jid", parent_jid)
-                .build(),
-        );
-    } else if options.is_parent {
-        let mut parent_builder = NodeBuilder::new("parent");
-        if options.closed {
-            parent_builder =
-                parent_builder.attr("default_membership_approval_mode", "request_required");
-        }
-        children.push(parent_builder.build());
+        GroupCreationKind::Community(settings) => {
+            let mut parent_builder = NodeBuilder::new("parent");
+            if settings.closed {
+                parent_builder =
+                    parent_builder.attr("default_membership_approval_mode", "request_required");
+            }
+            children.push(parent_builder.build());
 
-        if options.allow_non_admin_sub_group_creation {
-            children.push(NodeBuilder::new("allow_non_admin_sub_group_creation").build());
-        }
-        if options.create_general_chat {
-            children.push(NodeBuilder::new("create_general_chat").build());
+            if settings.allow_non_admin_sub_group_creation {
+                children.push(NodeBuilder::new("allow_non_admin_sub_group_creation").build());
+            }
+            if settings.create_general_chat {
+                children.push(NodeBuilder::new("create_general_chat").build());
+            }
         }
     }
     if options.hidden_group {
@@ -628,874 +707,307 @@ pub struct GroupQueryRequest {
     pub request: GroupQueryRequestType,
 }
 
-fn optional_u64_attr(
-    node: &NodeRef<'_>,
-    name: &'static str,
-) -> Result<Option<u64>, GroupNodeError> {
-    let Some(value) = node.attrs().optional_string(name) else {
-        return Ok(None);
-    };
-    value
-        .parse()
-        .map(Some)
-        .map_err(|source| GroupNodeError::InvalidInteger {
-            name,
-            value: value.into_owned(),
-            source,
-        })
-}
-
 fn optional_bounded_u32_attr(
     node: &NodeRef<'_>,
     name: &'static str,
     maximum: u32,
 ) -> Result<Option<u32>, GroupNodeError> {
-    let Some(value) = optional_u64_attr(node, name)? else {
-        return Ok(None);
-    };
-    let value = u32::try_from(value).map_err(|_| GroupNodeError::AttributeOverflow {
-        name,
-        maximum,
-        value,
-    })?;
-    if value > maximum {
-        return Err(GroupNodeError::AttributeOverflow {
-            name,
-            maximum,
-            value: value.into(),
-        });
-    }
-    Ok(Some(value))
+    crate::protocol::derive_support::optional_bounded_u32_attr(node, name, maximum).map_err(
+        |error| {
+            <GroupNodeError as crate::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                "", error,
+            )
+        },
+    )
 }
 
 /// Less-common participant metadata, allocated only when at least one field is present.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(attrs, error = "GroupNodeError")]
 #[non_exhaustive]
 pub struct GroupParticipantDetails {
     /// Server-defined label associated with this participant.
+    #[attr(name = "participant_label", optional)]
     pub participant_label: Option<CompactString>,
     /// Modification timestamp for `participant_label`.
+    #[attr(name = "participant_label_mtime", u64, strict)]
     pub participant_label_mtime: Option<u64>,
     /// Timestamp when the participant joined the group.
+    #[attr(name = "join_time", u64, strict)]
     pub join_time: Option<u64>,
     /// Whether initial group history was delivered to the participant.
+    #[attr(name = "group_history_sent", bool, strict)]
     pub group_history_sent: Option<bool>,
     /// Server-rendered participant display name.
+    #[attr(name = "display_name", optional)]
     pub display_name: Option<CompactString>,
     /// Whether the participant may be addressed directly.
+    #[attr(name = "addressable", bool, strict, default = "true", skip_default)]
     pub is_addressable: bool,
 }
 
-impl Default for GroupParticipantDetails {
-    fn default() -> Self {
-        Self {
-            participant_label: None,
-            participant_label_mtime: None,
-            join_time: None,
-            group_history_sent: None,
-            display_name: None,
-            is_addressable: true,
-        }
-    }
-}
-
-impl GroupParticipantDetails {
-    fn from_node(node: &NodeRef<'_>) -> Result<Option<Box<Self>>, GroupNodeError> {
-        let mut attrs = node.attrs();
-        let participant_label = attrs
-            .optional_string("participant_label")
-            .map(|value| CompactString::from(value.as_ref()));
-        let group_history_sent = attrs.optional_bool_value("group_history_sent");
-        let display_name = attrs
-            .optional_string("display_name")
-            .map(|value| CompactString::from(value.as_ref()));
-        let is_addressable = attrs.optional_bool_value("addressable").unwrap_or(true);
-        attrs.finish()?;
-
-        let details = Self {
-            participant_label,
-            participant_label_mtime: optional_u64_attr(node, "participant_label_mtime")?,
-            join_time: optional_u64_attr(node, "join_time")?,
-            group_history_sent,
-            display_name,
-            is_addressable,
-        };
-        Ok((details != Self::default()).then(|| Box::new(details)))
-    }
-
-    fn apply_to_builder(self, mut builder: NodeBuilder) -> NodeBuilder {
-        if let Some(value) = self.participant_label {
-            builder = builder.attr("participant_label", value);
-        }
-        if let Some(value) = self.participant_label_mtime {
-            builder = builder.attr("participant_label_mtime", value);
-        }
-        if let Some(value) = self.join_time {
-            builder = builder.attr("join_time", value);
-        }
-        if let Some(value) = self.group_history_sent {
-            builder = builder.attr("group_history_sent", if value { "true" } else { "false" });
-        }
-        if let Some(value) = self.display_name {
-            builder = builder.attr("display_name", value);
-        }
-        if !self.is_addressable {
-            builder = builder.attr("addressable", "false");
-        }
-        builder
-    }
-}
-
 /// A participant in a group response.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "participant", error = "GroupNodeError")]
 #[non_exhaustive]
 pub struct GroupParticipantResponse {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "phone_number", jid, optional)]
     pub phone_number: Option<Jid>,
+    #[attr(name = "lid", jid, optional)]
     pub lid: Option<Jid>,
+    #[attr(name = "username", alias = "participant_username", optional)]
     pub username: Option<CompactString>,
+    #[attr(name = "type", string_enum, default = "member", lenient, skip_default)]
     pub participant_type: ParticipantType,
+    #[attr(flatten)]
     pub details: Option<Box<GroupParticipantDetails>>,
 }
 
-impl ProtocolNode for GroupParticipantResponse {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "participant"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("participant").attr("jid", self.jid);
-        if let Some(pn) = self.phone_number {
-            builder = builder.attr("phone_number", pn);
-        }
-        if let Some(lid) = self.lid {
-            builder = builder.attr("lid", lid);
-        }
-        if let Some(username) = self.username {
-            builder = builder.attr("username", username);
-        }
-        if self.participant_type != ParticipantType::Member {
-            builder = builder.attr("type", self.participant_type.as_str());
-        }
-        if let Some(details) = self.details {
-            builder = details.apply_to_builder(builder);
-        }
-        builder.build()
-    }
-
-    #[inline(never)]
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "participant" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "participant",
-                actual: node.tag.to_string(),
-            });
-        }
-        let mut attrs = node.attrs();
-        let jid = attrs
-            .optional_jid("jid")
-            .ok_or(GroupNodeError::MissingParticipantJid)?;
-        let phone_number = attrs.optional_jid("phone_number");
-        let lid = attrs.optional_jid("lid");
-        let username = attrs
-            .optional_string("username")
-            .or_else(|| attrs.optional_string("participant_username"))
-            .map(|value| CompactString::from(value.as_ref()));
-        let participant_type = attrs
-            .optional_string("type")
-            .and_then(|s| ParticipantType::try_from(s.as_ref()).ok())
-            .unwrap_or(ParticipantType::Member);
-
-        Ok(Self {
-            jid,
-            phone_number,
-            lid,
-            username,
-            participant_type,
-            details: GroupParticipantDetails::from_node(node)?,
-        })
-    }
-}
-
 /// Disappearing-message settings carried by a group's `<ephemeral>` node.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// A non-numeric bound is rejected with `InvalidInteger` and the
+/// configured maximum is preserved on overflow, so group metadata
+/// never silently drops malformed settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "ephemeral", error = "GroupNodeError")]
 pub struct GroupEphemeralSettings {
+    #[attr(name = "expiration", u32, bounded = "GROUP_EPHEMERAL_EXPIRATION_MAX")]
     pub expiration: Option<u32>,
+    #[attr(name = "trigger", u32, bounded = "GROUP_SETTING_TRIGGER_MAX")]
     pub trigger: Option<u32>,
-}
-
-impl ProtocolNode for GroupEphemeralSettings {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "ephemeral"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("ephemeral");
-        if let Some(expiration) = self.expiration {
-            builder = builder.attr("expiration", expiration);
-        }
-        if let Some(trigger) = self.trigger {
-            builder = builder.attr("trigger", trigger);
-        }
-        builder.build()
-    }
-
-    #[inline(never)]
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "ephemeral" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "ephemeral",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        Ok(Self {
-            expiration: optional_bounded_u32_attr(
-                node,
-                "expiration",
-                GROUP_EPHEMERAL_EXPIRATION_MAX,
-            )?,
-            trigger: optional_bounded_u32_attr(node, "trigger", GROUP_SETTING_TRIGGER_MAX)?,
-        })
-    }
 }
 
 /// Response from a group info query.
 ///
 /// `subject` is optional because the protocol can explicitly omit it.
-#[derive(Debug, Clone)]
+/// Field declaration order is wire order: attributes first, then
+/// children, each in the order `into_node` emits them.
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(
+    tag = "group",
+    alias = "community",
+    error = "GroupNodeError",
+    empty_children,
+    no_default
+)]
 #[non_exhaustive]
 pub struct GroupMetadataResponse {
+    #[attr(name = "id", try_parse = "parse_group_id")]
     pub id: Jid,
+    #[attr(name = "addressing_mode", string_enum, default = "pn")]
+    pub addressing_mode: AddressingMode,
+    /// Optional subject (from `subject` attribute).
+    #[attr(
+        name = "subject",
+        optional,
+        parse = "GroupSubject::new_unchecked",
+        emit = "as_str"
+    )]
     pub subject: Option<GroupSubject>,
     /// Optional display notification string (from `notify`).
+    #[attr(name = "notify", optional)]
     pub notify: Option<String>,
-    pub addressing_mode: AddressingMode,
-    pub participants: Vec<GroupParticipantResponse>,
     /// Group creator JID (from `creator` attribute).
+    #[attr(name = "creator", jid, optional)]
     pub creator: Option<Jid>,
     /// Creator's phone-number JID when `creator` is a LID.
+    #[attr(name = "creator_pn", jid, optional)]
     pub creator_pn: Option<Jid>,
     /// Creator's Meta username, when present.
+    #[attr(name = "creator_username", optional)]
     pub creator_username: Option<String>,
     /// Creator's ISO country code, when present.
+    #[attr(name = "creator_country_code", optional)]
     pub creator_country_code: Option<String>,
     /// Group creation timestamp (from `creation` attribute).
+    #[attr(name = "creation", u64)]
     pub creation_time: Option<u64>,
     /// Participant-list version identifier (from `p_v_id`).
+    #[attr(name = "p_v_id", optional)]
     pub participant_version_id: Option<String>,
     /// Admin-list version identifier (from `a_v_id`).
+    #[attr(name = "a_v_id", optional)]
     pub admin_version_id: Option<String>,
     /// Open thread identifier associated with the group.
+    #[attr(name = "open_thread_id", optional)]
     pub open_thread_id: Option<String>,
-    /// Whether participant identity information was incomplete in this response.
-    pub has_missing_participant_identification: bool,
     /// Subject modification timestamp (from `s_t` attribute).
+    #[attr(name = "s_t", u64)]
     pub subject_time: Option<u64>,
     /// Subject owner JID (from `s_o` attribute).
+    #[attr(name = "s_o", jid, optional)]
     pub subject_owner: Option<Jid>,
     /// Subject owner's phone-number JID (from `s_o_pn`).
+    #[attr(name = "s_o_pn", jid, optional)]
     pub subject_owner_pn: Option<Jid>,
     /// Subject owner's Meta username (from `s_o_username`).
+    #[attr(name = "s_o_username", optional)]
     pub subject_owner_username: Option<String>,
-    /// Group description body text.
-    pub description: Option<String>,
-    /// Description ID (for conflict detection when updating).
-    pub description_id: Option<String>,
-    /// JID of the participant who set the description.
-    pub description_owner: Option<Jid>,
-    /// Description owner's phone-number JID.
-    pub description_owner_pn: Option<Jid>,
-    /// Description owner's Meta username.
-    pub description_owner_username: Option<String>,
-    /// Timestamp when the description was set.
-    pub description_time: Option<u64>,
+    /// Total participant count (from `size` attribute, useful for large groups).
+    #[attr(name = "size", u32, bounded = "GROUP_INFO_PARTICIPANT_LIMIT")]
+    pub size: Option<u32>,
+    #[child(name = "participant", max_len = "GROUP_INFO_PARTICIPANT_LIMIT")]
+    pub participants: Vec<GroupParticipantResponse>,
+    /// Whether participant identity information was incomplete in this response.
+    #[child(name = "missing_participant_identification", presence)]
+    pub has_missing_participant_identification: bool,
     /// Whether the group is locked (only admins can edit group info).
+    #[child(name = "locked", presence)]
     pub is_locked: bool,
     /// Whether announcement mode is enabled (only admins can send messages).
+    #[child(name = "announcement", presence)]
     pub is_announcement: bool,
     /// Disappearing-message settings when an `<ephemeral>` node is present.
+    #[child(name = "ephemeral")]
     pub ephemeral: Option<GroupEphemeralSettings>,
     /// Whether membership approval is required to join.
+    #[child(
+        name = "membership_approval_mode",
+        nested = "group_join",
+        attr = "state",
+        equals = "on"
+    )]
     pub membership_approval: bool,
     /// Who can add members to the group.
+    #[child(name = "member_add_mode", text_enum)]
     pub member_add_mode: Option<MemberAddMode>,
     /// Who can use invite links.
+    #[child(name = "member_link_mode", text_enum)]
     pub member_link_mode: Option<MemberLinkMode>,
-    /// Total participant count (from `size` attribute, useful for large groups).
-    pub size: Option<u32>,
+    /// Description ID (for conflict detection when updating).
+    #[child(name = "description", attr = "id", optional)]
+    pub description_id: Option<String>,
+    /// JID of the participant who set the description.
+    #[child(name = "description", attr = "participant", jid, optional)]
+    pub description_owner: Option<Jid>,
+    /// Description owner's phone-number JID.
+    #[child(name = "description", attr = "participant_pn", jid, optional)]
+    pub description_owner_pn: Option<Jid>,
+    /// Description owner's Meta username.
+    #[child(name = "description", attr = "participant_username", optional)]
+    pub description_owner_username: Option<String>,
+    /// Timestamp when the description was set.
+    #[child(name = "description", attr = "t", u64, optional)]
+    pub description_time: Option<u64>,
+    /// Group description body text.
+    #[child(name = "description", text_child = "body")]
+    pub description: Option<String>,
     /// Whether this group is a community parent group (has `<parent>` child).
+    #[child(name = "parent", presence)]
     pub is_parent_group: bool,
     /// Whether joins to this parent group require approval by default.
+    #[child(
+        name = "parent",
+        attr = "default_membership_approval_mode",
+        equals = "request_required"
+    )]
     pub parent_membership_approval_required: bool,
     /// JID of the parent community (for subgroups, from `<linked_parent jid="..."/>`).
+    #[child(name = "linked_parent", attr = "jid", jid, optional)]
     pub parent_group_jid: Option<Jid>,
     /// Whether this is the default announcement subgroup of a community.
+    #[child(name = "default_sub_group", presence)]
     pub is_default_sub_group: bool,
     /// Whether this is the general chat subgroup of a community.
+    #[child(name = "general_chat", presence)]
     pub is_general_chat: bool,
     /// Whether non-admin community members can create subgroups.
+    #[child(name = "allow_non_admin_sub_group_creation", presence)]
     pub allow_non_admin_sub_group_creation: bool,
     /// Whether frequently-forwarded messages are restricted.
+    #[child(name = "no_frequently_forwarded", presence)]
     pub no_frequently_forwarded: bool,
     /// Who can share message history with new members.
+    #[child(name = "member_share_group_history_mode", text_enum)]
     pub member_share_history_mode: Option<MemberShareHistoryMode>,
     /// Growth lock status (invite links temporarily disabled).
+    #[child(name = "growth_locked")]
     pub growth_locked: Option<GrowthLockInfo>,
+    /// Whether the group is a support group.
+    #[child(name = "support", presence)]
+    pub is_support_group: bool,
     /// Whether the group is suspended.
+    #[child(name = "suspended", presence)]
     pub is_suspended: bool,
     /// Whether a suspension appeal may be filed automatically.
+    #[child(
+        name = "suspended",
+        attr = "can_auto_file",
+        bool,
+        strict,
+        default = "false",
+        skip_default
+    )]
     pub suspension_can_auto_file: bool,
     /// Current suspension-appeal state.
+    #[child(name = "appeal_status", attr = "type", string_enum)]
     pub appeal_status: Option<GroupAppealStatus>,
     /// Last suspension-appeal update timestamp.
+    #[child(name = "appeal_update_time", attr = "value", u64, strict)]
     pub appeal_update_time: Option<u64>,
-    /// Whether the group is marked as a support group.
-    pub is_support_group: bool,
     /// Whether admin reports are allowed.
+    #[child(name = "allow_admin_reports", presence)]
     pub allow_admin_reports: bool,
     /// Whether the group is hidden.
+    #[child(name = "hidden_group", presence)]
     pub is_hidden_group: bool,
     /// Whether incognito mode is enabled.
+    #[child(name = "incognito", presence)]
     pub is_incognito: bool,
     /// Whether group history is enabled.
+    #[child(name = "group_history", presence)]
     pub has_group_history: bool,
     /// Whether automatic participant addition is disabled.
+    #[child(name = "auto_add_disabled", presence)]
     pub is_auto_add_disabled: bool,
     /// Whether the group carries the CAPI capability marker.
+    #[child(name = "capi", presence)]
     pub has_capi: bool,
     /// Group schema evolution version.
+    #[child(
+        name = "evolution_version",
+        attr = "value",
+        u32,
+        bounded = "GROUP_EVOLUTION_VERSION_MAX"
+    )]
     pub evolution_version: Option<u32>,
     /// Whether the group safety-check feature is enabled.
+    #[child(name = "group_safety_check", presence)]
     pub has_group_safety_check: bool,
     /// Whether participant labels are enabled.
+    #[child(name = "participant_label_enabled", presence)]
     pub participant_label_enabled: bool,
     /// Whether limit sharing is enabled.
+    #[child(name = "limit_sharing_enabled", presence)]
     pub is_limit_sharing_enabled: bool,
+    /// Restricted chat prevents linked devices from using this group.
+    #[child(name = "limit_companion_sharing_enabled", presence)]
+    pub is_limit_companion_sharing_enabled: bool,
     /// Source trigger for limit-sharing enablement.
+    #[child(
+        name = "limit_sharing_enabled",
+        attr = "trigger",
+        u32,
+        bounded = "GROUP_SETTING_TRIGGER_MAX",
+        optional
+    )]
     pub limit_sharing_trigger: Option<u32>,
 }
 
-impl ProtocolNode for GroupMetadataResponse {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "group"
-    }
-
-    fn into_node(self) -> Node {
-        let mut children: Vec<Node> = self
-            .participants
-            .into_iter()
-            .map(|p| p.into_node())
-            .collect();
-
-        if self.has_missing_participant_identification {
-            children.push(NodeBuilder::new("missing_participant_identification").build());
-        }
-
-        if self.is_locked {
-            children.push(NodeBuilder::new("locked").build());
-        }
-        if self.is_announcement {
-            children.push(NodeBuilder::new("announcement").build());
-        }
-        if let Some(ephemeral) = self.ephemeral {
-            children.push(ephemeral.into_node());
-        }
-        if self.membership_approval {
-            children.push(
-                NodeBuilder::new("membership_approval_mode")
-                    .children(vec![
-                        NodeBuilder::new("group_join").attr("state", "on").build(),
-                    ])
-                    .build(),
-            );
-        }
-        if let Some(ref add_mode) = self.member_add_mode {
-            children.push(
-                NodeBuilder::new("member_add_mode")
-                    .string_content(add_mode.as_str())
-                    .build(),
-            );
-        }
-        if let Some(ref link_mode) = self.member_link_mode {
-            children.push(
-                NodeBuilder::new("member_link_mode")
-                    .string_content(link_mode.as_str())
-                    .build(),
-            );
-        }
-        if self.description.is_some()
-            || self.description_id.is_some()
-            || self.description_owner.is_some()
-            || self.description_owner_pn.is_some()
-            || self.description_owner_username.is_some()
-            || self.description_time.is_some()
-        {
-            let mut desc_builder = NodeBuilder::new("description");
-            if let Some(ref desc_id) = self.description_id {
-                desc_builder = desc_builder.attr("id", desc_id.as_str());
-            }
-            if let Some(ref owner) = self.description_owner {
-                desc_builder = desc_builder.attr("participant", owner);
-            }
-            if let Some(ref owner_pn) = self.description_owner_pn {
-                desc_builder = desc_builder.attr("participant_pn", owner_pn);
-            }
-            if let Some(ref username) = self.description_owner_username {
-                desc_builder = desc_builder.attr("participant_username", username);
-            }
-            if let Some(t) = self.description_time {
-                desc_builder = desc_builder.attr("t", t);
-            }
-            if let Some(ref desc) = self.description {
-                desc_builder = desc_builder.children([NodeBuilder::new("body")
-                    .string_content(desc.as_str())
-                    .build()]);
-            }
-            children.push(desc_builder.build());
-        }
-
-        // Community fields
-        if self.is_parent_group {
-            let mut parent = NodeBuilder::new("parent");
-            if self.parent_membership_approval_required {
-                parent = parent.attr("default_membership_approval_mode", "request_required");
-            }
-            children.push(parent.build());
-        }
-        if let Some(ref parent_jid) = self.parent_group_jid {
-            children.push(
-                NodeBuilder::new("linked_parent")
-                    .attr("jid", parent_jid)
-                    .build(),
-            );
-        }
-        if self.is_default_sub_group {
-            children.push(NodeBuilder::new("default_sub_group").build());
-        }
-        if self.is_general_chat {
-            children.push(NodeBuilder::new("general_chat").build());
-        }
-        if self.allow_non_admin_sub_group_creation {
-            children.push(NodeBuilder::new("allow_non_admin_sub_group_creation").build());
-        }
-        if self.no_frequently_forwarded {
-            children.push(NodeBuilder::new("no_frequently_forwarded").build());
-        }
-        if let Some(ref mode) = self.member_share_history_mode {
-            children.push(
-                NodeBuilder::new("member_share_group_history_mode")
-                    .string_content(mode.as_str())
-                    .build(),
-            );
-        }
-        if let Some(ref gl) = self.growth_locked {
-            children.push(
-                NodeBuilder::new("growth_locked")
-                    .attr("type", &gl.lock_type)
-                    .attr("expiration", gl.expiration)
-                    .build(),
-            );
-        }
-        if self.is_support_group {
-            children.push(NodeBuilder::new("support").build());
-        }
-        if self.is_suspended {
-            let mut suspended = NodeBuilder::new("suspended");
-            if self.suspension_can_auto_file {
-                suspended = suspended.attr("can_auto_file", "true");
-            }
-            children.push(suspended.build());
-        }
-        if let Some(status) = self.appeal_status {
-            children.push(
-                NodeBuilder::new("appeal_status")
-                    .attr("type", status.as_str())
-                    .build(),
-            );
-        }
-        if let Some(value) = self.appeal_update_time {
-            children.push(
-                NodeBuilder::new("appeal_update_time")
-                    .attr("value", value)
-                    .build(),
-            );
-        }
-        if self.allow_admin_reports {
-            children.push(NodeBuilder::new("allow_admin_reports").build());
-        }
-        if self.is_hidden_group {
-            children.push(NodeBuilder::new("hidden_group").build());
-        }
-        if self.is_incognito {
-            children.push(NodeBuilder::new("incognito").build());
-        }
-        if self.has_group_history {
-            children.push(NodeBuilder::new("group_history").build());
-        }
-        if self.is_auto_add_disabled {
-            children.push(NodeBuilder::new("auto_add_disabled").build());
-        }
-        if self.has_capi {
-            children.push(NodeBuilder::new("capi").build());
-        }
-        if let Some(value) = self.evolution_version {
-            children.push(
-                NodeBuilder::new("evolution_version")
-                    .attr("value", value)
-                    .build(),
-            );
-        }
-        if self.has_group_safety_check {
-            children.push(NodeBuilder::new("group_safety_check").build());
-        }
-        if self.participant_label_enabled {
-            children.push(NodeBuilder::new("participant_label_enabled").build());
-        }
-        if self.is_limit_sharing_enabled {
-            let mut limit_sharing = NodeBuilder::new("limit_sharing_enabled");
-            if let Some(trigger) = self.limit_sharing_trigger {
-                limit_sharing = limit_sharing.attr("trigger", trigger);
-            }
-            children.push(limit_sharing.build());
-        }
-
-        let mut builder = NodeBuilder::new("group")
-            .attr("id", self.id)
-            .attr("addressing_mode", self.addressing_mode.as_str());
-
-        if let Some(subject) = self.subject {
-            builder = builder.attr("subject", subject.as_str());
-        }
-
-        if let Some(notify) = self.notify {
-            builder = builder.attr("notify", notify);
-        }
-        if let Some(creator) = self.creator {
-            builder = builder.attr("creator", creator);
-        }
-        if let Some(creator_pn) = self.creator_pn {
-            builder = builder.attr("creator_pn", creator_pn);
-        }
-        if let Some(creator_username) = self.creator_username {
-            builder = builder.attr("creator_username", creator_username);
-        }
-        if let Some(creator_country_code) = self.creator_country_code {
-            builder = builder.attr("creator_country_code", creator_country_code);
-        }
-        if let Some(creation_time) = self.creation_time {
-            builder = builder.attr("creation", creation_time);
-        }
-        if let Some(participant_version_id) = self.participant_version_id {
-            builder = builder.attr("p_v_id", participant_version_id);
-        }
-        if let Some(admin_version_id) = self.admin_version_id {
-            builder = builder.attr("a_v_id", admin_version_id);
-        }
-        if let Some(open_thread_id) = self.open_thread_id {
-            builder = builder.attr("open_thread_id", open_thread_id);
-        }
-        if let Some(subject_time) = self.subject_time {
-            builder = builder.attr("s_t", subject_time);
-        }
-        if let Some(subject_owner) = self.subject_owner {
-            builder = builder.attr("s_o", subject_owner);
-        }
-        if let Some(subject_owner_pn) = self.subject_owner_pn {
-            builder = builder.attr("s_o_pn", subject_owner_pn);
-        }
-        if let Some(subject_owner_username) = self.subject_owner_username {
-            builder = builder.attr("s_o_username", subject_owner_username);
-        }
-        if let Some(size) = self.size {
-            builder = builder.attr("size", size);
-        }
-
-        builder.children(children).build()
-    }
-
-    #[inline(never)]
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "group" && node.tag != "community" {
-            return Err(GroupNodeError::UnexpectedGroupTag(node.tag.to_string()));
-        }
-
-        let mut attrs = node.attrs();
-        let id_str = attrs
-            .optional_string("id")
-            .ok_or(GroupNodeError::MissingId)?;
-        let id = parse_group_id(id_str.as_ref())?;
-
-        let subject = attrs
-            .optional_string("subject")
-            .map(|value| GroupSubject::new_unchecked(value.as_ref()));
-        let notify = attrs
-            .optional_string("notify")
-            .map(|value| value.into_owned());
-
-        let addressing_mode = AddressingMode::try_from(
-            attrs
-                .optional_string("addressing_mode")
-                .as_deref()
-                .unwrap_or("pn"),
-        )?;
-
-        let creator = attrs.optional_jid("creator");
-        let creator_pn = attrs.optional_jid("creator_pn");
-        let creator_username = attrs
-            .optional_string("creator_username")
-            .map(|value| value.into_owned());
-        let creator_country_code = attrs
-            .optional_string("creator_country_code")
-            .map(|value| value.into_owned());
-        let creation_time = attrs.optional_u64("creation");
-        let participant_version_id = attrs
-            .optional_string("p_v_id")
-            .map(|value| value.into_owned());
-        let admin_version_id = attrs
-            .optional_string("a_v_id")
-            .map(|value| value.into_owned());
-        let open_thread_id = attrs
-            .optional_string("open_thread_id")
-            .map(|value| value.into_owned());
-        let has_missing_participant_identification = node
-            .get_optional_child_by_tag(&["missing_participant_identification"])
-            .is_some();
-        let subject_time = attrs.optional_u64("s_t");
-        let subject_owner = attrs.optional_jid("s_o");
-        let subject_owner_pn = attrs.optional_jid("s_o_pn");
-        let subject_owner_username = attrs
-            .optional_string("s_o_username")
-            .map(|value| value.into_owned());
-        let size = optional_bounded_u32_attr(node, "size", GROUP_INFO_PARTICIPANT_LIMIT)?;
-
-        let participants = collect_children::<GroupParticipantResponse>(node, "participant")?;
-        if participants.len() > GROUP_INFO_PARTICIPANT_LIMIT as usize {
-            return Err(GroupNodeError::TooManyParticipants(participants.len()));
-        }
-
-        let is_locked = node.get_optional_child_by_tag(&["locked"]).is_some();
-        let is_announcement = node.get_optional_child_by_tag(&["announcement"]).is_some();
-
-        let ephemeral = node
-            .get_optional_child_by_tag(&["ephemeral"])
-            .map(GroupEphemeralSettings::try_from_node_ref)
-            .transpose()?;
-
-        let membership_approval = node
-            .get_optional_child_by_tag(&["membership_approval_mode", "group_join"])
-            .and_then(|n| n.attrs().optional_string("state"))
-            .is_some_and(|s| s == "on");
-
-        let member_add_mode = node
-            .get_optional_child_by_tag(&["member_add_mode"])
-            .and_then(|n| n.content_as_string())
-            .and_then(|s| MemberAddMode::try_from(s.as_str()).ok());
-
-        let member_link_mode = node
-            .get_optional_child_by_tag(&["member_link_mode"])
-            .and_then(|n| n.content_as_string())
-            .and_then(|s| MemberLinkMode::try_from(s.as_str()).ok());
-
-        let description_node = node.get_optional_child_by_tag(&["description"]);
-        let description = description_node
-            .and_then(|n| n.get_optional_child("body"))
-            .and_then(|body| body.content_as_string())
-            .map(|s| s.to_string());
-        let description_id = description_node
-            .and_then(|n| n.attrs().optional_string("id"))
-            .map(|s| s.to_string());
-        let description_owner =
-            description_node.and_then(|n| n.attrs().optional_jid("participant"));
-        let description_owner_pn =
-            description_node.and_then(|n| n.attrs().optional_jid("participant_pn"));
-        let description_owner_username = description_node
-            .and_then(|n| n.attrs().optional_string("participant_username"))
-            .map(|value| value.into_owned());
-        let description_time = description_node
-            .and_then(|n| n.attrs().optional_string("t"))
-            .and_then(|s| s.parse::<u64>().ok());
-
-        let parent_node = node.get_optional_child_by_tag(&["parent"]);
-        let is_parent_group = parent_node.is_some();
-        let parent_membership_approval_required = parent_node
-            .and_then(|parent| {
-                parent
-                    .attrs()
-                    .optional_string("default_membership_approval_mode")
-            })
-            .is_some_and(|value| value == "request_required");
-        let parent_group_jid = node
-            .get_optional_child_by_tag(&["linked_parent"])
-            .and_then(|n| n.attrs().optional_jid("jid"));
-        let is_default_sub_group = node
-            .get_optional_child_by_tag(&["default_sub_group"])
-            .is_some();
-        let is_general_chat = node.get_optional_child_by_tag(&["general_chat"]).is_some();
-        let allow_non_admin_sub_group_creation = node
-            .get_optional_child_by_tag(&["allow_non_admin_sub_group_creation"])
-            .is_some();
-
-        let no_frequently_forwarded = node
-            .get_optional_child_by_tag(&["no_frequently_forwarded"])
-            .is_some();
-
-        let member_share_history_mode = node
-            .get_optional_child_by_tag(&["member_share_group_history_mode"])
-            .and_then(|n| n.content_as_string())
-            .and_then(|s| MemberShareHistoryMode::try_from(s.as_str()).ok());
-
-        let growth_locked = node.get_optional_child_by_tag(&["growth_locked"]).map(|n| {
-            let mut attrs = n.attrs();
-            GrowthLockInfo {
-                lock_type: attrs
-                    .optional_string("type")
-                    .unwrap_or_default()
-                    .to_string(),
-                expiration: attrs
-                    .optional_string("expiration")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0),
-            }
-        });
-
-        let is_support_group = node.get_optional_child_by_tag(&["support"]).is_some();
-        let suspended_node = node.get_optional_child_by_tag(&["suspended"]);
-        let is_suspended = suspended_node.is_some();
-        let suspension_can_auto_file = match suspended_node {
-            None => false,
-            Some(suspended) => {
-                let mut attrs = suspended.attrs();
-                let can_auto_file = attrs.optional_bool("can_auto_file");
-                attrs.finish()?;
-                can_auto_file
-            }
-        };
-        let appeal_status = node
-            .get_optional_child_by_tag(&["appeal_status"])
-            .map(|appeal| {
-                let value = appeal.attrs().optional_string("type").ok_or(
-                    GroupNodeError::MissingNodeAttribute {
-                        node: "appeal_status",
-                        attribute: "type",
-                    },
-                )?;
-                GroupAppealStatus::try_from(value.as_ref())
-                    .map_err(|_| GroupNodeError::InvalidAppealStatus(value.into_owned()))
-            })
-            .transpose()?;
-        let appeal_update_time = node
-            .get_optional_child_by_tag(&["appeal_update_time"])
-            .map(|appeal| {
-                optional_u64_attr(appeal, "value")?.ok_or(GroupNodeError::MissingNodeAttribute {
-                    node: "appeal_update_time",
-                    attribute: "value",
-                })
-            })
-            .transpose()?;
-        let allow_admin_reports = node
-            .get_optional_child_by_tag(&["allow_admin_reports"])
-            .is_some();
-        let is_hidden_group = node.get_optional_child_by_tag(&["hidden_group"]).is_some();
-        let is_incognito = node.get_optional_child_by_tag(&["incognito"]).is_some();
-        let has_group_history = node.get_optional_child_by_tag(&["group_history"]).is_some();
-        let is_auto_add_disabled = node
-            .get_optional_child_by_tag(&["auto_add_disabled"])
-            .is_some();
-        let has_capi = node.get_optional_child_by_tag(&["capi"]).is_some();
-        let evolution_version =
-            node.get_optional_child_by_tag(&["evolution_version"])
-                .map(|evolution| {
-                    optional_bounded_u32_attr(evolution, "value", GROUP_EVOLUTION_VERSION_MAX)?
-                        .ok_or(GroupNodeError::MissingNodeAttribute {
-                            node: "evolution_version",
-                            attribute: "value",
-                        })
-                })
-                .transpose()?;
-        let has_group_safety_check = node
-            .get_optional_child_by_tag(&["group_safety_check"])
-            .is_some();
-        let participant_label_enabled = node
-            .get_optional_child_by_tag(&["participant_label_enabled"])
-            .is_some();
-        let limit_sharing_node = node.get_optional_child_by_tag(&["limit_sharing_enabled"]);
-        let is_limit_sharing_enabled = limit_sharing_node.is_some();
-        let limit_sharing_trigger = limit_sharing_node
-            .map(|limit| optional_bounded_u32_attr(limit, "trigger", GROUP_SETTING_TRIGGER_MAX))
-            .transpose()?
-            .flatten();
-
-        Ok(Self {
-            id,
-            subject,
-            notify,
-            addressing_mode,
-            participants,
-            creator,
-            creator_pn,
-            creator_username,
-            creator_country_code,
-            creation_time,
-            participant_version_id,
-            admin_version_id,
-            open_thread_id,
-            has_missing_participant_identification,
-            subject_time,
-            subject_owner,
-            subject_owner_pn,
-            subject_owner_username,
-            description,
-            description_id,
-            description_owner,
-            description_owner_pn,
-            description_owner_username,
-            description_time,
-            is_locked,
-            is_announcement,
-            ephemeral,
-            membership_approval,
-            member_add_mode,
-            member_link_mode,
-            size,
-            is_parent_group,
-            parent_membership_approval_required,
-            parent_group_jid,
-            is_default_sub_group,
-            is_general_chat,
-            allow_non_admin_sub_group_creation,
-            no_frequently_forwarded,
-            member_share_history_mode,
-            growth_locked,
-            is_suspended,
-            suspension_can_auto_file,
-            appeal_status,
-            appeal_update_time,
-            is_support_group,
-            allow_admin_reports,
-            is_hidden_group,
-            is_incognito,
-            has_group_history,
-            is_auto_add_disabled,
-            has_capi,
-            evolution_version,
-            has_group_safety_check,
-            participant_label_enabled,
-            is_limit_sharing_enabled,
-            limit_sharing_trigger,
-        })
-    }
-}
 /// Request to get all groups the user is participating in.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(
+    tag = "participating",
+    error = "GroupNodeError",
+    empty_children,
+    no_default
+)]
 pub struct GroupParticipatingRequest {
+    #[child(name = "participants", presence)]
     pub include_participants: bool,
+    #[child(name = "description", presence)]
     pub include_description: bool,
 }
 
@@ -1508,8 +1020,8 @@ impl GroupParticipatingRequest {
     }
 
     /// Overview projection (WA Web `hasParticipants` / `hasDescription` presence
-    /// flags unset): the server omits `<participants>` and `<description>`
-    /// children, so an overview list costs wire bytes for neither. Use this for
+    /// flags unset): the server omits `<participants>` and `<description>` children,
+    /// so an overview list costs wire bytes for neither. Use this for
     /// [`GroupParticipatingOverviewIq`]; full metadata still uses [`Self::new`].
     pub fn overview() -> Self {
         Self {
@@ -1525,38 +1037,6 @@ impl Default for GroupParticipatingRequest {
     }
 }
 
-impl ProtocolNode for GroupParticipatingRequest {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "participating"
-    }
-
-    fn into_node(self) -> Node {
-        let mut children = Vec::new();
-        if self.include_participants {
-            children.push(NodeBuilder::new("participants").build());
-        }
-        if self.include_description {
-            children.push(NodeBuilder::new("description").build());
-        }
-        NodeBuilder::new("participating").children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "participating" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "participating",
-                actual: node.tag.to_string(),
-            });
-        }
-        Ok(Self {
-            include_participants: node.get_optional_child("participants").is_some(),
-            include_description: node.get_optional_child("description").is_some(),
-        })
-    }
-}
-
 /// Slim per-group projection of a participating/batch response: identity,
 /// subject, size, and the community-hierarchy flags — nothing else.
 ///
@@ -1568,162 +1048,60 @@ impl ProtocolNode for GroupParticipatingRequest {
 ///
 /// The protocol has an explicit unnamed-subject shape, so absence is
 /// distinct from an empty subject.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, crate::ProtocolNode)]
+#[protocol(
+    tag = "group",
+    alias = "community",
+    error = "GroupNodeError",
+    empty_children,
+    no_default
+)]
 #[non_exhaustive]
 pub struct GroupOverviewData {
+    #[attr(name = "id", try_parse = "parse_group_id")]
     pub id: Jid,
+    #[attr(name = "subject", optional)]
     pub subject: Option<String>,
+    #[attr(name = "size", u32, bounded = "GROUP_INFO_PARTICIPANT_LIMIT")]
     pub size: Option<u32>,
+    #[child(name = "parent", presence)]
     pub is_parent_group: bool,
+    #[child(name = "linked_parent", attr = "jid", jid, strict)]
     pub parent_group_jid: Option<Jid>,
+    #[child(name = "default_sub_group", presence)]
     pub is_default_sub_group: bool,
+    #[child(name = "general_chat", presence)]
     pub is_general_chat: bool,
 }
 
-impl ProtocolNode for GroupOverviewData {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "group"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("group").attr("id", self.id);
-        if let Some(subject) = self.subject {
-            builder = builder.attr("subject", subject);
-        }
-        if let Some(size) = self.size {
-            builder = builder.attr("size", size);
-        }
-        let mut children = Vec::new();
-        if self.is_parent_group {
-            children.push(NodeBuilder::new("parent").build());
-        }
-        if let Some(parent) = self.parent_group_jid {
-            children.push(
-                NodeBuilder::new("linked_parent")
-                    .attr("jid", parent)
-                    .build(),
-            );
-        }
-        if self.is_default_sub_group {
-            children.push(NodeBuilder::new("default_sub_group").build());
-        }
-        if self.is_general_chat {
-            children.push(NodeBuilder::new("general_chat").build());
-        }
-        builder.children(children).build()
-    }
-
-    #[inline(never)]
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "group" && node.tag != "community" {
-            return Err(GroupNodeError::UnexpectedGroupTag(node.tag.to_string()));
-        }
-        let mut attrs = node.attrs();
-        let id_str = attrs
-            .optional_string("id")
-            .ok_or(GroupNodeError::MissingId)?;
-        let id = parse_group_id(id_str.as_ref())?;
-        let subject = attrs
-            .optional_string("subject")
-            .map(|value| value.into_owned());
-        attrs.finish()?;
-        let size = optional_bounded_u32_attr(node, "size", GROUP_INFO_PARTICIPANT_LIMIT)?;
-        let is_parent_group = node.get_optional_child_by_tag(&["parent"]).is_some();
-        let parent_group_jid = node
-            .get_optional_child_by_tag(&["linked_parent"])
-            .map(|linked_parent| -> Result<Jid, GroupNodeError> {
-                let mut attrs = linked_parent.attrs();
-                let jid = attrs.required_jid("jid")?;
-                attrs.finish()?;
-                Ok(jid)
-            })
-            .transpose()?;
-        let is_default_sub_group = node
-            .get_optional_child_by_tag(&["default_sub_group"])
-            .is_some();
-        let is_general_chat = node.get_optional_child_by_tag(&["general_chat"]).is_some();
-        Ok(Self {
-            id,
-            subject,
-            size,
-            is_parent_group,
-            parent_group_jid,
-            is_default_sub_group,
-            is_general_chat,
-        })
-    }
-}
-
 /// Response containing all groups the user is participating in.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(
+    tag = "groups",
+    alias = "communities",
+    error = "GroupNodeError",
+    empty_children
+)]
 #[non_exhaustive]
 pub struct GroupParticipatingResponse {
+    #[child(name = "group", alias = "community", parent_alias = "communities")]
     pub groups: Vec<GroupMetadataResponse>,
 }
 
 /// Slim participating response: one [`GroupOverviewData`] per group.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(
+    tag = "groups",
+    alias = "communities",
+    error = "GroupNodeError",
+    empty_children
+)]
 #[non_exhaustive]
 pub struct GroupParticipatingOverviewResponse {
+    #[child(name = "group", alias = "community", parent_alias = "communities")]
     pub groups: Vec<GroupOverviewData>,
 }
 
-impl ProtocolNode for GroupParticipatingOverviewResponse {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "groups"
-    }
-
-    fn into_node(self) -> Node {
-        let children: Vec<Node> = self.groups.into_iter().map(|g| g.into_node()).collect();
-        NodeBuilder::new("groups").children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let child_tag = match node.tag.as_ref() {
-            "groups" => "group",
-            "communities" => "community",
-            _ => {
-                return Err(GroupNodeError::UnexpectedParticipatingTag(
-                    node.tag.to_string(),
-                ));
-            }
-        };
-        let groups = collect_children::<GroupOverviewData>(node, child_tag)?;
-        Ok(Self { groups })
-    }
-}
-
-impl ProtocolNode for GroupParticipatingResponse {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "groups"
-    }
-
-    fn into_node(self) -> Node {
-        let children: Vec<Node> = self.groups.into_iter().map(|g| g.into_node()).collect();
-        NodeBuilder::new("groups").children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let child_tag = match node.tag.as_ref() {
-            "groups" => "group",
-            "communities" => "community",
-            _ => {
-                return Err(GroupNodeError::UnexpectedParticipatingTag(
-                    node.tag.to_string(),
-                ));
-            }
-        };
-        let groups = collect_children::<GroupMetadataResponse>(node, child_tag)?;
-
-        Ok(Self { groups })
-    }
-}
 /// Outcome of a [`GroupQueryIq`]. `NotModified` is returned when we sent a
 /// participant `phash` that matched the server's, so it omitted `<group>` (WA Web
 /// queryGroup phash skip) — the caller should reuse its cached metadata.
@@ -2191,24 +1569,12 @@ fn parse_participating_response(
 #[derive(Debug, Clone)]
 pub struct CommunityCreateIq<'a> {
     subject: &'a GroupSubject,
-    closed: bool,
-    allow_non_admin_sub_group_creation: bool,
-    create_general_chat: bool,
+    settings: CommunityCreateSettings,
 }
 
 impl<'a> CommunityCreateIq<'a> {
-    pub fn new(
-        subject: &'a GroupSubject,
-        closed: bool,
-        allow_non_admin_sub_group_creation: bool,
-        create_general_chat: bool,
-    ) -> Self {
-        Self {
-            subject,
-            closed,
-            allow_non_admin_sub_group_creation,
-            create_general_chat,
-        }
+    pub fn new(subject: &'a GroupSubject, settings: CommunityCreateSettings) -> Self {
+        Self { subject, settings }
     }
 }
 
@@ -2220,9 +1586,14 @@ impl IqSpec for CommunityCreateIq<'_> {
         super::community_create::build_community_create(
             super::community_create::CommunityCreateRequest {
                 any_subject: self.subject.as_str(),
-                has_parent_group_default_membership_approval_mode: self.closed.then_some(()),
-                has_allow_non_admin_sub_group_creation: self.allow_non_admin_sub_group_creation,
-                has_create_general_chat: self.create_general_chat,
+                has_parent_group_default_membership_approval_mode: self
+                    .settings
+                    .closed
+                    .then_some(()),
+                has_allow_non_admin_sub_group_creation: self
+                    .settings
+                    .allow_non_admin_sub_group_creation,
+                has_create_general_chat: self.settings.create_general_chat,
             },
         )
     }
@@ -2231,8 +1602,9 @@ impl IqSpec for CommunityCreateIq<'_> {
         let mut info = parse_create_group_response(response)?;
         if info.parent_group_jid.is_none() {
             info.is_parent_group = true;
-            info.parent_membership_approval_required |= self.closed;
-            info.allow_non_admin_sub_group_creation |= self.allow_non_admin_sub_group_creation;
+            info.parent_membership_approval_required |= self.settings.closed;
+            info.allow_non_admin_sub_group_creation |=
+                self.settings.allow_non_admin_sub_group_creation;
         }
         Ok(info)
     }
@@ -2281,15 +1653,14 @@ impl IqSpec for GroupCreateIq {
 
         // Server may omit `<parent>` from a community-create reply; overlay
         // request flags so metadata hierarchy classifies without a follow-up query.
-        // A `linked_parent` (in request or response) means this is a subgroup,
-        // so don't promote it to parent even if `is_parent` was requested.
-        let is_linked_subgroup =
-            info.parent_group_jid.is_some() || self.options.linked_parent.is_some();
-        if self.options.is_parent && !is_linked_subgroup {
+        // A linked parent in the response means this is a subgroup, so don't
+        // promote it to parent even if a community was requested.
+        if let GroupCreationKind::Community(settings) = &self.options.kind
+            && info.parent_group_jid.is_none()
+        {
             info.is_parent_group = true;
-            info.parent_membership_approval_required |= self.options.closed;
-            info.allow_non_admin_sub_group_creation |=
-                self.options.allow_non_admin_sub_group_creation;
+            info.parent_membership_approval_required |= settings.closed;
+            info.allow_non_admin_sub_group_creation |= settings.allow_non_admin_sub_group_creation;
         }
         info.is_hidden_group |= self.options.hidden_group;
 
@@ -2304,106 +1675,41 @@ impl IqSpec for GroupCreateIq {
 /// V4 invite token returned in `<participant error="403">` when privacy
 /// blocks a direct add; lets callers fall back to a `GroupInviteMessage`.
 /// Wire: `<add_request code="..." expiration="N"/>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "add_request", error = "GroupNodeError")]
 pub struct AddRequestInfo {
+    #[attr(name = "code")]
     pub code: String,
+    #[attr(name = "expiration", u64, strict)]
     pub expiration: u64,
 }
 
 /// Response for participant change operations. Success: `error` is None;
 /// `type` is often omitted by the server. On `error == "403"` the
 /// `<add_request>` child (`add_request` field) carries the V4 invite token.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "participant", error = "GroupNodeError")]
 #[non_exhaustive]
 pub struct ParticipantChangeResponse {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "type", optional)]
     pub status: Option<String>,
+    #[attr(name = "error", optional)]
     pub error: Option<String>,
+    #[attr(name = "phone_number", jid, optional)]
     pub phone_number: Option<Jid>,
+    #[attr(name = "username", optional)]
     pub username: Option<String>,
+    // Absent is `None`; present but malformed is a hard error so a server-side
+    // drop of the V4 invite token doesn't silently disappear.
+    #[child(name = "add_request")]
     pub add_request: Option<AddRequestInfo>,
 }
 
 impl ParticipantChangeResponse {
     pub fn is_ok(&self) -> bool {
         self.error.is_none()
-    }
-}
-
-impl ProtocolNode for ParticipantChangeResponse {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "participant"
-    }
-
-    fn into_node(self) -> ::wacore_binary::node::Node {
-        let mut builder =
-            ::wacore_binary::builder::NodeBuilder::new("participant").attr("jid", &self.jid);
-        if let Some(s) = self.status {
-            builder = builder.attr("type", s);
-        }
-        if let Some(e) = self.error {
-            builder = builder.attr("error", e);
-        }
-        if let Some(ref pn) = self.phone_number {
-            builder = builder.attr("phone_number", pn);
-        }
-        if let Some(u) = self.username {
-            builder = builder.attr("username", u);
-        }
-        if let Some(ar) = self.add_request {
-            builder = builder.children([::wacore_binary::builder::NodeBuilder::new("add_request")
-                .attr("code", ar.code)
-                .attr("expiration", ar.expiration)
-                .build()]);
-        }
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &::wacore_binary::node::NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "participant" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "participant",
-                actual: node.tag.to_string(),
-            });
-        }
-        let mut attrs = node.attrs();
-        let jid = attrs
-            .optional_jid("jid")
-            .ok_or(GroupNodeError::MissingParticipantJid)?;
-        let status = attrs.optional_string("type").map(|c| c.into_owned());
-        let error = attrs.optional_string("error").map(|c| c.into_owned());
-        let phone_number = attrs.optional_jid("phone_number");
-        let username = attrs.optional_string("username").map(|c| c.into_owned());
-
-        // Absent → None. Present but malformed → hard error so a server-side
-        // drop of the V4 invite token doesn't silently disappear.
-        let add_request = node
-            .get_optional_child("add_request")
-            .map(|n| -> Result<AddRequestInfo, GroupNodeError> {
-                let mut a = n.attrs();
-                let code = a
-                    .optional_string("code")
-                    .ok_or(GroupNodeError::MissingAddRequestAttribute("code"))?
-                    .into_owned();
-                let expiration = a
-                    .optional_string("expiration")
-                    .ok_or(GroupNodeError::MissingAddRequestAttribute("expiration"))?
-                    .parse::<u64>()
-                    .map_err(GroupNodeError::InvalidAddRequestExpiration)?;
-                Ok(AddRequestInfo { code, expiration })
-            })
-            .transpose()?;
-
-        Ok(Self {
-            jid,
-            status,
-            error,
-            phone_number,
-            username,
-            add_request,
-        })
     }
 }
 
@@ -2730,7 +2036,7 @@ impl IqSpec for AddParticipantsIq {
                     NodeBuilder::new("participant")
                         .attrs(attrs)
                         .children([NodeBuilder::new("privacy")
-                            .string_content(hex::encode(privacy_bytes))
+                            .string_content(hex::encode(privacy_bytes.as_slice()))
                             .build()])
                         .build()
                 } else {
@@ -3115,6 +2421,13 @@ impl IqSpec for SetGroupMembershipApprovalIq {
     }
 }
 
+fn validate_group_target(jid: &Jid) -> Result<(), GroupNodeError> {
+    if !jid.is_group() || jid.user.is_empty() || jid.device != 0 {
+        return Err(GroupNodeError::InvalidGroupTarget);
+    }
+    Ok(())
+}
+
 /// Outlined body for `define_group_property_toggle_iq!` impls, so the generated
 /// types share one instantiation instead of each duplicating it.
 fn build_property_toggle_iq(group_jid: &Jid, tag: &'static str) -> InfoQuery<'static> {
@@ -3134,22 +2447,23 @@ macro_rules! define_group_property_toggle_iq {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         pub struct $name {
-            pub group_jid: Jid,
-            pub enabled: bool,
+            group_jid: Jid,
+            enabled: bool,
         }
 
         impl $name {
-            pub fn new(group_jid: &Jid, enabled: bool) -> Self {
-                Self {
+            pub fn new(group_jid: &Jid, enabled: bool) -> Result<Self, GroupNodeError> {
+                validate_group_target(group_jid)?;
+                Ok(Self {
                     group_jid: group_jid.clone(),
                     enabled,
-                }
+                })
             }
         }
 
         impl IqSpec for $name {
             type Response = ();
-            type Error = std::convert::Infallible;
+            type Error = GroupNodeError;
 
             fn build_iq(&self) -> InfoQuery<'static> {
                 build_property_toggle_iq(&self.group_jid, if self.enabled { $on } else { $off })
@@ -3187,7 +2501,67 @@ define_group_property_toggle_iq!(
 // Community IQ Specs
 // ---------------------------------------------------------------------------
 
+define_group_property_toggle_iq!(
+    /// Allow or disallow subgroup suggestions from community members.
+    SetAllowSubgroupSuggestionsIq,
+    on_tag = "allow_non_admin_sub_group_creation",
+    off_tag = "not_allow_non_admin_sub_group_creation"
+);
+
+/// Leave a community and its linked groups as a member (WAWebGroupExitJob).
+#[derive(Debug, Clone)]
+pub struct LeaveCommunityIq {
+    parent: Jid,
+}
+
+impl LeaveCommunityIq {
+    pub fn new(parent: &Jid) -> Result<Self, GroupNodeError> {
+        validate_group_target(parent)?;
+        Ok(Self {
+            parent: parent.clone(),
+        })
+    }
+}
+
+impl IqSpec for LeaveCommunityIq {
+    // A successful IQ can still carry a per-community refusal.
+    type Response = u32;
+    type Error = GroupNodeError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let linked = NodeBuilder::new("linked_groups")
+            .attr("parent_group_jid", &self.parent)
+            .build();
+        let leave = NodeBuilder::new("leave").children([linked]).build();
+        InfoQuery::set(
+            GROUP_IQ_NAMESPACE,
+            Jid::new("", Server::Group),
+            Some(NodeContent::Nodes(vec![leave])),
+        )
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<u32, GroupNodeError> {
+        let leave = required_child(response, "leave")?;
+        let result = leave
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .find(|row| row.attrs().optional_jid("parent_group_jid").as_ref() == Some(&self.parent))
+            .ok_or(GroupNodeError::InvalidCommunityLeaveResult)?;
+        match result.attrs().optional_string("error") {
+            None => Ok(200),
+            Some(code) => code
+                .parse()
+                .map_err(|_| GroupNodeError::InvalidCommunityLeaveResult),
+        }
+    }
+}
+
 /// Response for a single group in a link/unlink operation.
+///
+/// Parsed by hand in the link/unlink specs. Each row reports its own outcome,
+/// so an `error` attribute that does not parse as `u32` reads as `None` on
+/// that row instead of discarding every other result with it.
 #[derive(Debug, Clone)]
 pub struct LinkedGroupResult {
     pub jid: Jid,
@@ -3507,20 +2881,83 @@ impl JoinLinkedGroupIq {
     }
 }
 
+/// The linked group to join within a community.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
+pub enum LinkedGroupJoinKind {
+    /// An ordinary subgroup.
+    #[wire = "sub_group"]
+    Regular,
+    /// The community's default announcement group.
+    #[wire = "default_sub_group"]
+    Announcement,
+}
+
+/// A linked group join with the explicit type sent by WAWebGroupJoinSubgroupJob.
+#[derive(Debug, Clone)]
+pub struct TypedJoinLinkedGroupIq {
+    join: JoinLinkedGroupIq,
+    kind: LinkedGroupJoinKind,
+}
+
+impl JoinLinkedGroupIq {
+    fn build_join_iq(&self, kind: Option<LinkedGroupJoinKind>) -> InfoQuery<'static> {
+        let mut node = NodeBuilder::new("join_linked_group").attr("jid", &self.subgroup_jid);
+        if let Some(kind) = kind {
+            node = node.attr("type", kind.as_str());
+        }
+        InfoQuery::set_ref(
+            GROUP_IQ_NAMESPACE,
+            &self.parent_jid,
+            Some(NodeContent::Nodes(vec![node.build()])),
+        )
+    }
+
+    /// Select the subgroup type explicitly without changing legacy untyped joins.
+    pub fn with_kind(
+        self,
+        kind: LinkedGroupJoinKind,
+    ) -> Result<TypedJoinLinkedGroupIq, GroupNodeError> {
+        validate_group_target(&self.parent_jid)?;
+        validate_group_target(&self.subgroup_jid)?;
+        Ok(TypedJoinLinkedGroupIq { join: self, kind })
+    }
+}
+
+impl IqSpec for TypedJoinLinkedGroupIq {
+    type Response = JoinGroupResult;
+    type Error = GroupNodeError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        self.join.build_join_iq(Some(self.kind))
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        self.join.parse_response(response)
+    }
+
+    fn uses_contextual_response(&self) -> bool {
+        true
+    }
+
+    fn handles_iq_errors(&self) -> bool {
+        true
+    }
+
+    fn parse_response_with_context(
+        &self,
+        response: &NodeRef<'_>,
+        request: &NodeRef<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        self.join.parse_response_with_context(response, request)
+    }
+}
+
 impl IqSpec for JoinLinkedGroupIq {
     type Response = JoinGroupResult;
     type Error = GroupNodeError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        let node = NodeBuilder::new("join_linked_group")
-            .attr("jid", &self.subgroup_jid)
-            .build();
-
-        InfoQuery::set_ref(
-            GROUP_IQ_NAMESPACE,
-            &self.parent_jid,
-            Some(NodeContent::Nodes(vec![node])),
-        )
+        self.build_join_iq(None)
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
@@ -5276,7 +4713,9 @@ mod tests {
 
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let hidden = GroupCreateOptions {
-            linked_parent: Some(parent.clone()),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
             hidden_group: true,
             ..GroupCreateOptions::new("Hidden")
         };
@@ -5398,6 +4837,60 @@ mod tests {
     }
 
     #[test]
+    fn community_leave_uses_the_requested_parents_result_in_a_batch() {
+        let parent = Jid::group("123");
+        let spec = LeaveCommunityIq::new(&parent).unwrap();
+        for (error, expected) in [
+            (None, Some(200)),
+            (Some("403"), Some(403)),
+            (Some("bad"), None),
+        ] {
+            let other = NodeBuilder::new("linked_groups")
+                .attr("parent_group_jid", Jid::group("456"))
+                .attr("error", "500")
+                .build();
+            let mut row = NodeBuilder::new("linked_groups").attr("parent_group_jid", &parent);
+            if let Some(code) = error {
+                row = row.attr("error", code);
+            }
+            let leave = NodeBuilder::new("leave")
+                .children([other, row.build()])
+                .build();
+            let iq = result_iq("g.us", vec![leave]);
+            let result = spec.parse_response(&iq.as_node_ref());
+            match expected {
+                Some(code) => assert_eq!(result.unwrap(), code),
+                None => assert!(matches!(
+                    result,
+                    Err(GroupNodeError::InvalidCommunityLeaveResult)
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn community_request_types_reject_non_group_targets() {
+        let user = Jid::lid("123");
+        let group = Jid::group("123");
+        assert!(matches!(
+            LeaveCommunityIq::new(&user),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            SetAllowSubgroupSuggestionsIq::new(&user, true),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            JoinLinkedGroupIq::new(&group, &user).with_kind(LinkedGroupJoinKind::Regular),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            JoinLinkedGroupIq::new(&user, &group).with_kind(LinkedGroupJoinKind::Regular),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+    }
+
+    #[test]
     fn test_leave_group_iq() {
         let jid: Jid = "120363000000000001@g.us".parse().unwrap();
         let spec = LeaveGroupIq::new(&jid);
@@ -5436,7 +4929,9 @@ mod tests {
         let p1 = GroupParticipantOptions {
             jid: "1234567890@s.whatsapp.net".parse().unwrap(),
             phone_number: None,
-            privacy: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            privacy: Some(crate::types::byte_roles::TcToken::from_vec(vec![
+                0xDE, 0xAD, 0xBE, 0xEF,
+            ])),
         };
         let spec = AddParticipantsIq::with_options(&group, vec![p1]);
         let iq = spec.build_iq();
@@ -6370,10 +5865,11 @@ mod tests {
     fn test_build_create_community_node() {
         let options = GroupCreateOptions {
             subject: "My Community".to_string(),
-            is_parent: true,
-            closed: true,
-            allow_non_admin_sub_group_creation: true,
-            create_general_chat: true,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                closed: true,
+                allow_non_admin_sub_group_creation: true,
+                create_general_chat: true,
+            }),
             ..GroupCreateOptions::new("My Community")
         };
 
@@ -6406,7 +5902,7 @@ mod tests {
     fn test_build_create_non_community_omits_parent() {
         let options = GroupCreateOptions {
             subject: "Regular Group".to_string(),
-            is_parent: false,
+            kind: GroupCreationKind::Standalone,
             ..GroupCreateOptions::new("Regular Group")
         };
 
@@ -6576,6 +6072,60 @@ mod tests {
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].jid, sub);
         assert_eq!(result.groups[0].error, Some(406));
+    }
+
+    #[test]
+    fn linked_group_oversized_error_code_keeps_sibling_rows() {
+        // Each row reports its own outcome. An error code that does not fit
+        // u32 reads as None on that row and must not discard the valid rows.
+        let parent: Jid = "120363000000000001@g.us".parse().unwrap();
+        let oversized: Jid = "120363000000000002@g.us".parse().unwrap();
+        let valid: Jid = "120363000000000003@g.us".parse().unwrap();
+
+        let group_row = |jid: &Jid, error: &str| {
+            NodeBuilder::new("group")
+                .attr("jid", jid.to_string())
+                .attr("error", error)
+                .build()
+        };
+
+        let link_response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("links")
+                .children([NodeBuilder::new("link")
+                    .attr("link_type", "sub_group")
+                    .children([
+                        group_row(&oversized, "4294967296"),
+                        group_row(&valid, "406"),
+                    ])
+                    .build()])
+                .build()])
+            .build();
+        let linked = LinkSubgroupsIq::new(&parent, &[oversized.clone(), valid.clone()])
+            .parse_response(&link_response.as_node_ref())
+            .unwrap();
+        assert_eq!(linked.groups.len(), 2);
+        assert_eq!(linked.groups[0].jid, oversized);
+        assert_eq!(linked.groups[0].error, None);
+        assert_eq!(linked.groups[1].jid, valid);
+        assert_eq!(linked.groups[1].error, Some(406));
+
+        let unlink_response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("unlink")
+                .attr("unlink_type", "sub_group")
+                .children([
+                    group_row(&oversized, "4294967296"),
+                    group_row(&valid, "406"),
+                ])
+                .build()])
+            .build();
+        let unlinked = UnlinkSubgroupsIq::new(&parent, &[oversized.clone(), valid.clone()], false)
+            .parse_response(&unlink_response.as_node_ref())
+            .unwrap();
+        assert_eq!(unlinked.groups.len(), 2);
+        assert_eq!(unlinked.groups[0].jid, oversized);
+        assert_eq!(unlinked.groups[0].error, None);
+        assert_eq!(unlinked.groups[1].jid, valid);
+        assert_eq!(unlinked.groups[1].error, Some(406));
     }
 
     #[test]
@@ -7081,7 +6631,14 @@ mod tests {
             for closed in [false, true] {
                 for allow in [false, true] {
                     for general in [false, true] {
-                        let spec = CommunityCreateIq::new(&subject, closed, allow, general);
+                        let spec = CommunityCreateIq::new(
+                            &subject,
+                            CommunityCreateSettings {
+                                closed,
+                                allow_non_admin_sub_group_creation: allow,
+                                create_general_chat: general,
+                            },
+                        );
                         let iq = NodeBuilder::new("iq")
                             .children([NodeBuilder::new(tag)
                                 .attr("id", "120363000000000001")
@@ -7107,7 +6664,7 @@ mod tests {
     #[test]
     fn test_community_create_iq_success_keeps_server_parent_options() {
         let subject = GroupSubject::new("Community fixture").unwrap();
-        let spec = CommunityCreateIq::new(&subject, false, false, false);
+        let spec = CommunityCreateIq::new(&subject, CommunityCreateSettings::default());
         let iq = NodeBuilder::new("iq")
             .children([NodeBuilder::new("group")
                 .attr("id", "120363000000000001")
@@ -7129,7 +6686,14 @@ mod tests {
     #[test]
     fn test_community_create_iq_success_keeps_linked_subgroup_identity() {
         let subject = GroupSubject::new("Community fixture").unwrap();
-        let spec = CommunityCreateIq::new(&subject, true, true, true);
+        let spec = CommunityCreateIq::new(
+            &subject,
+            CommunityCreateSettings {
+                closed: true,
+                allow_non_admin_sub_group_creation: true,
+                create_general_chat: true,
+            },
+        );
         let parent = Jid::group("120363000000000001");
         let iq = NodeBuilder::new("iq")
             .children([NodeBuilder::new("group")
@@ -7153,9 +6717,11 @@ mod tests {
     fn test_group_create_iq_overlays_parent_flags() {
         let options = GroupCreateOptions {
             subject: "My Community".into(),
-            is_parent: true,
-            closed: true,
-            allow_non_admin_sub_group_creation: true,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                closed: true,
+                allow_non_admin_sub_group_creation: true,
+                create_general_chat: false,
+            }),
             ..GroupCreateOptions::new("My Community")
         };
         let spec = GroupCreateIq::new(options);
@@ -7175,15 +6741,18 @@ mod tests {
     }
 
     /// Overlay must not promote a `false` request flag to `true`.
-    /// With `is_parent = true` but `allow_non_admin_sub_group_creation = false`,
+    /// With a community kind but `allow_non_admin_sub_group_creation = false`,
     /// `is_parent_group` is restored from the request, but
     /// `allow_non_admin_sub_group_creation` stays `false`.
     #[test]
     fn test_group_create_iq_overlay_does_not_elevate_false_flag() {
         let options = GroupCreateOptions {
             subject: "Closed Community".into(),
-            is_parent: true,
-            allow_non_admin_sub_group_creation: false,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                closed: false,
+                allow_non_admin_sub_group_creation: false,
+                create_general_chat: false,
+            }),
             ..GroupCreateOptions::new("Closed Community")
         };
         let spec = GroupCreateIq::new(options);
@@ -7207,8 +6776,10 @@ mod tests {
     fn test_group_create_iq_overlay_preserves_server_true() {
         let options = GroupCreateOptions {
             subject: "Community".into(),
-            is_parent: true,
-            allow_non_admin_sub_group_creation: false,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                allow_non_admin_sub_group_creation: false,
+                ..CommunityCreateSettings::default()
+            }),
             ..GroupCreateOptions::new("Community")
         };
         let spec = GroupCreateIq::new(options);
@@ -7231,7 +6802,9 @@ mod tests {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let options = GroupCreateOptions {
             subject: "Subgroup".into(),
-            linked_parent: Some(parent.clone()),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
             ..GroupCreateOptions::new("Subgroup")
         };
         let iq = GroupCreateIq::new(options).build_iq();
@@ -7248,20 +6821,18 @@ mod tests {
         );
     }
 
+    /// A subgroup creation emits only `<linked_parent>`: the parent block and
+    /// community settings belong to the community variant, so the two shapes
+    /// cannot be combined in one request.
     #[test]
-    #[cfg_attr(debug_assertions, should_panic(expected = "mutually exclusive"))]
-    fn test_group_create_iq_linked_parent_excludes_parent_block() {
-        // Setting both is a programmer error: debug builds panic on the
-        // debug_assert; release builds silently emit only <linked_parent>.
+    fn test_group_create_iq_subgroup_emits_no_parent_block() {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let options = GroupCreateOptions {
-            subject: "Conflicting".into(),
-            is_parent: true,
-            closed: true,
-            allow_non_admin_sub_group_creation: true,
-            create_general_chat: true,
-            linked_parent: Some(parent.clone()),
-            ..GroupCreateOptions::new("Conflicting")
+            subject: "Subgroup".into(),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
+            ..GroupCreateOptions::new("Subgroup")
         };
         let iq = GroupCreateIq::new(options).build_iq();
         let Some(NodeContent::Nodes(nodes)) = &iq.content else {
@@ -7282,9 +6853,9 @@ mod tests {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let options = GroupCreateOptions {
             subject: "Subgroup".into(),
-            is_parent: true,
-            allow_non_admin_sub_group_creation: true,
-            linked_parent: Some(parent.clone()),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
             ..GroupCreateOptions::new("Subgroup")
         };
         let spec = GroupCreateIq::new(options);
@@ -7358,8 +6929,6 @@ mod tests {
     fn test_group_create_iq_no_overlay_for_plain_group() {
         let options = GroupCreateOptions {
             subject: "Plain Group".into(),
-            is_parent: false,
-            allow_non_admin_sub_group_creation: false,
             ..GroupCreateOptions::new("Plain Group")
         };
         let spec = GroupCreateIq::new(options);

@@ -16,7 +16,7 @@ use crate::client::{AppStateDispatchOutcome, fingerprint_id};
 use crate::features::chat_actions::{AppStateError, IndexedSetClaim, claim_indexed_set_mutation};
 use log::debug;
 use wacore::appstate::schemas;
-use wacore::types::events::{Event, QuickReplyUpdate};
+use wacore::types::events::{AppStateSyncOrigin, Event, QuickReplyUpdate};
 use waproto::whatsapp as wa;
 
 /// Dispatch inbound quick-reply mutations synced from a linked device,
@@ -25,22 +25,22 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_quick_reply_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     dispatch_quick_reply_mutation_outcome_with_clock(
         wacore::time::now_utc,
         event_bus,
         m,
-        event_full_sync,
+        sync_origin,
     )
 }
 
 pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     let (id, time, action_timestamp) = match claim_indexed_set_mutation(
         m,
@@ -59,8 +59,8 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
         } => (id, timestamp, action_timestamp),
     };
 
-    if let Some(val) = &mut m.action_value
-        && let Some(act) = val.quick_reply_action.take()
+    if let Some(val) = &m.action_value
+        && let Some(act) = val.quick_reply_action.as_option().cloned()
     {
         event_bus.dispatch(Event::QuickReplyUpdate(
             QuickReplyUpdate::builder()
@@ -68,7 +68,7 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
                 .timestamp(time)
                 .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
-                .from_full_sync(event_full_sync)
+                .sync_origin(sync_origin)
                 .build(),
         ));
         AppStateDispatchOutcome::Event("QuickReplyUpdate")
@@ -232,7 +232,11 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_quick_reply_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome = dispatch_quick_reply_mutation_outcome(
+            &bus,
+            &m.clone(),
+            AppStateSyncOrigin::Incremental,
+        );
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -443,7 +447,7 @@ mod tests {
     #[test]
     fn absent_timestamp_uses_the_injected_clock() {
         let now = wacore::time::Timestamp::from_millis(2_000).expect("representable");
-        let mut m = Mutation {
+        let m = Mutation {
             index: vec!["quick_reply".into(), "1700000000".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({
@@ -457,7 +461,12 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(|| now, &bus, &mut m, false);
+        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(
+            || now,
+            &bus,
+            &m,
+            AppStateSyncOrigin::Incremental,
+        );
         assert_eq!(outcome, AppStateDispatchOutcome::Event("QuickReplyUpdate"));
         match &*rec.events.lock().unwrap()[0] {
             Event::QuickReplyUpdate(u) => {

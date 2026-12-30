@@ -6,20 +6,57 @@ pub(crate) mod prefetch_bench;
 #[cfg(test)]
 mod guarded_labels_tests;
 
+mod contact_mapping;
+mod key_wait;
+
 use super::*;
 pub(crate) use wacore::sync_engine::app_state::{
-    BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
+    BatchedSyncMode, BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
     CollectionRetryState, CriticalSyncPlan, MAX_SYNC_PAGES, Pagination, RETRY_BACKOFF_MAX,
     RecoveryCollection, RecoveryRequest, ReservationSkip, ReservationWait, RetryBudget,
-    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncOutcome, SyncScope, SyncSettles,
-    Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
+    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncHolderWait, SyncOutcome, SyncScope,
+    SyncSettles, Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
 };
 
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
-use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
+use wacore::appstate_sync::{
+    AppStateMutationPersistence, AppStateProcessor, MetadataValidatedPatchList,
+};
+use wacore::types::events::{AppStateDispatchProvenance, AppStateSyncOrigin};
+
+/// Whether a rebuild may be skipped once the link-preview bootstrap has
+/// already settled the collection; only the link-preview backfill opts in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebuildSkipPolicy {
+    #[default]
+    Never,
+    IfLinkPreviewSettled,
+}
+
+/// A batched sync plus the one decision only the link-preview
+/// backfill takes: with `rebuild`, recheck the bootstrap state after
+/// the collection reservation is held and skip standing `regular`
+/// down if a snapshot applied while waiting already settled it or
+/// left only its incremental tail owed. An explicit snapshot resync
+/// leaves this off and always rebuilds. Kept crate-internal so the
+/// public request shape does not grow a field for one caller.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BatchedSyncPlan {
+    pub(crate) request: BatchedSyncRequest,
+    pub(crate) rebuild_skip: RebuildSkipPolicy,
+}
+
+impl From<BatchedSyncRequest> for BatchedSyncPlan {
+    fn from(request: BatchedSyncRequest) -> Self {
+        Self {
+            request,
+            rebuild_skip: RebuildSkipPolicy::Never,
+        }
+    }
+}
 
 pub(crate) struct AppStateSyncFailure {
     kind: Box<AppStateSyncFailureKind>,
@@ -463,10 +500,14 @@ fn external_blob_resolver(
     }
 }
 
-struct AppStateClientPersistence {
+pub(crate) struct AppStateClientPersistence {
     client: std::sync::Weak<Client>,
     persistence: Arc<PersistenceManager>,
 }
+
+/// The client's app-state processor: the mutation-persistence hook is the
+/// concrete client adapter, statically dispatched.
+pub(crate) type ClientAppStateProcessor = AppStateProcessor<AppStateClientPersistence>;
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -542,18 +583,14 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         mappings: Vec<(String, String)>,
     ) -> wacore::store::error::Result<()> {
-        let client = self.client.upgrade().ok_or_else(|| {
-            wacore::store::error::StoreError::Io(std::io::Error::other(
-                "app-state client dropped before mapping persistence",
-            ))
-        })?;
-        client
-            .add_lid_pn_mappings(mappings, crate::lid_pn_cache::LearningSource::Other)
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                wacore::store::error::StoreError::Io(std::io::Error::other(error.to_string()))
-            })
+        self.persist_observed_lid_pn_mappings(mappings).await
+    }
+
+    async fn persist_contact_lid_pn_mappings(
+        &self,
+        mappings: Vec<(String, String)>,
+    ) -> wacore::store::error::Result<()> {
+        self.persist_contact_observations(mappings).await
     }
 
     async fn persist_wasa_root_secrets(
@@ -1569,7 +1606,7 @@ impl Drop for RetryClaimGuard {
             SyncRegistryEntry::Reservation(..) => true,
         });
         if state.entries.is_empty() {
-            state.entries = HashMap::new();
+            state.entries.clear();
         } else if !any_claim_remaining {
             // That was the last claim. Hand back any bucket capacity the
             // claims forced beyond what the surviving reservations need, so
@@ -1692,23 +1729,114 @@ pub(crate) struct SyncInFlight {
     pub(crate) released: event_listener::Event,
 }
 
-/// The locked half of the registry. Marks live behind a pointer that stays
-/// `None` until a `server_sync` task actually skips behind a holder, and is
-/// taken back when the last mark clears, so an idle registry allocates no
-/// mark storage at all. Sharing this lock with the reservation entries also
-/// keeps claim validation and the entries on one critical section.
+/// The locked half of the registry. Marks and the dispatch queue live
+/// behind pointers that stay `None` until work actually needs them and
+/// are taken back when they empty, so an idle registry allocates no
+/// storage for either. One lock for reservations, claims, marks and the
+/// dispatch queue keeps claim validation and dispatch retention on the
+/// critical sections they already shared pairwise, and an idle client
+/// pays for one mutex, not two.
 #[allow(clippy::box_collection)]
 struct SyncInFlightState {
-    entries: HashMap<SyncRegistryKey, SyncRegistryEntry>,
+    entries: SyncRegistryEntries,
     /// Announced versions a `server_sync` task still owes a recheck for, one
     /// mark per collection. Duplicate announcements raise the mark and share
     /// the one active runner instead of each becoming a waiter that syncs.
     server_sync_marks: Option<Box<HashMap<WAPatchName, ServerSyncMark>>>,
+    /// Committed-batch dispatch ordering: the retained-batch queue and
+    /// its serializer. Commit sequences only order retained batches
+    /// against each other, so one process-wide counter serves every
+    /// client instead of a word in each.
+    dispatch_queue: Option<Box<DispatchQueueState>>,
+}
+
+/// Reservation and claim entries keyed by a bounded enum: at most one
+/// reservation and two claims per collection exist, so a short vector
+/// scanned linearly replaces a hash table header every idle client
+/// would retain.
+#[derive(Default)]
+struct SyncRegistryEntries(Vec<(SyncRegistryKey, SyncRegistryEntry)>);
+
+impl SyncRegistryEntries {
+    fn get(&self, key: &SyncRegistryKey) -> Option<&SyncRegistryEntry> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, entry)| entry)
+    }
+
+    fn insert(
+        &mut self,
+        key: SyncRegistryKey,
+        entry: SyncRegistryEntry,
+    ) -> Option<SyncRegistryEntry> {
+        if let Some(slot) = self.0.iter_mut().find(|(candidate, _)| *candidate == key) {
+            return Some(std::mem::replace(&mut slot.1, entry));
+        }
+        self.0.push((key, entry));
+        None
+    }
+
+    fn remove(&mut self, key: &SyncRegistryKey) -> Option<SyncRegistryEntry> {
+        let position = self.0.iter().position(|(candidate, _)| candidate == key)?;
+        Some(self.0.swap_remove(position).1)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&SyncRegistryKey, &mut SyncRegistryEntry) -> bool) {
+        self.0.retain_mut(|(key, entry)| keep(key, entry));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn contains_key(&self, key: &SyncRegistryKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &SyncRegistryEntry> {
+        self.0.iter().map(|(_, entry)| entry)
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[cfg(all(
+        test,
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    fn iter(&self) -> impl Iterator<Item = (&SyncRegistryKey, &SyncRegistryEntry)> {
+        self.0.iter().map(|(key, entry)| (key, entry))
+    }
+
+    #[cfg(all(
+        test,
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    fn keys(&self) -> impl Iterator<Item = &SyncRegistryKey> {
+        self.0.iter().map(|(key, _)| key)
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+
+    /// Release the backing storage, as replacing an emptied map did.
+    fn clear(&mut self) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
 }
 
 #[inline(never)]
 fn insert_retry_claim(
-    entries: &mut HashMap<SyncRegistryKey, SyncRegistryEntry>,
+    entries: &mut SyncRegistryEntries,
     name: WAPatchName,
     shared: &Arc<RetrySchedulerShared>,
 ) {
@@ -1739,8 +1867,9 @@ impl SyncInFlight {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(SyncInFlightState {
-                entries: HashMap::new(),
+                entries: SyncRegistryEntries::default(),
                 server_sync_marks: None,
+                dispatch_queue: None,
             }),
             released: event_listener::Event::new(),
         })
@@ -1999,7 +2128,7 @@ impl SyncInFlight {
             .entries
             .retain(|_, entry| matches!(entry, SyncRegistryEntry::Claim(_)));
         if state.entries.is_empty() {
-            state.entries = HashMap::new();
+            state.entries.clear();
         }
         state.server_sync_marks = None;
         drop(state);
@@ -2192,7 +2321,7 @@ where
 
 async fn app_state_keys_available(
     backend: &dyn crate::store::traits::Backend,
-    key_ids: &[Vec<u8>],
+    key_ids: &[crate::AppStateKeyId],
 ) -> bool {
     for key_id in key_ids {
         if backend.get_sync_key(key_id).await.ok().flatten().is_none() {
@@ -2204,7 +2333,7 @@ async fn app_state_keys_available(
 
 async fn remove_available_app_state_keys(
     backend: &dyn crate::store::traits::Backend,
-    missing: &mut Vec<Vec<u8>>,
+    missing: &mut Vec<crate::AppStateKeyId>,
 ) {
     let mut index = 0;
     while index < missing.len() {
@@ -2420,7 +2549,7 @@ async fn has_complete_conflict_baseline(
 ) -> Result<bool, AppStateSyncFailure> {
     let state = backend.get_version(name.as_str()).await?;
     if replaying_snapshot {
-        return Ok(state.is_some_and(|s| s.bootstrapped));
+        return Ok(state.is_some_and(|s| s.bootstrap.is_complete()));
     }
     if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
@@ -2436,7 +2565,7 @@ async fn has_complete_task_conflict_baseline(
     new_state: &wacore::appstate::hash::HashState,
 ) -> Result<bool, AppStateSyncFailure> {
     if full_sync {
-        return Ok(baseline_established && new_state.bootstrapped);
+        return Ok(baseline_established && new_state.bootstrap.is_complete());
     }
     if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
@@ -2486,7 +2615,7 @@ impl Client {
     }
 
     #[inline(never)]
-    pub(crate) fn get_app_state_processor(&self) -> &Arc<AppStateProcessor> {
+    pub(crate) fn get_app_state_processor(&self) -> &Arc<ClientAppStateProcessor> {
         self.app_state_processor.get_or_init(|| {
             debug!("Initializing AppStateProcessor for the first time.");
             Arc::new(
@@ -3031,7 +3160,7 @@ impl Client {
                     scope,
                     settles,
                     already_stranded,
-                    Duration::ZERO,
+                    None,
                     false,
                     join_obligation.clone(),
                 );
@@ -3068,7 +3197,7 @@ impl Client {
                         scope,
                         settles,
                         recovery.stranded(),
-                        Duration::ZERO,
+                        None,
                         false,
                         join_obligation.clone(),
                     );
@@ -3112,7 +3241,7 @@ impl Client {
                         scope,
                         settles,
                         recovery.stranded(),
-                        floor,
+                        retry_not_before(&self.runtime, floor),
                         split,
                         join.clone(),
                     );
@@ -3126,7 +3255,7 @@ impl Client {
                         scope,
                         settles,
                         recovery.stranded(),
-                        Duration::ZERO,
+                        None,
                         false,
                         join.clone(),
                     );
@@ -3149,7 +3278,7 @@ impl Client {
                     scope,
                     settles,
                     stranded_elsewhere,
-                    Duration::ZERO,
+                    None,
                     false,
                     join_obligation.clone(),
                 );
@@ -3255,7 +3384,7 @@ impl Client {
             scope,
             SyncSettles::InitialSync,
             already_stranded,
-            Duration::ZERO,
+            None,
             false,
             join_obligation,
         );
@@ -3379,18 +3508,10 @@ impl Client {
         }
     }
 
-    /// Record whether the initial bootstrap still has work outstanding.
-    ///
-    /// The gate is shared across connections, so a task from a retired one must
-    /// not touch it: clearing would let the live connection skip a bootstrap it
-    /// still needs, and arming would cost it one it does not. Routing every
-    /// write through here is what keeps that check from being the caller's job —
-    /// it was forgotten twice when it was.
+    /// Both starting and settling a bootstrap must respect the generation
+    /// that owns the gate. A stale arm costs a sync, a stale clear loses one.
     #[inline(never)]
-    pub(crate) fn settle_bootstrap(&self, scope: SyncScope, outstanding: bool) {
-        // Two guards, closing two different holes, which is why neither alone
-        // was enough on the previous attempts.
-        //
+    pub(super) fn update_bootstrap_gate(&self, scope: SyncScope, outstanding: bool) -> bool {
         // The admission check keeps a writer whose connection is already gone
         // from having a say at all. The compare-and-swap keeps any write from
         // clobbering one made on behalf of a newer connection. Between them the
@@ -3406,7 +3527,7 @@ impl Client {
                 target: "Client/AppState",
                 "Bootstrap gate left alone: connection {} retired", scope.generation
             );
-            return;
+            return false;
         }
         if !self
             .needs_initial_full_sync
@@ -3416,6 +3537,13 @@ impl Client {
                 target: "Client/AppState",
                 "Bootstrap gate left to a newer connection than {}", scope.generation
             );
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn settle_bootstrap(&self, scope: SyncScope, outstanding: bool) {
+        if !self.update_bootstrap_gate(scope, outstanding) {
             return;
         }
         if outstanding {
@@ -3687,13 +3815,12 @@ impl Client {
     /// one retry loop earns the hint, so a sibling owner for the same
     /// collection cannot send ahead of it on its local delay.
     #[inline(never)]
-    pub(crate) fn merge_retry_floor_for_collections(&self, names: &[WAPatchName], floor: Duration) {
-        if floor.is_zero() {
-            return;
-        }
-        let Some(not_before) = retry_not_before(&self.runtime, floor) else {
-            return;
-        };
+    pub(super) fn merge_retry_floor_for_collections(
+        &self,
+        names: &[WAPatchName],
+        floor: Duration,
+    ) -> Option<wacore::time::Instant> {
+        let not_before = retry_not_before(&self.runtime, floor)?;
         let claims = self
             .app_state_syncing
             .state
@@ -3716,6 +3843,7 @@ impl Client {
                 }
             }
         }
+        Some(not_before)
     }
 
     /// Whether any retry owner claiming `name` is currently floored.
@@ -3732,7 +3860,10 @@ impl Client {
     /// The latest floor deadline any retry owner claiming `name` carries,
     /// across both claim kinds and both task modes.
     #[inline(never)]
-    fn collection_retry_floor_deadline(&self, name: WAPatchName) -> Option<wacore::time::Instant> {
+    pub(super) fn collection_retry_floor_deadline(
+        &self,
+        name: WAPatchName,
+    ) -> Option<wacore::time::Instant> {
         let claims = self
             .app_state_syncing
             .state
@@ -4074,7 +4205,7 @@ impl Client {
             scope,
             settles,
             already_stranded,
-            delay_floor,
+            retry_not_before(&self.runtime, delay_floor),
             false,
             None,
         );
@@ -4100,7 +4231,7 @@ impl Client {
         scope: SyncScope,
         settles: SyncSettles,
         already_stranded: bool,
-        delay_floor: Duration,
+        not_before: Option<wacore::time::Instant>,
         background_participant: bool,
         join_obligation: Option<SplitSettlementAttach>,
     ) -> Option<SplitSettlementAttach> {
@@ -4117,7 +4248,6 @@ impl Client {
         // not settle. The same scoping seeds a new owner at creation.
         let bootstrap_stranded = already_stranded && settles == SyncSettles::InitialSync;
         let stranded_fact = bootstrap_stranded.then_some(scope.generation);
-        let not_before = retry_not_before(&self.runtime, delay_floor);
         let mut return_obligation: Option<SplitSettlementAttach> = None;
         let (new_shared, owned, stranded) = {
             let mut claims = self
@@ -4402,12 +4532,10 @@ impl Client {
         self: &Arc<Self>,
         refused: Vec<WAPatchName>,
         scope: SyncScope,
-        floor: Duration,
+        not_before: wacore::time::Instant,
         stranded: bool,
     ) -> Option<SplitSettlementAttach> {
-        if refused.is_empty() || floor.is_zero() {
-            return None;
-        }
+        // An elapsed floor still owes the retry and its share of settlement.
         // The critical watchdog deadline belongs to the bootstrap fetch
         // that just refused. A server floor can outlive it by hours, and
         // an expired scope can never reserve again, so the scheduler
@@ -4423,7 +4551,7 @@ impl Client {
             scope,
             SyncSettles::InitialSync,
             stranded,
-            floor,
+            Some(not_before),
             true,
             None,
         )
@@ -4810,9 +4938,10 @@ impl Client {
                             &mut pending,
                             scope,
                             BatchedSyncRequest {
-                                rebuild: false,
-                                wait_for_holder: true,
-                            },
+                                mode: BatchedSyncMode::Incremental,
+                                holder_wait: SyncHolderWait::WaitForHolder,
+                            }
+                            .into(),
                             Some(shared.as_ref()),
                             Some(&attempt_bound),
                         )
@@ -5506,14 +5635,20 @@ impl Client {
                     .into());
                 }
                 drop(view);
-                let result = Box::pin(self.sync_collections_batched_inner(
-                    vec![name],
-                    scope,
-                    true,
-                    &mut outcome,
-                    Some(&guard.scope),
-                    false,
-                ))
+                let result = Box::pin(
+                    self.sync_collections_batched_inner(
+                        vec![name],
+                        scope,
+                        BatchedSyncRequest {
+                            mode: BatchedSyncMode::Rebuild,
+                            ..Default::default()
+                        }
+                        .into(),
+                        &mut outcome,
+                        Some(&guard.scope),
+                        false,
+                    ),
+                )
                 .await;
                 guard.ensure_current()?;
                 result?;
@@ -5538,7 +5673,7 @@ impl Client {
     /// act on the outcome of a failed run use
     /// [`Self::sync_collections_batched_with_outcome`] instead, which keeps
     /// the per-collection buckets the run accumulated before it failed.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.sync_batched", level = "debug", skip_all, fields(count = collections.len(), rebuild = request.rebuild), err(Debug)))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.sync_batched", level = "debug", skip_all, fields(count = collections.len(), rebuild = request.mode.is_rebuild()), err(Debug)))]
     pub(crate) async fn sync_collections_batched_with(
         &self,
         collections: Vec<WAPatchName>,
@@ -5565,7 +5700,7 @@ impl Client {
         &self,
         collections: &mut Vec<WAPatchName>,
         scope: SyncScope,
-        request: BatchedSyncRequest,
+        plan: BatchedSyncPlan,
         scheduler: Option<&RetrySchedulerShared>,
         guard: Option<&BoundConnection<'_>>,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
@@ -5574,7 +5709,7 @@ impl Client {
             Ok(authoritative) => authoritative,
             Err(error) => return (outcome, Some(error)),
         };
-        if authoritative && request.rebuild {
+        if authoritative && plan.request.mode.is_rebuild() {
             return (
                 outcome,
                 Some(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into()),
@@ -5609,7 +5744,7 @@ impl Client {
         // finding the collection already synced afterwards is the fast case.
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
-        let wait = if request.wait_for_holder {
+        let wait = if plan.request.holder_wait == SyncHolderWait::WaitForHolder {
             // Holders were waited out guard-free below, so reserving does
             // not wait again holding earlier guards. A collection taken
             // back in the gap is reported rather than waited on.
@@ -5627,7 +5762,7 @@ impl Client {
         // join names that arrived during the wait; those wait on their
         // own, guard-free, and re-admit. Each join adds a name from a
         // six-name universe, so the loop is bounded.
-        if request.wait_for_holder {
+        if plan.request.holder_wait == SyncHolderWait::WaitForHolder {
             self.wait_for_contended(collections.as_slice(), scope, guard)
                 .await;
         }
@@ -5730,7 +5865,7 @@ impl Client {
         let inner_result = Box::pin(self.sync_collections_batched_inner(
             reserved,
             scope,
-            request.rebuild,
+            plan,
             &mut outcome,
             effective_guard,
             true,
@@ -5776,7 +5911,24 @@ impl Client {
         request: BatchedSyncRequest,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
         let mut collections = collections;
-        self.sync_collections_batched_impl_outcome(&mut collections, scope, request, None, None)
+        self.sync_collections_batched_impl_outcome(
+            &mut collections,
+            scope,
+            request.into(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn sync_collections_batched_plan_with_outcome(
+        &self,
+        collections: Vec<WAPatchName>,
+        scope: SyncScope,
+        plan: BatchedSyncPlan,
+    ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
+        let mut collections = collections;
+        self.sync_collections_batched_impl_outcome(&mut collections, scope, plan, None, None)
             .await
     }
 
@@ -5844,7 +5996,7 @@ impl Client {
         &self,
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
-        mut rebuild: bool,
+        plan: BatchedSyncPlan,
         outcome: &mut BatchedSyncOutcome,
         guard: Option<&BoundConnection<'_>>,
         // Peer decode-key recovery stays with the caller that already
@@ -5855,6 +6007,7 @@ impl Client {
     ) -> Result<(), AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
         let authoritative = self.authoritative_app_state()?;
+        let mut rebuild = plan.request.mode.is_rebuild();
         // WA Web's own bound. Its loop reads `(l < y || (i.length > 0 && l < C))`
         // with `y = 5` and `C = 500`, and since the body only runs while there
         // is something left to refetch, that collapses to `l < 500` — the `y`
@@ -5874,6 +6027,14 @@ impl Client {
         let mut unserved_snapshot_versions =
             [None; WAPatchName::Unknown.reservation_rank() as usize + 1];
         let mut replaying_snapshot = CollectionSet::default();
+        // Whether any round of this run served a whole `regular`
+        // snapshot, or patches from genesis (v1): either replays the
+        // collection from its start, link-preview settings included.
+        // Tracked across rounds because the mark is only set on the
+        // final page — a later page can still carry the disabling
+        // change, and marking early would let a preview use read the
+        // preference before it lands.
+        let mut regular_whole_replay_served = false;
 
         while !pending.is_empty()
             && let Some(iteration) = pages.next_page()
@@ -5904,6 +6065,17 @@ impl Client {
             let mut requested = CollectionSet::default();
             let mut requested_snapshots = CollectionSet::default();
             for &name in &pending {
+                // The reservation is already held here, so this recheck
+                // cannot race the snapshot apply it is looking for: a
+                // whole `regular` snapshot that landed while this run
+                // waited for the holder settled the settings or left
+                // only its tail owed, and standing the collection down
+                // would replay it again instead of resuming.
+                let rebuild = rebuild
+                    && !(plan.rebuild_skip == RebuildSkipPolicy::IfLinkPreviewSettled
+                        && name == WAPatchName::Regular
+                        && (self.link_preview_settings_bootstrapped()
+                            || self.link_preview_snapshot_pending()));
                 if rebuild
                     && let StandDown::Declined(lost) = self
                         .stand_collection_down(&*backend, name, scope, guard)
@@ -6113,6 +6285,20 @@ impl Client {
 
                 let remembered =
                     &mut unserved_snapshot_versions[list.name.reservation_rank() as usize];
+                if list.name == WAPatchName::Regular
+                    && list.error.is_none()
+                    && (list.snapshot.is_some()
+                        || list.snapshot_ref.is_some()
+                        || list.patches.first().is_some_and(|patch| {
+                            patch
+                                .version
+                                .as_option()
+                                .and_then(|version| version.version)
+                                == Some(1)
+                        }))
+                {
+                    regular_whole_replay_served = true;
+                }
                 let served_data = list.error.is_none()
                     && (list.snapshot.is_some()
                         || list.snapshot_ref.is_some()
@@ -6139,7 +6325,7 @@ impl Client {
             // KeyNotFound on the snapshot key. If the share doesn't land in time, skip
             // this batch instead of aborting; it re-syncs on a later cycle once the key
             // arrives (process_patch_lists is all-or-nothing on a missing key anyway).
-            let mut missing_all: Vec<Vec<u8>> = Vec::new();
+            let mut missing_all: Vec<crate::AppStateKeyId> = Vec::new();
             let mut prepared_lists = Vec::with_capacity(patch_lists.len());
             // End owning-list temporaries before suspending on boxed operations.
             let mut patch_lists = patch_lists.into_iter();
@@ -6160,6 +6346,13 @@ impl Client {
             }
             drop(patch_lists);
             let patch_lists = prepared_lists;
+            if scope.is_bootstrap() && !missing_all.is_empty() {
+                Box::pin(self.wait_for_initial_share(scope)).await;
+                if self.admits_bound_sync(scope, guard).is_err() {
+                    outcome.retryable.extend(pending);
+                    return Ok(());
+                }
+            }
             // Bound the key wait by the critical-sync deadline when one was given
             // (initial bootstrap), so a late/never-auto-shared key still recovers via
             // the explicit request on this connection; otherwise a fixed short wait.
@@ -6265,7 +6458,10 @@ impl Client {
                     let name = pl.list().name;
                     (
                         name,
-                        Box::pin(proc.process_one_prepared_patch_list(pl, true)),
+                        Box::pin(proc.process_one_prepared_patch_list(
+                            pl,
+                            wacore::appstate::MacValidation::Enabled,
+                        )),
                     )
                 };
                 match processing.await {
@@ -6316,8 +6512,36 @@ impl Client {
                 answered.insert(*name);
             }
             let mut baseline_error: Option<AppStateSyncFailure> = None;
+            let mut committed = CommittedDispatchGuard {
+                state: Arc::clone(&self.app_state_syncing),
+                batches: results
+                    .iter_mut()
+                    .map(|(mutations, new_state, list)| {
+                        if list.error.is_some() {
+                            return None;
+                        }
+                        let mutations = std::mem::take(mutations);
+                        let total = mutations.len();
+                        let full_sync = replaying_snapshot.contains(list.name);
+                        Some(PendingAppStateDispatch {
+                            seq: next_dispatch_seq(),
+                            mutations: mutations.into(),
+                            collection: list.name,
+                            version: new_state.version,
+                            provenance: AppStateDispatchProvenance::uniform(
+                                AppStateSyncOrigin::from_full_sync(full_sync),
+                            ),
+                            dispatched: 0,
+                            total,
+                            head_replayed: false,
+                        })
+                    })
+                    .collect(),
+            };
 
-            for (ref mut mutations, ref new_state, ref list) in results {
+            for (index, (ref mut _mutations, ref new_state, ref list)) in
+                results.into_iter().enumerate()
+            {
                 let name = list.name;
                 answered.insert(name);
 
@@ -6400,15 +6624,10 @@ impl Client {
                 // the page the snapshot itself arrived on. A `server_sync`
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
-                let full_sync = replaying_snapshot.contains(name);
-                Box::pin(self.dispatch_collection_mutations(
-                    std::mem::take(mutations),
-                    name,
-                    new_state.version,
-                    full_sync,
-                    full_sync,
-                ))
-                .await;
+                let batch = committed.batches[index]
+                    .take()
+                    .expect("committed batch for dispatched collection");
+                let dispatched = Box::pin(self.dispatch_pending_collection(batch)).await;
 
                 // No version write here. `process_one_patch_list` already
                 // persisted this exact state — alongside the mutation MACs it
@@ -6419,8 +6638,27 @@ impl Client {
                 // collection and move it on; this write would then land after it
                 // and put the older version back, next to the newer MACs.
 
-                // Check if this collection needs more patches
-                if list.has_more_patches {
+                let full_sync = replaying_snapshot.contains(name);
+                if full_sync
+                    && name == WAPatchName::Regular
+                    && list.has_more_patches
+                    && regular_whole_replay_served
+                {
+                    self.note_regular_snapshot_page_applied().await;
+                }
+                if full_sync
+                    && name == WAPatchName::Regular
+                    && !list.has_more_patches
+                    && (regular_whole_replay_served || new_state.version == 0)
+                {
+                    self.note_regular_snapshot_applied().await;
+                }
+                if name == WAPatchName::Regular && !list.has_more_patches {
+                    self.note_regular_sync_completed().await;
+                }
+                if !dispatched {
+                    outcome.retryable.push(name);
+                } else if list.has_more_patches {
                     needs_refetch.push(name);
                 } else if name == WAPatchName::Regular
                     && !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await
@@ -6477,8 +6715,9 @@ impl Client {
                         error,
                         name,
                         _operation.is_some(),
-                        full_sync,
-                        full_sync,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
+                            full_sync,
+                        )),
                     )
                     .await;
                 outcome.fatal.push(name);
@@ -6498,8 +6737,9 @@ impl Client {
                         error,
                         name,
                         _operation.is_some(),
-                        full_sync,
-                        full_sync,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
+                            full_sync,
+                        )),
                     )
                     .await;
                 if _operation.is_some() {
@@ -6624,6 +6864,11 @@ impl Client {
         let mut state = stored.unwrap_or_default();
 
         let mut has_more = true;
+        // The server's pagination fact, kept apart from the loop's
+        // `has_more`: a dispatch that defers stops paging without
+        // rewriting whether pages are still owed, and the completion
+        // marks below read only this.
+        let mut server_has_more = true;
         let mut snapshot_attempt: Option<u64> = None;
         let mut unserved_snapshot_version = None;
         let mut baseline_established = false;
@@ -6819,7 +7064,7 @@ impl Client {
             let (mutations, new_state, list) = match proc
                 .process_prepared_patch_list_tracking_baseline(
                     prepared,
-                    true,
+                    wacore::appstate::MacValidation::Enabled,
                     Some(&mut baseline_established),
                 )
                 .await
@@ -6835,8 +7080,9 @@ impl Client {
                             error,
                             name,
                             page_operation.is_some(),
-                            full_sync,
-                            full_sync,
+                            AppStateDispatchProvenance::uniform(
+                                AppStateSyncOrigin::from_full_sync(full_sync),
+                            ),
                         )
                         .await;
                     if page_operation.is_some() {
@@ -6869,14 +7115,23 @@ impl Client {
                     .await;
             }
 
-            Box::pin(self.dispatch_collection_mutations(
+            let dispatched = Box::pin(self.dispatch_collection_mutations(
                 mutations,
                 name,
                 new_state.version,
-                full_sync,
-                full_sync,
+                AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(full_sync)),
             ))
             .await;
+            if !dispatched {
+                outcome = SyncOutcome::Deferred;
+            }
+            if name == WAPatchName::Regular
+                && baseline_established
+                && list.has_more_patches
+                && list.error.is_none()
+            {
+                self.note_regular_snapshot_page_applied().await;
+            }
             if name == WAPatchName::Regular {
                 snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                 if list.has_more_patches {
@@ -6964,11 +7219,12 @@ impl Client {
             }
 
             state = new_state;
-            has_more = list.has_more_patches;
+            server_has_more = list.has_more_patches;
+            has_more = server_has_more && dispatched;
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
         }
 
-        if full_sync && (!baseline_established || !state.bootstrapped) {
+        if full_sync && (!baseline_established || !state.bootstrap.is_complete()) {
             outcome = SyncOutcome::Deferred;
         }
 
@@ -7009,124 +7265,21 @@ impl Client {
         // after a replacement connection had already moved the collection,
         // putting the older version back next to the newer MACs. The batched
         // path removed its own copy of this write for exactly that reason.
+        if name == WAPatchName::Regular && full_sync && baseline_established && !server_has_more {
+            self.note_regular_snapshot_applied().await;
+        }
+        if name == WAPatchName::Regular && !server_has_more {
+            self.note_regular_sync_completed().await;
+        }
         debug!(target: "Client/AppState", "Finished app state sync for {name:?} as {outcome:?} (final version={})", state.version);
         Ok(outcome)
-    }
-
-    /// Request the missing decode keys, wait up to `timeout` for the re-share, then
-    /// VERIFY they actually landed. Returns true only when every requested key is now
-    /// stored (the caller may process); false means the share didn't arrive in time and
-    /// the caller must NOT process -- doing so would abort with KeyNotFound -- and should
-    /// skip the collection so it re-syncs on a later cycle. Empty input returns true
-    /// (nothing to wait for). Waits even when the per-key dedup suppressed the send: a
-    /// deduped request means an earlier one is still in flight, so the key may yet land
-    /// here, and a re-verify that fails can't be masked by treating "request sent" as
-    /// success or by a wake from an unrelated key share.
-    async fn request_keys_and_wait(&self, mut missing: Vec<Vec<u8>>, timeout: Duration) -> bool {
-        if missing.is_empty() {
-            return true;
-        }
-        let deadline = self.runtime.monotonic_time() + timeout;
-        let backend = self.persistence_manager.backend();
-        let mut retry_after = initial_app_state_key_retry(timeout);
-        loop {
-            let listener = self.initial_keys_synced_notifier.listen();
-            remove_available_app_state_keys(&*backend, &mut missing).await;
-            if missing.is_empty() {
-                return true;
-            }
-
-            let schedule = {
-                let mut request =
-                    Box::pin(self.request_missing_keys_with_dedup(&missing, retry_after));
-                match self
-                    .await_app_state_key_request(
-                        &*backend,
-                        &missing,
-                        deadline,
-                        listener,
-                        request.as_mut(),
-                    )
-                    .await
-                {
-                    AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
-                    AppStateKeyRequestProgress::KeysReady => return true,
-                    AppStateKeyRequestProgress::TimedOut => return false,
-                }
-            };
-            if schedule.sent {
-                debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
-                retry_after = next_key_retry(retry_after);
-            }
-
-            let listener = self.initial_keys_synced_notifier.listen();
-            remove_available_app_state_keys(&*backend, &mut missing).await;
-            if missing.is_empty() {
-                return true;
-            }
-
-            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
-            if remaining.is_zero() {
-                return false;
-            }
-
-            let retry_wait = schedule
-                .retry_at
-                .saturating_duration_since(self.runtime.monotonic_time());
-            let wait = remaining.min(retry_wait);
-            if !wait.is_zero() {
-                let _ = rt_timeout(&*self.runtime, wait, listener).await;
-            }
-        }
-    }
-
-    async fn await_app_state_key_request<F>(
-        &self,
-        backend: &dyn crate::store::traits::Backend,
-        missing: &[Vec<u8>],
-        deadline: wacore::time::Instant,
-        mut listener: event_listener::EventListener,
-        request: F,
-    ) -> AppStateKeyRequestProgress
-    where
-        F: Future<Output = AppStateKeyRequestSchedule>,
-    {
-        futures::pin_mut!(request);
-        loop {
-            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
-            if remaining.is_zero() {
-                return if app_state_keys_available(backend, missing).await {
-                    AppStateKeyRequestProgress::KeysReady
-                } else {
-                    AppStateKeyRequestProgress::TimedOut
-                };
-            }
-
-            let notified = rt_timeout(&*self.runtime, remaining, listener);
-            futures::pin_mut!(notified);
-            match futures::future::select(request.as_mut(), notified.as_mut()).await {
-                futures::future::Either::Left((schedule, _)) => {
-                    return AppStateKeyRequestProgress::Scheduled(schedule);
-                }
-                futures::future::Either::Right((notification, _)) => {
-                    let next_listener = self.initial_keys_synced_notifier.listen();
-                    if app_state_keys_available(backend, missing).await {
-                        return AppStateKeyRequestProgress::KeysReady;
-                    }
-                    if notification.is_err() {
-                        return AppStateKeyRequestProgress::TimedOut;
-                    }
-                    listener = next_listener;
-                }
-            }
-        }
     }
 
     /// Request missing app-state keys with dedup stamps.
     /// Total failure removes stamps; partial fanout gets a short retry deadline.
     async fn request_missing_keys_with_dedup(
         &self,
-        missing: &[Vec<u8>],
+        missing: &[crate::AppStateKeyId],
         retry_after: Duration,
     ) -> AppStateKeyRequestSchedule {
         if missing.is_empty() {
@@ -7140,10 +7293,10 @@ impl Client {
         let requested_retry_at = now + retry_after;
         guard.retain(|_, retry_at| now < *retry_at);
 
-        let mut to_request: Option<Vec<&[u8]>> = None;
+        let mut to_request: Option<Vec<&crate::AppStateKeyId>> = None;
         let mut next_retry_at = requested_retry_at;
         for key_id in missing {
-            if let Some(retry_at) = guard.get_mut(key_id.as_slice()) {
+            if let Some(retry_at) = guard.get_mut(key_id) {
                 if *retry_at > requested_retry_at {
                     *retry_at = requested_retry_at;
                 }
@@ -7152,7 +7305,7 @@ impl Client {
                 guard.insert(key_id.clone(), requested_retry_at);
                 to_request
                     .get_or_insert_with(|| Vec::with_capacity(missing.len()))
-                    .push(key_id.as_slice());
+                    .push(key_id);
             }
         }
         drop(guard);
@@ -7229,7 +7382,7 @@ impl Client {
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.request_keys", level = "debug", skip_all, fields(count = raw_key_ids.len()), err(Debug)))]
     async fn request_app_state_keys(
         &self,
-        raw_key_ids: &[&[u8]],
+        raw_key_ids: &[&crate::AppStateKeyId],
         fanout_timeout: Duration,
     ) -> Result<AppStateKeyRequestDelivery, AppStateSyncFailure> {
         if raw_key_ids.is_empty() {
@@ -7240,7 +7393,7 @@ impl Client {
             .iter()
             .map(|k| {
                 let mut proto = wa::message::AppStateSyncKeyId::default();
-                proto.key_id = Some(k.to_vec());
+                proto.key_id = Some(k.as_slice().to_vec());
                 proto
             })
             .collect();
@@ -7388,7 +7541,7 @@ impl Client {
             if !backend
                 .get_version(collection_name)
                 .await?
-                .is_some_and(|s| s.bootstrapped)
+                .is_some_and(|s| s.bootstrap.is_complete())
             {
                 debug!(
                     target: "Client/AppState",
@@ -7403,7 +7556,7 @@ impl Client {
                     || !backend
                         .get_version(collection_name)
                         .await?
-                        .is_some_and(|s| s.bootstrapped)
+                        .is_some_and(|s| s.bootstrap.is_complete())
                 {
                     return Err(AppStateSyncFailureKind::BootstrapIncomplete(
                         collection_name.to_owned(),
@@ -7633,7 +7786,10 @@ impl Client {
             if _operation.is_some() && guard.is_some_and(|guard| guard.ensure_current().is_err()) {
                 return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
             }
-            match proc.process_prepared_patch_list(prepared, true).await {
+            match proc
+                .process_prepared_patch_list(prepared, wacore::appstate::MacValidation::Enabled)
+                .await
+            {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
                 // non-genesis first patch is refused here, with `Retry` set and
@@ -7650,8 +7806,8 @@ impl Client {
                     // processing): like any full replay, per-mutation lines
                     // stay at TRACE (the processor aggregate keeps DEBUG).
                     // That is logging volume only: events keep
-                    // `event_full_sync=false` (the base passed `false`
-                    // here unconditionally), so the split args below must
+                    // `provenance.event` incremental (the base passed `false`
+                    // here unconditionally), so the split provenance below must
                     // not be reunited into one `full_sync`.
                     let snapshot_attempt = if list.name == WAPatchName::Regular {
                         self.chat_assignments().snapshot_attempt().await
@@ -7662,16 +7818,19 @@ impl Client {
                     // also flushes its pruned comparison durably before
                     // the operation is released below. Event provenance
                     // stays false; log volume follows the snapshot replay.
-                    Box::pin(self.dispatch_collection_mutations(
+                    let dispatched = Box::pin(self.dispatch_collection_mutations(
                         mutations,
                         list.name,
                         new_state.version,
-                        false,
-                        replaying_snapshot,
+                        AppStateDispatchProvenance {
+                            event: AppStateSyncOrigin::Incremental,
+                            log: AppStateSyncOrigin::from_full_sync(replaying_snapshot),
+                        },
                     ))
                     .await;
-                    let mut finish_ok = true;
-                    if list.name == WAPatchName::Regular
+                    let mut finish_ok = dispatched;
+                    if dispatched
+                        && list.name == WAPatchName::Regular
                         && !list.has_more_patches
                         && list.error.is_none()
                     {
@@ -7699,8 +7858,10 @@ impl Client {
                             error,
                             collection_name.parse().unwrap_or(WAPatchName::Unknown),
                             _operation.is_some(),
-                            false,
-                            replaying_snapshot,
+                            AppStateDispatchProvenance {
+                                event: AppStateSyncOrigin::Incremental,
+                                log: AppStateSyncOrigin::from_full_sync(replaying_snapshot),
+                            },
                         )
                         .await;
                     if collection_name == WAPatchName::Regular.as_str() {
@@ -7883,13 +8044,14 @@ impl Client {
         // snapshot path repairs exactly this with a key share, and skipping it
         // here would leave the one escalation that exists to unstick a
         // collection stuck on a key nobody ever asked for.
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen: HashSet<crate::AppStateKeyId> = HashSet::new();
         let mut missing_keys = Vec::new();
         for record in &recovery.mutation_records {
             let Some(key_id) = record.key_id.as_deref() else {
                 continue;
             };
-            if !seen.insert(key_id.to_vec()) {
+            let key_id = crate::AppStateKeyId::from_vec(key_id.to_vec());
+            if !seen.insert(key_id.clone()) {
                 continue;
             }
             // Only a key that is genuinely absent. Any other store error means
@@ -7897,9 +8059,9 @@ impl Client {
             // second wait and a message nobody needed -- the apply below reports
             // the real failure.
             if let Err(wacore::appstate_sync::AppStateSyncError::KeyNotFound(_)) =
-                proc.get_app_state_key(key_id).await
+                proc.get_app_state_key(&key_id).await
             {
-                missing_keys.push(key_id.to_vec());
+                missing_keys.push(key_id);
             }
         }
         if !missing_keys.is_empty() {
@@ -8005,17 +8167,23 @@ impl Client {
                 // for exactly the recovery path that exists to unstick a
                 // collection. `full_sync = true`: a recovery replaces the
                 // whole collection, so per-mutation lines stay at TRACE.
-                Box::pin(self.dispatch_collection_mutations(
+                let dispatched = Box::pin(self.dispatch_collection_mutations(
                     mutations,
                     patch_name,
                     recovery_version,
-                    true,
-                    true,
+                    AppStateDispatchProvenance::uniform(AppStateSyncOrigin::FullSync),
                 ))
                 .await;
                 if patch_name == WAPatchName::Regular {
-                    let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
-                    if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
+                    self.note_regular_snapshot_applied().await;
+                    if dispatched {
+                        let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                        if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt))
+                            .await
+                        {
+                            self.converge_after_dropped_recovery_weak(patch_name);
+                        }
+                    } else {
                         self.converge_after_dropped_recovery_weak(patch_name);
                     }
                 }
@@ -8664,7 +8832,7 @@ struct MutationLine {
 #[inline(never)]
 fn log_mutation_dispatched(
     cursor: MutationLine,
-    log_full_sync: bool,
+    log_origin: AppStateSyncOrigin,
     handler: &'static str,
     m: &crate::appstate_sync::Mutation,
     outcome: AppStateDispatchOutcome,
@@ -8677,10 +8845,10 @@ fn log_mutation_dispatched(
     // replays whole collections, so the aggregate stays DEBUG and each
     // mutation drops to TRACE. Every path — including empty-index — routes
     // through here, so the policy holds everywhere by construction.
-    // `log_full_sync` is the *logging* mode only: event provenance travels
+    // `log_origin` is the *logging* mode only: event provenance travels
     // separately (see `dispatch_app_state_mutation_inner`), so a snapshot
     // replayed for log-volume reasons never rewrites what the event claims.
-    if log_full_sync {
+    if log_origin.is_full_sync() {
         if !log_enabled!(target: "Client/AppState", Level::Trace) {
             return;
         }
@@ -8729,57 +8897,543 @@ fn log_mutation_dispatched(
     // the index — never `m.index` verbatim, whose tail can hold chat JIDs,
     // message ids and participant JIDs — and the DEBUG record carries no index
     // at all, so enabling TRACE never duplicates a mutation's line at two
-    // levels and never bypasses the redaction. `log_full_sync` reports the
+    // levels and never bypasses the redaction. `log_origin` reports the
     // logging mode, not event provenance: a snapshot replayed at TRACE is
-    // still `event_full_sync=false` on the event itself.
-    if log_full_sync {
+    // still incremental on the event itself.
+    if log_origin.is_full_sync() {
         // Timestamps route ordering questions.
         let ts = m.action_value.as_ref().and_then(|v| v.timestamp);
         trace!(
             target: "Client/AppState",
             "{line} (ordinal={position}/{total} index={:?} timestamp={ts:?} \
-             log_full_sync={log_full_sync} handler={handler})",
-            redacted_index(m, outcome)
+             log_full_sync={} handler={handler})",
+            redacted_index(m, outcome),
+            log_origin.is_full_sync()
         );
     } else {
         debug!(target: "Client/AppState", "{line}");
     }
 }
 
+static NEXT_DISPATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_dispatch_seq() -> u64 {
+    NEXT_DISPATCH_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+/// Retained batches plus the serializer holder flag, under one lock so
+/// a contended caller retaining its batch and the holder's final queue
+/// check cannot interleave into a batch nobody owns.
+#[derive(Default)]
+pub(crate) struct DispatchQueueState {
+    /// Retained batches in commit order. A plain `Vec`: the queue only
+    /// holds batches a contended or cancelled dispatch left behind, so it
+    /// stays short, and it is one word smaller than a deque in a state
+    /// every client retains.
+    pub(crate) batches: Vec<PendingAppStateDispatch>,
+    holder: bool,
+    /// A mutation drain failed with its event possibly retained in the
+    /// bus, so the next dispatch owes that acceptance before reporting
+    /// complete. Unrelated retained events do not set it. It lives in
+    /// the queue box, which therefore stays allocated while owed.
+    acceptance_owed: bool,
+}
+
+/// Releases the serializer on drop, including cancellation.
+struct DispatchHolderGuard {
+    state: Arc<SyncInFlight>,
+    armed: bool,
+    batch: Option<PendingAppStateDispatch>,
+}
+
+impl Drop for DispatchHolderGuard {
+    fn drop(&mut self) {
+        if !self.armed && self.batch.is_none() {
+            return;
+        }
+        let released = {
+            let mut guard = self
+                .state
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
+            if let Some(batch) = self.batch.take()
+                && !batch.mutations.is_empty()
+            {
+                insert_pending_dispatch(queue, batch);
+            }
+            if self.armed {
+                queue.holder = false;
+            }
+            release_dispatch_queue_if_idle(&mut guard.dispatch_queue)
+        };
+        drop(released);
+    }
+}
+
+/// Take the queue box back once nothing is retained and no holder owns
+/// the serializer. Callers hold the queue lock and drop the box after
+/// releasing it: a retained batch's payloads must not destruct under
+/// the lock a contender needs to become the next holder.
+fn release_dispatch_queue_if_idle(
+    guard: &mut Option<Box<DispatchQueueState>>,
+) -> Option<Box<DispatchQueueState>> {
+    if guard
+        .as_ref()
+        .is_some_and(|queue| queue.batches.is_empty() && !queue.holder && !queue.acceptance_owed)
+    {
+        guard.take()
+    } else {
+        None
+    }
+}
+
+/// Retains every committed batch a multi-collection dispatch has not
+/// reached yet, so cancelling mid-loop cannot strand later collections
+/// behind their advanced cursors.
+struct CommittedDispatchGuard {
+    state: Arc<SyncInFlight>,
+    batches: Vec<Option<PendingAppStateDispatch>>,
+}
+
+impl Drop for CommittedDispatchGuard {
+    fn drop(&mut self) {
+        if !self
+            .batches
+            .iter()
+            .flatten()
+            .any(|batch| !batch.mutations.is_empty())
+        {
+            return;
+        }
+        let mut guard = self
+            .state
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
+        for batch in self.batches.iter_mut().filter_map(Option::take) {
+            if !batch.mutations.is_empty() {
+                insert_pending_dispatch(queue, batch);
+            }
+        }
+    }
+}
+
+impl SyncInFlight {
+    pub(crate) fn pending_dispatch_mutations(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dispatch_queue
+            .as_ref()
+            .map_or(0, |queue| {
+                queue
+                    .batches
+                    .iter()
+                    .map(|batch| batch.mutations.len())
+                    .sum()
+            })
+    }
+
+    fn acceptance_owed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dispatch_queue
+            .as_ref()
+            .is_some_and(|queue| queue.acceptance_owed)
+    }
+
+    fn set_acceptance_owed(&self, owed: bool) {
+        let released = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if owed {
+                guard
+                    .dispatch_queue
+                    .get_or_insert_with(Default::default)
+                    .acceptance_owed = true;
+                None
+            } else {
+                if let Some(queue) = guard.dispatch_queue.as_deref_mut() {
+                    queue.acceptance_owed = false;
+                }
+                release_dispatch_queue_if_idle(&mut guard.dispatch_queue)
+            }
+        };
+        drop(released);
+    }
+
+    fn swap_acceptance_owed(&self, owed: bool) -> bool {
+        let (previous, released) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = guard
+                .dispatch_queue
+                .as_ref()
+                .is_some_and(|queue| queue.acceptance_owed);
+            if owed {
+                guard
+                    .dispatch_queue
+                    .get_or_insert_with(Default::default)
+                    .acceptance_owed = true;
+                (previous, None)
+            } else {
+                if let Some(queue) = guard.dispatch_queue.as_deref_mut() {
+                    queue.acceptance_owed = false;
+                }
+                (
+                    previous,
+                    release_dispatch_queue_if_idle(&mut guard.dispatch_queue),
+                )
+            }
+        };
+        drop(released);
+        previous
+    }
+}
+
+/// One committed app-state batch whose dispatch has not completed. The
+/// cursor behind it already advanced, so an abandoned dispatch retains the
+/// undispatched tail here for replay before the next batch instead of
+/// dropping it.
+pub(crate) struct PendingAppStateDispatch {
+    seq: u64,
+    pub(crate) mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
+    collection: WAPatchName,
+    version: u64,
+    provenance: AppStateDispatchProvenance,
+    dispatched: usize,
+    total: usize,
+    /// The head mutation already dispatched once and its drain failed, so
+    /// this pass is a replay: stateful dispatchers that suppress an
+    /// unchanged value (push name) must publish again, because the first
+    /// publication may be the event capture overflow dropped.
+    head_replayed: bool,
+}
+
+/// Retains a batch's undispatched tail on drop unless the batch completed.
+struct PendingDispatchGuard {
+    state: Arc<SyncInFlight>,
+    batch: Option<PendingAppStateDispatch>,
+}
+
+/// Retains an incoming batch behind older pending work on drop, for the
+/// window where its dispatch has not started yet.
+struct IncomingDispatchGuard {
+    state: Arc<SyncInFlight>,
+    batch: Option<PendingAppStateDispatch>,
+}
+
+fn retain_pending_dispatch(registry: &SyncInFlight, batch: PendingAppStateDispatch) {
+    let mut guard = registry
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    insert_pending_dispatch(
+        guard.dispatch_queue.get_or_insert_with(Default::default),
+        batch,
+    );
+}
+
+fn insert_pending_dispatch(queue: &mut DispatchQueueState, batch: PendingAppStateDispatch) {
+    let batches = &mut queue.batches;
+    // Commit order, not enqueue order: a newer batch retained while an
+    // older caller was still waiting must not replay ahead of it.
+    let position = batches
+        .iter()
+        .position(|pending| pending.seq > batch.seq)
+        .unwrap_or(batches.len());
+    batches.insert(position, batch);
+}
+
+impl Drop for IncomingDispatchGuard {
+    fn drop(&mut self) {
+        if let Some(batch) = self.batch.take()
+            && !batch.mutations.is_empty()
+        {
+            retain_pending_dispatch(&self.state, batch);
+        }
+    }
+}
+
+impl Drop for PendingDispatchGuard {
+    fn drop(&mut self) {
+        if let Some(batch) = self.batch.take()
+            && !batch.mutations.is_empty()
+        {
+            retain_pending_dispatch(&self.state, batch);
+        }
+    }
+}
+
 impl Client {
+    /// Dispatch every mutation of one applied collection, returning whether
+    /// every event was accepted by every interested consumer mailbox.
+    ///
+    /// The processor persists the cursor before returning these mutations,
+    /// so a later sync never re-reads them: mailbox acceptance is the only
+    /// delivery gate left, and each mutation therefore dispatches inside a
+    /// guaranteed section that drains before the next mutation proceeds. A
+    /// slow consumer backpressures the sync instead of losing mutations
+    /// behind an advanced cursor. `false` is shutdown, capture overflow or
+    /// cancellation abandoning a drain before this batch was accepted; the
+    /// undispatched tail is retained on the client and replayed before the
+    /// next batch, and the caller must not report the collection synced.
+    /// A retained batch from another caller failing after this batch was
+    /// accepted does not fail this caller: that batch's owner already
+    /// reported deferred, and its tail replays before the next batch.
+    /// Retention is in-memory: a process exit before the next sync still
+    /// loses the tail.
     #[inline(never)]
     async fn dispatch_collection_mutations(
         &self,
         mutations: Vec<crate::appstate_sync::Mutation>,
         collection: WAPatchName,
         version: u64,
-        event_full_sync: bool,
-        log_full_sync: bool,
-    ) {
-        wacore::telemetry::appstate_mutations(mutations.len() as u64);
+        provenance: AppStateDispatchProvenance,
+    ) -> bool {
         let total = mutations.len();
-        // Borrow the iterator's yielded value so the coroutine owns one mutation,
-        // not both the iterator temporary and a moved copy across dispatch.
-        for (position, ref mut mutation) in mutations.into_iter().enumerate() {
+        Box::pin(self.dispatch_pending_collection(PendingAppStateDispatch {
+            seq: next_dispatch_seq(),
+            mutations: mutations.into(),
+            collection,
+            version,
+            provenance,
+            dispatched: 0,
+            total,
+            head_replayed: false,
+        }))
+        .await
+    }
+
+    async fn dispatch_pending_collection(&self, batch: PendingAppStateDispatch) -> bool {
+        let mut incoming = IncomingDispatchGuard {
+            state: Arc::clone(&self.app_state_syncing),
+            batch: Some(batch),
+        };
+        // Serialize dispatch so a retained tail replay cannot be
+        // overtaken, but never wait for the serializer: the holder may
+        // be backpressured on a consumer whose callback is this caller
+        // (a sync issued from an app-state callback), and waiting would
+        // deadlock both. A contended caller retains its batch and
+        // reports deferred; the holder drains the queue before
+        // releasing the serializer, so the batch still dispatches in
+        // order once the consumer moves.
+        let mut holder = {
+            let mut guard = self
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
+            if queue.holder {
+                if let Some(batch) = incoming.batch.take()
+                    && !batch.mutations.is_empty()
+                {
+                    insert_pending_dispatch(queue, batch);
+                }
+                return false;
+            }
+            queue.holder = true;
+            DispatchHolderGuard {
+                state: Arc::clone(&self.app_state_syncing),
+                armed: true,
+                batch: incoming.batch.take(),
+            }
+        };
+        // Retained tails replay before this batch when they were
+        // committed earlier, or when they carry an older version of
+        // this collection whose caller reached dispatch late.
+        let (incoming_seq, incoming_collection, incoming_version) = {
+            let batch = holder.batch.as_ref().expect("incoming batch present");
+            (batch.seq, batch.collection, batch.version)
+        };
+        loop {
+            let pending = {
+                let mut guard = self
+                    .app_state_syncing
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
+                let position = queue.batches.iter().position(|pending| {
+                    pending.seq < incoming_seq
+                        || (pending.collection == incoming_collection
+                            && pending.version < incoming_version)
+                });
+                position.map(|position| queue.batches.remove(position))
+            };
+            let Some(pending) = pending else {
+                break;
+            };
+            if !Box::pin(self.dispatch_mutation_batch(pending)).await {
+                // Retain before releasing the serializer: guard drop
+                // order would otherwise let the next waiter dispatch a
+                // newer batch ahead of this one.
+                return false;
+            }
+        }
+        let batch = holder.batch.take().expect("incoming batch present");
+        if !Box::pin(self.dispatch_mutation_batch(batch)).await {
+            return false;
+        }
+        // Acceptance owed by an earlier cancelled batch (its last
+        // event retained in the bus, tail already empty) is drained
+        // explicitly before this sync may report complete; a batch
+        // whose mutations dispatched no event opens no section that
+        // would cover it.
+        if self.core.event_bus.captured_pending() == 0 {
+            self.app_state_syncing.set_acceptance_owed(false);
+        }
+        if self.app_state_syncing.acceptance_owed() && self.core.event_bus.captured_pending() > 0 {
+            let section = self.core.event_bus.begin_retained_drain_section();
+            if !self
+                .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
+                .await
+            {
+                return false;
+            }
+            self.app_state_syncing.set_acceptance_owed(false);
+        }
+        // Batches retained while this dispatch held the serializer
+        // (contended callers above, cancellations) dispatch now, in
+        // commit order, instead of waiting for another sync. A failure
+        // here is that batch's, not this caller's: this batch was
+        // already accepted, and the retained tail replays before the
+        // next batch, so failing this caller would only mark an
+        // accepted page for retry and skip its remaining pages.
+        let mut drained_queue = false;
+        loop {
+            let (pending, released) = {
+                let mut guard = self
+                    .app_state_syncing
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
+                if queue.batches.is_empty() {
+                    queue.holder = false;
+                    (
+                        None,
+                        release_dispatch_queue_if_idle(&mut guard.dispatch_queue),
+                    )
+                } else {
+                    (Some(queue.batches.remove(0)), None)
+                }
+            };
+            drop(released);
+            let Some(pending) = pending else {
+                drained_queue = true;
+                break;
+            };
+            if !Box::pin(self.dispatch_mutation_batch(pending)).await {
+                break;
+            }
+        }
+        // Ownership was released with the empty-queue check; the guard
+        // must not clear a successor's holder flag on drop. After a
+        // retained batch failed, the guard stays armed so its drop
+        // releases the serializer the loop still owns.
+        holder.armed = !drained_queue;
+        true
+    }
+
+    #[inline(never)]
+    async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
+        wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
+        let mut guard = PendingDispatchGuard {
+            state: Arc::clone(&self.app_state_syncing),
+            batch: Some(batch),
+        };
+        loop {
+            let (mutation, collection, version, provenance, position, total, replay) = {
+                let batch = guard.batch.as_mut().expect("batch present until complete");
+                let Some(mutation) = batch.mutations.pop_front() else {
+                    break;
+                };
+                batch.dispatched += 1;
+                (
+                    mutation,
+                    batch.collection,
+                    batch.version,
+                    batch.provenance,
+                    batch.dispatched,
+                    batch.total,
+                    std::mem::take(&mut batch.head_replayed),
+                )
+            };
+            // Dispatch borrows the mutation and clones only the one
+            // sub-action it claims, so the mutation stays intact for
+            // replay if the drain below fails. Cloning the whole
+            // SyncActionValue up front would pull its entire clone
+            // tree into the binary for a copy the warm path drops.
+            // Owed before the await: cancellation mid-drain must leave
+            // the acceptance requirement behind for the next sync.
+            let owed_before = self.app_state_syncing.swap_acceptance_owed(true);
+            let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
-                mutation,
-                event_full_sync,
-                log_full_sync,
-                Some((collection, version, position + 1, total)),
+                &mutation,
+                provenance,
+                Some((collection, version, position, total)),
+                replay,
             )
             .await;
+            // On failure the current mutation goes back to the head
+            // of the retained tail: its event may have been dropped
+            // by capture overflow, and the cursor already advanced.
+            // Replay is at-least-once if it was merely retained.
+            let drain_target = self.core.event_bus.captured_next_seq().saturating_sub(1);
+            if !self
+                .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
+                .await
+            {
+                self.app_state_syncing.set_acceptance_owed(true);
+                if let Some(batch) = guard.batch.as_mut() {
+                    batch.dispatched = batch.dispatched.saturating_sub(1);
+                    batch.head_replayed = true;
+                    batch.mutations.push_front(mutation);
+                }
+                return false;
+            }
+            // Clear only when nothing retained predates this
+            // section's target: an empty section (every subscriber
+            // accepted directly) delivers nothing earlier, while
+            // unrelated events retained after the target must not
+            // keep the requirement alive.
+            let target = drain_target;
+            if !owed_before
+                || self
+                    .core
+                    .event_bus
+                    .oldest_captured_seq()
+                    .is_none_or(|seq| seq > target)
+            {
+                self.app_state_syncing.set_acceptance_owed(false);
+            }
         }
-        if collection == WAPatchName::Regular {
+        let batch = guard.batch.take().expect("batch present until complete");
+        if batch.collection == WAPatchName::Regular {
             // The batch has dispatched in full, whatever its tail
             // held. Release its committed alias resolutions before
             // the prune flush. The identity guard keeps a delayed
             // finish for this batch from clearing a successor
             // batch stash a newer preparation already installed.
             self.chat_assignments()
-                .clear_committed_alternates(version, u32::try_from(total).unwrap_or(u32::MAX))
+                .clear_committed_alternates(
+                    batch.version,
+                    u32::try_from(batch.total).unwrap_or(u32::MAX),
+                )
                 .await;
             self.chat_assignments().flush_pending_prune().await;
         }
+        true
     }
 
     pub(crate) async fn dispatch_committed_mutations_from_error(
@@ -8787,8 +9441,7 @@ impl Client {
         error: wacore::appstate_sync::AppStateProcessingError,
         failed_collection: WAPatchName,
         holds_operation: bool,
-        event_full_sync: bool,
-        log_full_sync: bool,
+        provenance: AppStateDispatchProvenance,
     ) -> AppStateSyncFailure {
         if !matches!(
             error.kind(),
@@ -8816,12 +9469,11 @@ impl Client {
             unreachable!("checked above")
         };
         let (mutations, state, collection, source) = committed.into_parts();
-        Box::pin(self.dispatch_collection_mutations(
+        let dispatched = Box::pin(self.dispatch_collection_mutations(
             mutations,
             collection,
             state.version,
-            event_full_sync,
-            log_full_sync,
+            provenance,
         ))
         .await;
         // Reconcile only after the owed dispatch completes: reloading
@@ -8832,7 +9484,7 @@ impl Client {
         // operation or read instead. The ownership gate matches the
         // plain-error branch: a caller that never held the operation
         // for this collection must not settle its markers.
-        if holds_operation && collection == WAPatchName::Regular {
+        if dispatched && holds_operation && collection == WAPatchName::Regular {
             self.chat_assignments()
                 .reconcile_business_assignments()
                 .await;
@@ -8854,27 +9506,30 @@ impl Client {
     ///
     /// The normal path: event provenance and logging mode agree. The 409
     /// conflict absorb is the exception — it replays a snapshot at TRACE
-    /// while keeping `event_full_sync=false` — and calls
+    /// while keeping event provenance incremental — and calls
     /// `dispatch_app_state_mutation_inner` directly for that.
     #[cfg(test)]
     pub(crate) async fn dispatch_app_state_mutation(
         &self,
-        m: &mut crate::appstate_sync::Mutation,
-        full_sync: bool,
+        m: &crate::appstate_sync::Mutation,
+        sync_origin: AppStateSyncOrigin,
         ctx: (WAPatchName, u64, usize, usize),
     ) -> AppStateDispatchOutcome {
-        self.dispatch_app_state_mutation_inner(m, full_sync, full_sync, Some(ctx))
-            .await
+        self.dispatch_app_state_mutation_inner(
+            m,
+            AppStateDispatchProvenance::uniform(sync_origin),
+            Some(ctx),
+            false,
+        )
+        .await
     }
 
-    /// Split dispatch: `event_full_sync` is public event provenance (lands
-    /// on `*.from_full_sync` in every emitted event) while `log_full_sync`
+    /// Split dispatch: `provenance.event` is public event provenance (lands
+    /// on `*.sync_origin` in every emitted event) while `provenance.log`
     /// only selects the per-mutation log level (DEBUG vs TRACE). They agree
     /// on every path except the 409 conflict absorb, which replays a
     /// snapshot's worth of mutations at TRACE volume without claiming the
-    /// events came from a full sync — the base passed `false` there, and
-    /// this PR is observability-only, so the events must keep saying
-    /// `false` too. Separate names so the two can never be confused again.
+    /// events came from a full sync.
     #[expect(
         clippy::manual_async_fn,
         reason = "the explicit async block keeps the dispatch state machine out of line"
@@ -8882,10 +9537,10 @@ impl Client {
     #[inline(never)]
     fn dispatch_app_state_mutation_inner<'a>(
         &'a self,
-        m: &'a mut crate::appstate_sync::Mutation,
-        event_full_sync: bool,
-        log_full_sync: bool,
+        m: &'a crate::appstate_sync::Mutation,
+        provenance: AppStateDispatchProvenance,
         ctx: Option<(WAPatchName, u64, usize, usize)>,
+        replay: bool,
     ) -> impl Future<Output = AppStateDispatchOutcome> + 'a {
         #[inline(never)]
         async move {
@@ -8898,9 +9553,9 @@ impl Client {
             // and the `format!`s inside the logger cost nothing when observability
             // is off — a full-sync snapshot can carry thousands of mutations.
             // Gated on the *logging* mode: a snapshot replayed at TRACE volume
-            // still carries `event_full_sync=false` on the event.
+            // still carries incremental provenance on the event.
             let wants_semantic_log = ctx.is_some()
-                && if log_full_sync {
+                && if provenance.log.is_full_sync() {
                     log::log_enabled!(target: "Client/AppState", log::Level::Trace)
                 } else {
                     log::log_enabled!(target: "Client/AppState", log::Level::Debug)
@@ -8934,7 +9589,7 @@ impl Client {
                     // TRACE" means. Logging mode, not event provenance.
                     log_mutation_dispatched(
                         cursor,
-                        log_full_sync,
+                        provenance.log,
                         handler,
                         m,
                         outcome,
@@ -8966,7 +9621,7 @@ impl Client {
                             position,
                             total,
                         },
-                        log_full_sync,
+                        provenance.log,
                         "none",
                         m,
                         AppStateDispatchOutcome::EmptyIndex,
@@ -8997,10 +9652,11 @@ impl Client {
                         AppStateDispatchOutcome::Skipped("empty-salt")
                     } else {
                         debug!(target: "Client/AppState", "Stored NCT salt via app state sync ({} bytes)", salt.len());
-                        Box::pin(
-                            self.persistence_manager
-                                .process_command(DeviceCommand::SetNctSalt(Some(salt.clone()))),
-                        )
+                        Box::pin(self.persistence_manager.process_command(
+                            DeviceCommand::SetNctSalt(Some(
+                                wacore::types::byte_roles::NctSalt::from_vec(salt.clone()),
+                            )),
+                        ))
                         .await;
                         AppStateDispatchOutcome::Event("NctSaltStored")
                     }
@@ -9022,7 +9678,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if chat_outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("chat_actions", m, chat_outcome, effect_detail);
@@ -9034,7 +9690,7 @@ impl Client {
             {
                 let outcome = Box::pin(self.chat_assignments().dispatch(
                     m,
-                    event_full_sync,
+                    provenance.event,
                     ctx.map(|(_, version, position, total)| {
                         (
                             version,
@@ -9052,7 +9708,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("labels", m, outcome, effect_detail);
@@ -9098,8 +9754,8 @@ impl Client {
                         .and_then(wacore::time::Timestamp::from_millis);
                     let action = m
                         .action_value
-                        .as_mut()
-                        .and_then(|v| v.status_privacy.take())
+                        .as_ref()
+                        .and_then(|v| v.status_privacy.as_option().cloned())
                         .expect("validated status privacy action");
                     self.core.event_bus.dispatch(Event::StatusPrivacyUpdate(
                         wacore::types::events::StatusPrivacyUpdate::builder()
@@ -9109,7 +9765,7 @@ impl Client {
                             }))
                             .maybe_action_timestamp(action_timestamp)
                             .action(Box::new(action))
-                            .from_full_sync(event_full_sync)
+                            .sync_origin(provenance.event)
                             .build(),
                     ));
                     AppStateDispatchOutcome::Event("StatusPrivacyUpdate")
@@ -9126,7 +9782,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
                 |jid| self.is_own_jid(jid),
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
@@ -9140,7 +9796,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("quick_replies", m, outcome, effect_detail);
@@ -9149,7 +9805,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("notes", m, outcome, effect_detail);
@@ -9158,7 +9814,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("stickers", m, outcome, effect_detail);
@@ -9168,7 +9824,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("favorites", m, outcome, effect_detail);
@@ -9187,7 +9843,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("app_state_settings", m, outcome, effect_detail);
@@ -9206,13 +9862,21 @@ impl Client {
 
                     let snapshot = self.persistence_manager.get_device_snapshot();
                     let old = snapshot.push_name.clone();
-                    let outcome = if old != new_name {
-                        debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
-                        Box::pin(
-                            self.persistence_manager
-                                .process_command(DeviceCommand::SetPushName(new_name.clone())),
-                        )
-                        .await;
+                    // On replay the first pass already persisted the name,
+                    // so unchanged no longer means nothing was published:
+                    // that publication is exactly what a failed drain may
+                    // have dropped, and suppressing it here would report
+                    // delivery of an event no subscriber accepted. Publish
+                    // again (old == new on that path) instead.
+                    let outcome = if old != new_name || replay {
+                        if old != new_name {
+                            debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
+                            Box::pin(
+                                self.persistence_manager
+                                    .process_command(DeviceCommand::SetPushName(new_name.clone())),
+                            )
+                            .await;
+                        }
                         bus.dispatch(Event::SelfPushNameUpdated(
                             crate::types::events::SelfPushNameUpdated::builder()
                                 .from_server(true)
@@ -9368,7 +10032,7 @@ mod tests {
                 "regular_low",
                 wacore::appstate::hash::HashState {
                     version: 7,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -10006,9 +10670,9 @@ mod tests {
     /// dispatch), not the proto. Missing elements keep the dispatch
     /// defaults (`deleteChat` media defaults true, `clearChat` both false).
     ///
-    /// The split-dispatch contract behind this: `event_full_sync=false` +
-    /// `log_full_sync=true` (the 409 snapshot-absorb combination) must keep
-    /// `ArchiveUpdate.from_full_sync == false` — logging volume never
+    /// The split-dispatch contract behind this: incremental event provenance +
+    /// full-sync logging (the 409 snapshot-absorb combination) must keep
+    /// `ArchiveUpdate.sync_origin` incremental — logging volume never
     /// rewrites event provenance. Covered by
     /// `snapshot_conflict_logging_does_not_change_event_full_sync_provenance`
     /// at the bottom of this module, which drives
@@ -10359,7 +11023,7 @@ mod tests {
     async fn key_arrival_finishes_before_a_slow_fanout() {
         let client = crate::test_utils::create_test_client_with_name("appstate_slow_peer").await;
         let backend = client.persistence_manager.backend();
-        let key_id = vec![7, 8, 9, 10];
+        let key_id = crate::AppStateKeyId::from_vec(vec![7, 8, 9, 10]);
         let listener = client.initial_keys_synced_notifier.listen();
         let notifier = client.initial_keys_synced_notifier.clone();
         let writer = backend.clone();
@@ -10371,7 +11035,7 @@ mod tests {
                 .set_sync_key(
                     &stored_id,
                     crate::store::traits::AppStateSyncKey {
-                        key_data: vec![7; 32],
+                        key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
                         ..Default::default()
                     },
                 )
@@ -10457,7 +11121,7 @@ mod tests {
     #[tokio::test]
     async fn active_key_wait_shortens_a_passive_dedup_stamp() {
         let client = crate::test_utils::create_test_client_with_name("appstate_retry_stamp").await;
-        let key_id = vec![1, 2, 3, 4];
+        let key_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4]);
         client.app_state_key_requests.lock().await.insert(
             key_id.clone(),
             wacore::time::Instant::now() + APP_STATE_KEY_REQUEST_DEDUP,
@@ -10535,14 +11199,17 @@ mod send_patch_response_tests {
     /// syncs a collection that never completed one instead of building on it,
     /// and these tests are about what the send does with the server's answer to
     /// a patch, not about reaching that state.
-    pub(super) async fn seed_collection(client: &Arc<Client>, collection: &str) -> Vec<u8> {
+    pub(super) async fn seed_collection(
+        client: &Arc<Client>,
+        collection: &str,
+    ) -> crate::AppStateKeyId {
         let backend = client.persistence_manager.backend();
-        let key_id = b"send-patch-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec());
         backend
             .set_sync_key(
                 &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5u8; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                     ..Default::default()
                 },
             )
@@ -10553,7 +11220,7 @@ mod send_patch_response_tests {
                 collection,
                 wacore::appstate::hash::HashState {
                     version: 7,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -10816,7 +11483,7 @@ mod send_patch_response_tests {
         let (result, first_iq_carried_a_patch, patch_attempts) =
             send_after_an_empty_sync(Some(wacore::appstate::hash::HashState {
                 version: 1399,
-                bootstrapped: false,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
                 ..Default::default()
             }))
             .await;
@@ -10894,12 +11561,12 @@ mod send_patch_response_tests {
                     Ordering::SeqCst,
                 );
                 let backend = client.persistence_manager.backend();
-                let key_id = b"primary-incoming-patch";
+                let key_id = crate::AppStateKeyId::from_vec(b"primary-incoming-patch".to_vec());
                 backend
                     .set_sync_key(
-                        key_id,
+                        &key_id,
                         crate::store::traits::AppStateSyncKey {
-                            key_data: vec![5; 32],
+                            key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                             ..Default::default()
                         },
                     )
@@ -10918,7 +11585,7 @@ mod send_patch_response_tests {
                     b"[\"setting_pushName\"]",
                     &value,
                     &keys,
-                    key_id,
+                    key_id.as_slice(),
                     &[7; 16],
                     1,
                 );
@@ -11063,7 +11730,7 @@ mod send_patch_response_tests {
             .await;
         let before = wacore::appstate::hash::HashState {
             version: 9,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         client
@@ -11079,7 +11746,7 @@ mod send_patch_response_tests {
                 .is_err()
         );
         let request = BatchedSyncRequest {
-            rebuild: true,
+            mode: BatchedSyncMode::Rebuild,
             ..Default::default()
         };
         assert!(
@@ -11175,9 +11842,9 @@ mod send_patch_response_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"send-patch-key",
+                &crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5u8; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                     ..Default::default()
                 },
             )
@@ -12527,7 +13194,7 @@ mod duplicate_collection_tests {
                 .get_version("regular")
                 .await
                 .unwrap()
-                .is_none_or(|state| !state.bootstrapped)
+                .is_none_or(|state| !state.bootstrap.is_complete())
         );
     }
 }
@@ -16161,7 +16828,7 @@ mod retry_scheduler_coalescing_tests {
         let dyn_clock: Arc<dyn crate::Clock> = clock;
         let backend: Arc<dyn wacore::store::traits::Backend> =
             Arc::new(wacore::store::InMemoryBackend::new().with_clock(Arc::clone(&dyn_clock)));
-        let runtime: Arc<dyn Runtime> = Arc::new(crate::ClockedRuntime::new(
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::ClockedRuntime::new_erased(
             Arc::new(crate::TokioRuntime),
             dyn_clock,
         ));
@@ -17502,6 +18169,11 @@ mod retry_scheduler_coalescing_tests {
 
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     impl Runtime for AdmissionSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -21040,7 +21712,7 @@ mod retry_scheduler_coalescing_tests {
             .schedule_refused_critical_floor(
                 vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
                 scope,
-                Duration::from_secs(3600),
+                client.runtime.monotonic_time() + Duration::from_secs(3600),
                 false,
             )
             .expect("the background slice joins the carried obligation");
@@ -21196,7 +21868,7 @@ mod retry_scheduler_coalescing_tests {
             .schedule_refused_critical_floor(
                 vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
                 scope,
-                Duration::from_secs(3600),
+                client.runtime.monotonic_time() + Duration::from_secs(3600),
                 false,
             )
             .expect("the refused partition obligation");
@@ -21208,7 +21880,7 @@ mod retry_scheduler_coalescing_tests {
             scope,
             SyncSettles::InitialSync,
             false,
-            Duration::ZERO,
+            None,
             false,
             Some(Arc::clone(&join)),
         );
@@ -21408,7 +22080,7 @@ mod retry_scheduler_coalescing_tests {
             .schedule_refused_critical_floor(
                 vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
                 scope,
-                Duration::from_secs(3600),
+                client.runtime.monotonic_time() + Duration::from_secs(3600),
                 false,
             )
             .expect("the background slice joins the new partition obligation");
@@ -23445,16 +24117,16 @@ mod sync_outcome_tests {
     /// bytes are self-contained, so a second client with the same
     /// key material and starting state applies them identically.
     async fn assignment_patch_chain(groups: Vec<Vec<wa::SyncdMutation>>) -> Vec<Vec<u8>> {
-        let key_id: &[u8] = b"assign-two-patch";
+        let key_id = crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec());
         let (builder, btransport) = crate::test_utils::create_iq_test_client().await;
         crate::test_utils::authenticate_iq_test_client(&builder);
         builder
             .persistence_manager
             .backend()
             .set_sync_key(
-                key_id,
+                &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -23574,9 +24246,9 @@ mod sync_outcome_tests {
         crate::test_utils::authenticate_iq_test_client(&client);
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -23711,9 +24383,9 @@ mod sync_outcome_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -23850,7 +24522,7 @@ mod sync_outcome_tests {
         );
         let state1 = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -23870,8 +24542,10 @@ mod sync_outcome_tests {
             )
             .await;
         drop(lease);
-        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
-        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        api.dispatch(&agent_a, AppStateSyncOrigin::Incremental, Some((1, 1, 2)))
+            .await;
+        api.dispatch(&chat_a, AppStateSyncOrigin::Incremental, Some((1, 2, 2)))
+            .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -23932,9 +24606,9 @@ mod sync_outcome_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -23952,7 +24626,7 @@ mod sync_outcome_tests {
         // a durable baseline to reload and drift-check against.
         let seed_state = wacore::appstate::hash::HashState {
             version: 0,
-            bootstrapped: false,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
             ..Default::default()
         };
         let seed_mutations = vec![
@@ -23983,7 +24657,8 @@ mod sync_outcome_tests {
                 .unwrap();
         }
         for seed_mutation in &seed_mutations {
-            api.dispatch(seed_mutation, false, None).await;
+            api.dispatch(seed_mutation, AppStateSyncOrigin::Incremental, None)
+                .await;
         }
         let recorder = Arc::new(AssignmentRecorder::default());
         client
@@ -24082,8 +24757,8 @@ mod sync_outcome_tests {
         let peer = "peer@s.whatsapp.net";
         let state1 = HashState {
             version: 1,
-            hash: [7; 128],
-            bootstrapped: true,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let agent_a = assignment_mutation(
@@ -24109,11 +24784,13 @@ mod sync_outcome_tests {
             )
             .await
             .unwrap();
-        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
-        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        api.dispatch(&agent_a, AppStateSyncOrigin::Incremental, Some((1, 1, 2)))
+            .await;
+        api.dispatch(&chat_a, AppStateSyncOrigin::Incremental, Some((1, 2, 2)))
+            .await;
         let state2 = HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         backend
@@ -24148,7 +24825,8 @@ mod sync_outcome_tests {
             .await
             .unwrap();
         api.publish_replacement(prepared.attempt).await;
-        api.dispatch(&agent_b, true, Some((2, 1, 1))).await;
+        api.dispatch(&agent_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
     }
 
     #[tokio::test]
@@ -24301,8 +24979,8 @@ mod sync_outcome_tests {
             None,
             Some(HashState {
                 version: 42,
-                hash: [7; 128],
-                bootstrapped: true,
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             }),
         ] {
@@ -24337,7 +25015,7 @@ mod sync_outcome_tests {
             } else {
                 let state = backend.get_version(name.as_str()).await.unwrap().unwrap();
                 assert_eq!(state.version, 0);
-                assert!(state.bootstrapped);
+                assert!(state.bootstrap.is_complete());
                 SyncOutcome::Completed
             };
             assert_eq!(result.unwrap(), expected);
@@ -25271,12 +25949,12 @@ mod critical_bootstrap_tests {
             (Some("100000001@lid"), Some("12025550111:7@s.whatsapp.net")),
             (Some("100000001@lid"), Some("12025550111.1@s.whatsapp.net")),
         ] {
-            let mut mutation = pn_for_lid_mutation(lid, pn);
+            let mutation = pn_for_lid_mutation(lid, pn);
             assert_eq!(
                 client
                     .dispatch_app_state_mutation(
-                        &mut mutation,
-                        false,
+                        &mutation,
+                        AppStateSyncOrigin::Incremental,
                         (WAPatchName::Regular, 8, 1, 1)
                     )
                     .await,
@@ -25288,8 +25966,8 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut missing_action,
-                    false,
+                    &missing_action,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::Regular, 8, 1, 1)
                 )
                 .await,
@@ -25300,7 +25978,11 @@ mod critical_bootstrap_tests {
         mutation.operation = wa::syncd_mutation::SyncdOperation::Remove;
         assert_eq!(
             client
-                .dispatch_app_state_mutation(&mut mutation, false, (WAPatchName::Regular, 8, 1, 1))
+                .dispatch_app_state_mutation(
+                    &mutation,
+                    AppStateSyncOrigin::Incremental,
+                    (WAPatchName::Regular, 8, 1, 1)
+                )
                 .await,
             AppStateDispatchOutcome::Unclaimed
         );
@@ -25378,7 +26060,7 @@ mod critical_bootstrap_tests {
         let mut value = wa::SyncActionValue::default();
         value.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
             Some("12025550111@s.whatsapp.net".into());
-        let mut mutation = crate::appstate_sync::Mutation {
+        let mutation = crate::appstate_sync::Mutation {
             index: vec!["pnForLidChat".into(), "100000001@lid".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some(value),
@@ -25395,8 +26077,8 @@ mod critical_bootstrap_tests {
             assert_eq!(
                 client
                     .dispatch_app_state_mutation(
-                        &mut mutation,
-                        full_sync,
+                        &mutation,
+                        AppStateSyncOrigin::from_full_sync(full_sync),
                         (WAPatchName::Regular, 8, 1, 1)
                     )
                     .await,
@@ -25486,7 +26168,7 @@ mod critical_bootstrap_tests {
             )
             .await
             .unwrap();
-        let mut active_mut = mk_mutation(vec![
+        let active_mut = mk_mutation(vec![
             mk_entry("r-old", 0x11, 2, Some(Status::INACTIVE)),
             mk_entry("", 0x12, 99, Some(Status::ACTIVE)),
             mk_entry("r-unspec", 0x13, 99, None),
@@ -25583,7 +26265,7 @@ mod critical_bootstrap_tests {
         assert!(
             matches!(
                 hydration_task.await.unwrap(),
-                Err(crate::send::SendError::Internal(_))
+                Err(crate::send::SendError::Preparation(_))
             ),
             "hydration unblocked after revocation must see revoked backend state instead of reviving stale root"
         );
@@ -25615,7 +26297,7 @@ mod critical_bootstrap_tests {
             .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M1", &msg, None)
             .await
             .expect("restart hydration should succeed");
-        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        let wrapped = waproto::codec::message_decode(wrapped.as_slice()).unwrap();
         let sem = wrapped.secret_encrypted_message.as_option().unwrap();
         assert_eq!(
             sem.target_message_key
@@ -25659,8 +26341,8 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut active_mut,
-                    false,
+                    &active_mut,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 1, 1, 1)
                 )
                 .await,
@@ -25795,7 +26477,7 @@ mod critical_bootstrap_tests {
             .encrypt_wasa_message(&bot, "REPLAY", &prompt, None)
             .await
             .unwrap();
-        let envelope = waproto::codec::message_decode(&envelope).unwrap();
+        let envelope = waproto::codec::message_decode(envelope.as_slice()).unwrap();
         assert_eq!(
             envelope
                 .secret_encrypted_message
@@ -25887,7 +26569,7 @@ mod critical_bootstrap_tests {
                     .get_or_insert_default()
                     .sub_list_id = Some(2);
             }
-            let mut mutation = crate::appstate_sync::Mutation {
+            let mutation = crate::appstate_sync::Mutation {
                 index: vec![
                     "label_sublist".into(),
                     "11".into(),
@@ -25897,9 +26579,17 @@ mod critical_bootstrap_tests {
                 action_value: Some(value),
             };
             // Recovery may log a snapshot at TRACE without claiming full-sync
-            // event provenance. The label handler must use event_full_sync.
+            // event provenance. The label handler must use provenance.event.
             let outcome = client
-                .dispatch_app_state_mutation_inner(&mut mutation, false, true, None)
+                .dispatch_app_state_mutation_inner(
+                    &mutation,
+                    AppStateDispatchProvenance {
+                        event: AppStateSyncOrigin::Incremental,
+                        log: AppStateSyncOrigin::FullSync,
+                    },
+                    None,
+                    false,
+                )
                 .await;
             assert_eq!(
                 outcome,
@@ -25921,6 +26611,239 @@ mod critical_bootstrap_tests {
             assert_eq!(update["action_timestamp"], 0);
             assert_eq!(update["from_full_sync"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn collection_dispatch_backpressures_volume_past_mailbox_capacity() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        const MUTATIONS: usize = 1_000;
+        let client = crate::test_utils::create_test_client().await;
+        let (channel, receiver) = ChannelEventHandler::with_capacity(4);
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe(EventInterest::ALL, channel.clone());
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while received < MUTATIONS {
+                receiver.recv().await.expect("channel stays open");
+                received += 1;
+            }
+            received
+        });
+        let mutations = (0..MUTATIONS)
+            .map(|i| {
+                let mut value = wa::SyncActionValue::default().with_timestamp(0);
+                value
+                    .label_sublist_action
+                    .get_or_insert_default()
+                    .sub_list_id = Some(2);
+                crate::appstate_sync::Mutation {
+                    index: vec![
+                        "label_sublist".into(),
+                        i.to_string(),
+                        "12025550111@s.whatsapp.net".into(),
+                    ],
+                    operation: wa::syncd_mutation::SyncdOperation::Set,
+                    action_value: Some(value),
+                }
+            })
+            .collect();
+        assert!(
+            client
+                .dispatch_collection_mutations(
+                    mutations,
+                    WAPatchName::RegularLow,
+                    7,
+                    AppStateDispatchProvenance::default(),
+                )
+                .await,
+            "every mutation event accepted"
+        );
+        assert_eq!(consumer.await.unwrap(), MUTATIONS);
+        assert_eq!(channel.stats().dropped_full, 0);
+        assert_eq!(client.core.event_bus.captured_pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_collection_dispatch_retains_and_replays_its_tail() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        let client = crate::test_utils::create_test_client().await;
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe(EventInterest::ALL, channel.clone());
+        let mutation = |i: usize| {
+            let mut value = wa::SyncActionValue::default().with_timestamp(0);
+            value
+                .label_sublist_action
+                .get_or_insert_default()
+                .sub_list_id = Some(2);
+            crate::appstate_sync::Mutation {
+                index: vec![
+                    "label_sublist".into(),
+                    i.to_string(),
+                    "12025550111@s.whatsapp.net".into(),
+                ],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(value),
+            }
+        };
+        let dispatching = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .dispatch_collection_mutations(
+                        (0..3).map(mutation).collect(),
+                        WAPatchName::RegularLow,
+                        7,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::Incremental),
+                    )
+                    .await
+            })
+        };
+        // First event in the mailbox, second retained, third undispatched.
+        while client.core.event_bus.captured_pending() == 0 {
+            tokio::task::yield_now().await;
+        }
+        dispatching.abort();
+        let _ = dispatching.await;
+        let retained: usize = client
+            .app_state_syncing
+            .state
+            .lock()
+            .unwrap()
+            .dispatch_queue
+            .as_ref()
+            .map_or(0, |queue| {
+                queue
+                    .batches
+                    .iter()
+                    .map(|batch| batch.mutations.len())
+                    .sum()
+            });
+        assert_eq!(retained, 1, "undispatched tail retained after cancellation");
+
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while received < 3 {
+                receiver.recv().await.expect("channel stays open");
+                received += 1;
+            }
+            received
+        });
+        assert!(
+            client
+                .dispatch_collection_mutations(
+                    Vec::new(),
+                    WAPatchName::RegularLow,
+                    8,
+                    AppStateDispatchProvenance::default(),
+                )
+                .await,
+            "replay completes the retained tail"
+        );
+        assert_eq!(consumer.await.unwrap(), 3);
+        assert_eq!(channel.stats().dropped_full, 0);
+        assert_eq!(
+            client.app_state_syncing.pending_dispatch_mutations(),
+            0,
+            "nothing retained after replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_batch_is_not_failed_by_a_retained_batch_behind_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wacore::types::events::{Event, EventHandler, EventInterest};
+
+        // Accepts this caller's event, refuses the retained batch's.
+        struct AcceptFirst(AtomicUsize);
+        impl EventHandler for AcceptFirst {
+            fn handle_event(&self, _event: Arc<Event>) {}
+            fn try_handle_event(&self, _event: Arc<Event>) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst) == 0
+            }
+            fn interest(&self) -> EventInterest {
+                EventInterest::ALL
+            }
+        }
+
+        let client = crate::test_utils::create_test_client().await;
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(AcceptFirst(AtomicUsize::new(0))) as _);
+        let mutation = |i: usize| {
+            let mut value = wa::SyncActionValue::default().with_timestamp(0);
+            value
+                .label_sublist_action
+                .get_or_insert_default()
+                .sub_list_id = Some(2);
+            crate::appstate_sync::Mutation {
+                index: vec![
+                    "label_sublist".into(),
+                    i.to_string(),
+                    "12025550111@s.whatsapp.net".into(),
+                ],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(value),
+            }
+        };
+        // A RegularLow batch retained behind this caller, as a contended
+        // caller leaves it: its owner already reported deferred.
+        {
+            let mut guard = client.app_state_syncing.state.lock().unwrap();
+            guard
+                .dispatch_queue
+                .get_or_insert_with(Default::default)
+                .batches
+                .push(PendingAppStateDispatch {
+                    seq: u64::MAX / 2,
+                    mutations: vec![mutation(2)].into(),
+                    collection: WAPatchName::RegularLow,
+                    version: 7,
+                    provenance: AppStateDispatchProvenance::default(),
+                    dispatched: 0,
+                    total: 1,
+                    head_replayed: false,
+                });
+        }
+        // End the retained batch's drain once its event is captured,
+        // instead of waiting out the bounded drain.
+        let shutdown = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                crate::test_utils::poll_until("retained event captured", || {
+                    client.core.event_bus.captured_pending() > 0
+                })
+                .await;
+                client.signal_shutdown_sync();
+            })
+        };
+        assert!(
+            client
+                .dispatch_collection_mutations(
+                    vec![mutation(1)],
+                    WAPatchName::Regular,
+                    7,
+                    AppStateDispatchProvenance::default(),
+                )
+                .await,
+            "the accepted Regular page is not failed by the retained RegularLow batch"
+        );
+        shutdown.await.unwrap();
+        let guard = client.app_state_syncing.state.lock().unwrap();
+        let queue = guard
+            .dispatch_queue
+            .as_ref()
+            .expect("retained tail keeps the queue");
+        assert!(!queue.holder, "serializer released after the failure");
+        assert_eq!(queue.batches.len(), 1, "retained tail stays for replay");
+        assert_eq!(queue.batches[0].mutations.len(), 1);
     }
 
     /// `note_edit` must be claimed by the client dispatcher, not fall through
@@ -25947,7 +26870,7 @@ mod critical_bootstrap_tests {
             .event_bus
             .subscribe_handler(Arc::clone(&recorder) as _);
 
-        let mut mutation = crate::appstate_sync::Mutation {
+        let mutation = crate::appstate_sync::Mutation {
             index: vec!["note_edit".into(), "1700000000000".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({
@@ -25964,7 +26887,11 @@ mod critical_bootstrap_tests {
             }),
         };
         let outcome = client
-            .dispatch_app_state_mutation(&mut mutation, true, (WAPatchName::RegularLow, 7, 1, 1))
+            .dispatch_app_state_mutation(
+                &mutation,
+                AppStateSyncOrigin::FullSync,
+                (WAPatchName::RegularLow, 7, 1, 1),
+            )
             .await;
         assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
         let events = recorder.0.lock().expect("recorder mutex");
@@ -25972,7 +26899,7 @@ mod critical_bootstrap_tests {
         match &*events[0] {
             Event::NoteEditUpdate(update) => {
                 assert_eq!(update.id, "1700000000000");
-                assert!(update.from_full_sync);
+                assert!(update.sync_origin.is_full_sync());
                 assert_eq!(
                     update.action.unstructured_content.as_deref(),
                     Some("note body")
@@ -26036,14 +26963,18 @@ mod critical_bootstrap_tests {
                     proto
                 }),
             };
-        let mut mutation = make_mutation(action.clone());
+        let mutation = make_mutation(action.clone());
         client
             .persistence_manager
             .persist_status_privacy(&action)
             .await
             .unwrap();
         let outcome = client
-            .dispatch_app_state_mutation(&mut mutation, true, (WAPatchName::RegularHigh, 7, 1, 1))
+            .dispatch_app_state_mutation(
+                &mutation,
+                AppStateSyncOrigin::FullSync,
+                (WAPatchName::RegularHigh, 7, 1, 1),
+            )
             .await;
         assert_eq!(
             outcome,
@@ -26066,7 +26997,7 @@ mod critical_bootstrap_tests {
             match &*events[0] {
                 Event::StatusPrivacyUpdate(update) => {
                     assert_eq!(update.action.as_ref(), &action);
-                    assert!(update.from_full_sync);
+                    assert!(update.sync_origin.is_full_sync());
                 }
                 other => panic!("expected StatusPrivacyUpdate, got {other:?}"),
             }
@@ -26074,7 +27005,7 @@ mod critical_bootstrap_tests {
 
         let unknown = waproto::codec::status_privacy_action_decode(&[0x08, 0x63])
             .expect("decode unknown status privacy mode");
-        let mut unknown_mode = make_mutation(unknown.clone());
+        let unknown_mode = make_mutation(unknown.clone());
         client
             .persistence_manager
             .persist_status_privacy(&unknown)
@@ -26083,8 +27014,8 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut unknown_mode,
-                    false,
+                    &unknown_mode,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 8, 1, 1)
                 )
                 .await,
@@ -26109,7 +27040,7 @@ mod critical_bootstrap_tests {
             }
         }
 
-        let mut missing_mode = make_mutation({
+        let missing_mode = make_mutation({
             let mut proto = wa::sync_action_value::StatusPrivacyAction::default();
             proto.mode = None;
             proto
@@ -26117,8 +27048,8 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut missing_mode,
-                    false,
+                    &missing_mode,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 9, 1, 1)
                 )
                 .await,
@@ -26130,10 +27061,10 @@ mod critical_bootstrap_tests {
 
     /// A 409 conflict absorb replays a snapshot's worth of mutations at TRACE
     /// volume — but the events it emits are conflict resolutions, not a full
-    /// sync. The base passed `event_full_sync=false` here unconditionally,
+    /// sync. The base passed incremental event provenance here unconditionally,
     /// and this PR is observability-only, so the split dispatch must keep
-    /// `ArchiveUpdate.from_full_sync == false` while `log_full_sync=true`.
-    /// Guards the `event_full_sync`/`log_full_sync` split in
+    /// `ArchiveUpdate.sync_origin` incremental while logging is full-sync.
+    /// Guards the event/log provenance split in
     /// `dispatch_app_state_mutation_inner` against reunification.
     #[tokio::test]
     async fn snapshot_conflict_logging_does_not_change_event_full_sync_provenance() {
@@ -26160,7 +27091,7 @@ mod critical_bootstrap_tests {
             .event_bus
             .subscribe_handler(Arc::clone(&recorder) as _);
 
-        let mut m = crate::appstate_sync::Mutation {
+        let m = crate::appstate_sync::Mutation {
             index: vec!["archive".to_string(), "120363000000000042@g.us".to_string()],
             operation: wa::syncd_mutation::SyncdOperation::SET,
             action_value: Some({
@@ -26176,10 +27107,15 @@ mod critical_bootstrap_tests {
         };
         let outcome = client
             .dispatch_app_state_mutation_inner(
-                &mut m,
-                false, // event provenance: a conflict absorb is not a full sync
-                true,  // logging mode: snapshot replays stay at TRACE
+                &m,
+                // Event provenance: a conflict absorb is not a full sync;
+                // logging mode: snapshot replays stay at TRACE.
+                AppStateDispatchProvenance {
+                    event: AppStateSyncOrigin::Incremental,
+                    log: AppStateSyncOrigin::FullSync,
+                },
                 Some((WAPatchName::RegularLow, 42, 1, 1)),
+                false,
             )
             .await;
         assert_eq!(outcome, AppStateDispatchOutcome::Event("ArchiveUpdate"));
@@ -26187,8 +27123,8 @@ mod critical_bootstrap_tests {
         assert_eq!(events.len(), 1, "one archive mutation emits one event");
         match &*events[0] {
             Event::ArchiveUpdate(update) => assert!(
-                !update.from_full_sync,
-                "conflict-absorb replay must not claim from_full_sync"
+                !update.sync_origin.is_full_sync(),
+                "conflict-absorb replay must not claim full-sync provenance"
             ),
             other => panic!("expected ArchiveUpdate, got {other:?}"),
         }

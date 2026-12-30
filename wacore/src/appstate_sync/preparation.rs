@@ -6,11 +6,12 @@ use crate::appstate::keys::ExpandedAppStateKeys;
 use crate::appstate::patch_decode::PatchSnapshot;
 use crate::appstate::processor::{PatchProcessingResult, ProcessedSnapshot, process_snapshot_view};
 use crate::appstate::{AppStateError, Mutation, process_patch, process_snapshot};
+use crate::types::byte_roles::AppStateKeyId;
 use std::{collections::HashMap, sync::Arc};
 use waproto::whatsapp as wa;
 
 fn lookup_app_state_key(
-    keys_map: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
+    keys_map: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     key_id: &[u8],
 ) -> Result<Arc<ExpandedAppStateKeys>, AppStateError> {
     // Return the Arc (refcount bump) instead of deep-cloning the 160-byte
@@ -28,7 +29,7 @@ pub struct PreparedPatch {
 
 impl PreparedPatch {
     pub fn mark_bootstrapped(&mut self) {
-        self.result.state.bootstrapped = true;
+        self.result.state.bootstrap = crate::appstate::hash::CollectionBootstrap::Complete;
     }
 
     pub fn result(&self) -> &PatchProcessingResult {
@@ -42,13 +43,12 @@ impl PreparedPatch {
 pub fn prepare_patch(
     patch: wa::SyncdPatch,
     mut state: HashState,
-    keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
-    previous_macs: &HashMap<IndexMac, Vec<u8>>,
-    validate_macs: bool,
+    keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
+    previous_macs: &HashMap<IndexMac, crate::appstate::processor::AppStateValueMac>,
+    mac_validation: crate::appstate::MacValidation,
     collection: &str,
-    final_page: bool,
 ) -> Result<PreparedPatch, AppStateError> {
-    let mut result = process_patch(
+    let result = process_patch(
         &patch,
         &mut state,
         |id| lookup_app_state_key(keys, id),
@@ -56,12 +56,11 @@ pub fn prepare_patch(
             Ok(<&IndexMac>::try_from(index)
                 .ok()
                 .and_then(|k| previous_macs.get(k))
-                .cloned())
+                .map(|mac| mac.as_slice().to_vec()))
         },
-        validate_macs,
+        mac_validation,
         collection,
     )?;
-    result.state.bootstrapped |= final_page;
     Ok(PreparedPatch { patch, result })
 }
 
@@ -79,21 +78,21 @@ impl PreparedSnapshot {
 
 pub fn prepare_snapshot(
     snapshot: PatchSnapshot,
-    keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
-    validate_macs: bool,
+    keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
+    mac_validation: crate::appstate::MacValidation,
     collection: &str,
 ) -> Result<PreparedSnapshot, AppStateError> {
     let mut state = HashState::default();
     let lookup = |id: &[u8]| lookup_app_state_key(keys, id);
     let result = match &snapshot {
         PatchSnapshot::Owned(snapshot) => {
-            process_snapshot(snapshot, &mut state, lookup, validate_macs, collection)
+            process_snapshot(snapshot, &mut state, lookup, mac_validation, collection)
         }
         PatchSnapshot::Downloaded(snapshot) => process_snapshot_view(
             snapshot.view(),
             &mut state,
             lookup,
-            validate_macs,
+            mac_validation,
             collection,
         ),
     }?;
@@ -136,14 +135,13 @@ mod tests {
                 held.clone(),
                 &HashMap::new(),
                 &HashMap::new(),
-                true,
+                crate::appstate::MacValidation::Enabled,
                 "regular",
-                true
             )
             .is_err()
         );
         assert_eq!(held.version, 7);
-        assert!(!held.bootstrapped);
+        assert!(!held.bootstrap.is_complete());
     }
 
     #[test]
@@ -153,7 +151,7 @@ mod tests {
         let mut mutations = Vec::new();
         let mut next = state.clone();
         next.version = 4;
-        next.bootstrapped = true;
+        next.bootstrap = crate::appstate::hash::CollectionBootstrap::Complete;
         let prepared = PreparedPatch {
             patch: wa::SyncdPatch::default(),
             result: PatchProcessingResult {
@@ -167,6 +165,6 @@ mod tests {
         publish_patch(prepared, &mut state, &mut committed, &mut mutations);
         assert_eq!(state.version, 4);
         assert_eq!(committed.version, 4);
-        assert!(committed.bootstrapped);
+        assert!(committed.bootstrap.is_complete());
     }
 }

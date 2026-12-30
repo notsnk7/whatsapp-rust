@@ -67,10 +67,7 @@ async fn handle_with_voip(
     use crate::voip::direct_ingress::AckOwnership;
     use wacore::types::call::CallAction;
 
-    // Keep an offer's liveness visible to `memory_report` and to a racing terminate while the
-    // shared ingress awaits its receipt and identity learning. Only a stanza that parsed and
-    // passed authorization reaches this: a malformed redelivery or a forged terminate with the
-    // same call id must not hide a valid offer that is still in flight.
+    // Only an authorized terminate can retire an offer during identity learning.
     let mut pending_offer = None;
     let pending_offers = &client.pending_call_offers;
     let host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
@@ -102,169 +99,33 @@ async fn handle_with_voip(
     if let Some(call) = ingested.call
         && pending_offer.as_ref().is_none_or(|offer| offer.is_alive())
     {
-        client
-            .core
-            .event_bus
-            .dispatch(Event::IncomingCall(Box::new(call)));
+        let offer = call
+            .is_voice_chat_announcement()
+            .then(|| pending_offers.register_announcement(&call));
+        let event = Event::IncomingCall(Box::new(call));
+        if let Some(offer) = offer {
+            *cancelled |= !offer.dispatch_announcement(&client, event);
+        } else {
+            client.core.event_bus.dispatch(event);
+        }
     }
     for control in ingested.controls {
-        client
-            .core
-            .event_bus
-            .dispatch(Event::IncomingCall(Box::new(control)));
+        let event = Event::IncomingCall(Box::new(control));
+        client.core.event_bus.dispatch(event);
     }
     true
 }
 
-/// Without the call registry only offer receipts, identity learning and offline missed calls
-/// remain.
 #[cfg(not(feature = "voip-control"))]
-async fn handle_signal_only(
-    client: Arc<Client>,
-    nr: &wacore_binary::NodeRef<'_>,
-    cancelled: &mut bool,
-) -> bool {
-    // Typed only when the action the parser dispatches is typed; a trailing typed child after
-    // another action is never applied.
-    let typed_control_type = nr
-        .children()
-        .and_then(|children| {
-            children
-                .iter()
-                .find(|child| CallActionTag::try_from(child.tag.as_ref()).is_ok())
-        })
-        .filter(|child| {
-            matches!(
-                CallActionTag::try_from(child.tag.as_ref()),
-                Ok(CallActionTag::WaitingRoomUpdate)
-                    | Ok(CallActionTag::RaiseHand)
-                    | Ok(CallActionTag::ScreenShare)
-                    | Ok(CallActionTag::GroupUpdate)
-            )
-        })
-        .map(|child| child.tag.as_ref());
-    // WA Web acks every non-receipt call action with `type=<action tag>`
-    // (WAWebHandleVoipCall, ack builder fed `payloadTag`).
-    let typed_control_ack =
-        typed_control_type.and_then(|action_type| build_call_control_ack(nr, action_type));
-    if typed_control_type.is_some() {
-        // These actions require a typed ACK. Never let the router send its generic ACK,
-        // including when parsing fails or the typed send itself fails.
-        *cancelled = true;
-    }
-    match parse_call_stanza(nr) {
-        Ok(Some(call)) => {
-            if let Some(action_type) = typed_control_type {
-                let Some(ack) = typed_control_ack else {
-                    warn!("call: {action_type} stanza has no routable id; leaving it uncommitted");
-                    return true;
-                };
-                if let Err(error) = client.send_node(ack).await {
-                    warn!("call: failed to send typed {action_type} ack: {error}");
-                    return true;
-                }
-            }
-            debug!(
-                "call: received {} for {} from {}",
-                call.action.wire_tag(),
-                call.action.call_id(),
-                call.from.observe()
-            );
-            let is_offer = matches!(call.action, CallAction::Offer { .. });
-            let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-            // An offer is stale when the server marked it `is_call_ended`, or once it waited
-            // 30 s or more in the offline queue (`e`); the `offline` flag alone does not decide
-            // it, so a fresh replay still rings (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer).
-            // offer_notice keeps the offline-flag rule.
-            if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
-                learn_offer_identity(&client, &call).await;
-                // WA Web dedups its stale missed log only by enc fingerprint
-                // (nonempty direct `<enc>` child). Claim the digest synchronously
-                // after learning, with no await before the notice below, so a
-                // delivery cancelled during learning claims nothing.
-                // Enc-less deliveries have no key and always surface, as in
-                // WA Web. No timestamp means no notice and no claim. The router
-                // generic ack is untouched either way.
-                let duplicate = call.timestamp.is_some()
-                    && pending_offers::stale_claim_key(
-                        call.action.call_creator(),
-                        call.action.call_id(),
-                        pending_offers::stale_offer_enc_bytes(nr),
-                        pending_offers::stale_notice_outcome(
-                            call.call_ended,
-                            call.terminate_reason.as_deref(),
-                        ),
-                    )
-                    .is_some_and(|key| !client.pending_call_offers.claim_stale_offer_notice(key));
-                // The call is dead. Don't ack or ring it; surface a non-ringing outcome so a
-                // consumer can't auto-accept it. An ended offer whose terminate_reason says
-                // another device answered or declined is that device's outcome, not a missed
-                // call -- mirroring the voip-control ingress.
-                if !duplicate && let Some(timestamp) = call.timestamp {
-                    let from = call.from.clone();
-                    let call_id = call.action.call_id().to_string();
-                    let event = match elsewhere_outcome(call.terminate_reason.as_deref()) {
-                        Some(outcome) if call.call_ended => Event::CallEndedElsewhere(
-                            CallEndedElsewhere::new(from, call_id, timestamp, outcome),
-                        ),
-                        _ => Event::MissedCall(MissedCall::new(
-                            from,
-                            call_id,
-                            timestamp,
-                            if call.call_ended {
-                                MissedReason::Ended
-                            } else {
-                                MissedReason::Offline
-                            },
-                        )),
-                    };
-                    client.core.event_bus.dispatch(event);
-                }
-                return true;
-            }
-            // Keep the offer's liveness through the receipt and identity-learning awaits. The
-            // guard also removes an offer if its handler is cancelled.
-            let pending_offer =
-                is_offer.then(|| client.pending_call_offers.register(call.action.call_id()));
-            if matches!(call.action, CallAction::Terminate { .. }) {
-                client.pending_call_offers.terminate(call.action.call_id());
-            }
-            if is_offer && let Err(e) = send_offer_ack_receipt(&client, &call).await {
-                warn!("call: failed to send offer ack receipt: {e}");
-            }
-            learn_offer_identity(&client, &call).await;
-            if pending_offer.as_ref().is_none_or(|offer| offer.is_alive()) {
-                client
-                    .core
-                    .event_bus
-                    .dispatch(Event::IncomingCall(Box::new(call)));
-            }
-        }
-        Ok(None) => {
-            if let Some(ack) = typed_control_ack
-                && let Err(error) = client.send_node(ack).await
-            {
-                warn!("call: failed to acknowledge unrecognized typed control: {error}");
-            }
-            debug!("call: ignoring unrecognized action (forward-compat)");
-        }
-        Err(e) => {
-            if let Some(ack) = typed_control_ack
-                && let Err(error) = client.send_node(ack).await
-            {
-                warn!("call: failed to acknowledge malformed typed control: {error}");
-            }
-            warn!("call: failed to parse stanza: {e}");
-        }
-    }
-    true
-}
+mod signal_only;
+#[cfg(not(feature = "voip-control"))]
+use signal_only::handle_signal_only;
 
 #[cfg(all(test, feature = "voip-control"))]
 use crate::voip::call_ingress::validate_group_epoch_key;
 #[cfg(all(test, feature = "voip-control"))]
 use crate::voip::direct_ingress::{is_call_service_sender, routed_call_sender};
-#[cfg(all(test, feature = "voip-control"))]
+#[cfg(all(test, feature = "voip-engine-wacore"))]
 use wacore::messages::MessageUtils;
 #[cfg(all(test, feature = "voip-control"))]
 use wacore::stanza::call::parse_call_stanza;
@@ -1266,7 +1127,7 @@ mod tests {
             Jid::new("GROUP-CALL", Server::Call),
             creator.clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let update = GroupCallUpdate::builder()
             .call_id("GROUP-CALL".to_string())
@@ -1453,7 +1314,7 @@ mod tests {
             Jid::new("GROUP-CALL", Server::Call),
             creator.clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let mut peer = GroupCallParticipant::new(
             participant.clone(),
@@ -1523,7 +1384,7 @@ mod tests {
         assert!(
             registry
                 .snapshot("GROUP-CALL")
-                .is_some_and(|session| session.is_video),
+                .is_some_and(|session| session.is_video()),
             "participant signaling must not tear down the local group video plane"
         );
         assert!(
@@ -1609,7 +1470,7 @@ mod tests {
             Jid::new("GROUP-CALL", Server::Call),
             creator.clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let mut peer = GroupCallParticipant::new(
             participant.to_non_ad(),
@@ -2444,61 +2305,7 @@ mod tests {
     }
 
     #[cfg(feature = "voip-control")]
-    #[tokio::test]
-    async fn video_group_promotion_announces_and_enables_pending_direct_video() {
-        let client = make_sending_client().await;
-        let registry = client.call_registry();
-        let call_id = "PROMOTED-VIDEO";
-        let creator = fake_caller_lid();
-        let generation = registry.insert(wacore::voip_control::CallSession::new_outgoing(
-            call_id,
-            creator.clone(),
-            creator.clone(),
-        ));
-        let (group_tx, _group_rx) = async_channel::bounded(1);
-        assert!(registry.set_group_control_sender(call_id, generation, Some(4), group_tx));
-        let (event_tx, _event_rx) = async_channel::unbounded();
-        let (video_tx, video_rx) = video_control_channel();
-        registry.set_video_channels(call_id, generation, event_tx, video_tx, Box::new(|| {}));
-        let epoch = registry
-            .begin_local_video_request(call_id, generation)
-            .unwrap();
-        let update = GroupCallUpdate::builder()
-            .call_id(call_id.to_string())
-            .call_creator(creator.clone())
-            .transaction_id(1)
-            .media("video".to_string())
-            .connected_limit(32)
-            .joinable(true)
-            .av_upgradable(true)
-            .rekey_requested(false)
-            .participants(Vec::new())
-            .build();
-        let call = IncomingCall::new_for_test(
-            creator,
-            "PROMOTED-VIDEO-STANZA".to_string(),
-            wacore::time::from_secs(1).unwrap(),
-            CallAction::GroupUpdate {
-                update: Box::new(update),
-            },
-        );
-        let sent = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
-        assert!(apply_group_control(&client, &call, generation).await);
-        let node = sent.await.expect("video announcement");
-        let node = node.as_node_ref();
-        assert_eq!(
-            node.attrs().optional_string("to").as_deref(),
-            Some("PROMOTED-VIDEO@call")
-        );
-        let video = node.children().unwrap().first().unwrap();
-        assert_eq!(video.tag, "video");
-        assert_eq!(video.attrs().optional_string("state").as_deref(), Some("1"));
-        assert_eq!(
-            video_rx.try_recv(),
-            Ok(wacore::voip_control::control::VideoControl::Enable)
-        );
-        assert!(!registry.end_local_video_request(call_id, generation, epoch));
-    }
+    mod video_promotion;
 
     async fn make_client() -> Arc<Client> {
         crate::test_utils::create_test_client().await
@@ -2948,11 +2755,11 @@ mod tests {
     async fn the_deferred_orientation_goes_to_the_device_that_answered() {
         let client = make_sending_client().await;
         let (_event_rx, generation) = register_native_opus_call(&client, Vec::new());
-        assert!(
-            client
-                .call_registry()
-                .set_is_video("CALL-ID-0001", generation, true)
-        );
+        assert!(client.call_registry().set_media(
+            "CALL-ID-0001",
+            generation,
+            wacore::types::call::CallMedia::Video,
+        ));
         assert!(
             client
                 .call_registry()
@@ -3224,7 +3031,7 @@ mod tests {
             fake_caller_lid(),
             fake_caller_lid(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let (event_tx, event_rx) = async_channel::unbounded::<CallEvent>();
         let (control_tx, _control_rx) = video_control_channel();
@@ -3435,7 +3242,12 @@ mod tests {
                 registry.video_states("CALL-ID-0001", generation),
                 Some((VideoState::Enabled, VideoState::Enabled))
             );
-            assert!(registry.snapshot("CALL-ID-0001").expect("session").is_video);
+            assert!(
+                registry
+                    .snapshot("CALL-ID-0001")
+                    .expect("session")
+                    .is_video()
+            );
             assert!(
                 std::iter::from_fn(|| control_rx.try_recv().ok())
                     .any(|control| control == VideoControl::Enable)
@@ -3618,7 +3430,12 @@ mod tests {
         assert!(event_rx.try_recv().is_err());
         assert_eq!(control_rx.try_recv(), Ok(VideoControl::Disable));
         assert!(control_rx.try_recv().is_err());
-        assert!(!registry.snapshot("CALL-ID-0001").expect("session").is_video);
+        assert!(
+            !registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video()
+        );
         assert!(global_rx.try_recv().is_err());
         assert!(registry.reserve_call_event("CALL-ID-0001").is_some());
     }
@@ -3696,7 +3513,7 @@ mod tests {
             !registry
                 .snapshot("CALL-ID-0001")
                 .expect("replacement")
-                .is_video
+                .is_video()
         );
         assert_eq!(replacement_teardowns.load(Ordering::SeqCst), 0);
         assert!(global_rx.try_recv().is_err());
@@ -3764,7 +3581,10 @@ mod tests {
             "an accept must enable our plane so the peer's video decodes"
         );
         assert!(
-            registry.snapshot("CALL-ID-0001").expect("session").is_video,
+            registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video(),
             "UpgradeAccept marks the call as video"
         );
         assert!(matches!(
@@ -3798,7 +3618,10 @@ mod tests {
         let mut cancelled = false;
         assert!(CallHandler.handle(client, node, &mut cancelled).await);
         assert!(
-            registry.snapshot("CALL-ID-0001").expect("session").is_video,
+            registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video(),
             "peer Stopped must preserve our enabled video direction"
         );
         let ctls: Vec<VideoControl> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
@@ -3846,7 +3669,10 @@ mod tests {
                 "state {state}: a refused upgrade must run the local video teardown"
             );
             assert!(
-                !registry.snapshot("CALL-ID-0001").expect("session").is_video,
+                !registry
+                    .snapshot("CALL-ID-0001")
+                    .expect("session")
+                    .is_video(),
                 "state {state}: a refused upgrade must clear the video flag"
             );
         }
@@ -3889,7 +3715,12 @@ mod tests {
         );
         assert!(cancelled, "a built typed ack suppresses the generic ack");
         assert_eq!(torn.load(Ordering::SeqCst), 1);
-        assert!(!registry.snapshot("CALL-ID-0001").expect("session").is_video);
+        assert!(
+            !registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video()
+        );
     }
 
     #[cfg(feature = "voip-control")]
@@ -3959,7 +3790,12 @@ mod tests {
                 .await
         );
         assert!(cancelled, "the typed ack must suppress the generic ack");
-        assert!(registry.snapshot("CALL-ID-0001").expect("session").is_video);
+        assert!(
+            registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video()
+        );
         assert!(matches!(
             ev_rx.try_recv(),
             Ok(CallEvent::PeerVideoStateChanged {
@@ -5364,9 +5200,10 @@ mod tests {
         assert_eq!(missed_less, 2, "enc-less deliveries surface every time");
     }
 
-    // Ingress dedup is not delivery insurance. A bounded observer that drops
-    // the first encrypted stale notice gets no replay on redelivery, while a
-    // live observer keeps exactly one. A distinct enc reaches both.
+    // The call ack is gated on mailbox acceptance: a full observer
+    // backpressures the stanza instead of dropping the notice, the ack
+    // leaves only once every observer took it, and ingress dedup still
+    // suppresses the redelivery. A distinct enc reaches both.
     #[tokio::test]
     async fn dropped_stale_notice_is_not_replayed_on_redelivery() {
         use wacore::types::call::{MissedCall, MissedReason};
@@ -5388,8 +5225,6 @@ mod tests {
         let (live_handler, live_rx) = ChannelEventHandler::new();
         client.subscribe(interest, full_handler.clone()).detach();
         client.subscribe(interest, live_handler).detach();
-        // Fill the capacity-one channel with a notice for another call, so the
-        // first encrypted stale notice below is the one dropped.
         full_handler.handle_event(Arc::new(Event::MissedCall(MissedCall::new(
             fake_caller_lid(),
             "C-FILLER".to_string(),
@@ -5425,9 +5260,33 @@ mod tests {
             .enumerate()
         {
             let node = ended(id, enc);
-            client
-                .process_decrypted_node(Arc::try_unwrap(node_to_owned_ref(&node)).unwrap())
+            let owned = Arc::try_unwrap(node_to_owned_ref(&node)).unwrap();
+            if index == 0 {
+                // The full observer backpressures this stanza: the live
+                // observer takes the notice, no ack leaves, and only
+                // draining the filler lets processing complete.
+                let processing = {
+                    let client = client.clone();
+                    tokio::spawn(async move { client.process_decrypted_node(owned).await })
+                };
+                crate::test_utils::poll_until("live observer takes the notice", || {
+                    !live_rx.is_empty()
+                })
                 .await;
+                assert_eq!(full_handler.stats().dropped_full, 0);
+                assert!(
+                    router_decode_frames(&transport).is_empty(),
+                    "no ack before every observer accepted"
+                );
+                let filler = full_rx.try_recv().expect("filler remains queued");
+                assert!(
+                    matches!(&*filler, Event::MissedCall(m) if m.call_id == "C-FILLER"),
+                    "only the filler was queued for the full observer"
+                );
+                processing.await.unwrap();
+            } else {
+                client.process_decrypted_node(owned).await;
+            }
             router_flush(&client).await;
             let frames = router_decode_frames(&transport);
             let fresh = &frames[seen..];
@@ -5439,35 +5298,18 @@ mod tests {
             );
             live_missed += drain_missed(&live_rx, "C-ROUTER-DROP");
             match index {
-                0 => {
-                    assert_eq!(
-                        full_handler.stats().dropped_full,
-                        1,
-                        "the first encrypted stale notice dropped for the full observer"
-                    );
-                    assert_eq!(live_missed, 1);
-                    let filler = full_rx.try_recv().expect("filler remains queued");
-                    assert!(
-                        matches!(&*filler, Event::MissedCall(m) if m.call_id == "C-FILLER"),
-                        "only the filler was queued for the full observer"
-                    );
-                    assert!(full_rx.try_recv().is_err(), "channel drained");
-                }
+                0 => assert_eq!(live_missed, 1),
                 1 => {
                     assert_eq!(
                         live_missed, 1,
                         "redelivery replays nothing to the live observer"
                     );
                     assert_eq!(
-                        full_handler.stats().enqueued,
+                        drain_missed(&full_rx, "C-ROUTER-DROP"),
                         1,
-                        "only the filler was ever enqueued for the full observer"
+                        "the retained first notice reached the full observer once"
                     );
-                    assert_eq!(full_handler.stats().dropped_full, 1);
-                    assert!(
-                        full_rx.try_recv().is_err(),
-                        "redelivery dispatched nothing new to the full observer"
-                    );
+                    assert_eq!(full_handler.stats().dropped_full, 0);
                 }
                 _ => assert_eq!(live_missed, 2, "a distinct enc reaches the live observer"),
             }
@@ -5477,8 +5319,8 @@ mod tests {
             1,
             "a distinct enc reaches the formerly full observer too"
         );
-        assert_eq!(full_handler.stats().enqueued, 2);
-        assert_eq!(full_handler.stats().dropped_full, 1);
+        assert_eq!(full_handler.stats().enqueued, 3);
+        assert_eq!(full_handler.stats().dropped_full, 0);
     }
 
     // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff

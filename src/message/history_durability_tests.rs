@@ -1420,9 +1420,9 @@ async fn durable_history_cancelled_download_keeps_cpu_and_replay_leases() {
     let encrypted =
         wacore::upload::encrypt_media(&compressed, wacore::download::MediaType::History).unwrap();
     notification.direct_path = Some("/synthetic-history".into());
-    notification.media_key = Some(encrypted.media_key.to_vec());
-    notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
-    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    notification.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+    notification.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
     let (client, hook, transport, _) = client_with_http_and_runtime(
         Arc::new(wacore::store::in_memory::InMemoryBackend::new()),
         runtime.clone(),
@@ -1503,6 +1503,11 @@ async fn durable_history_cancelled_download_keeps_cpu_and_replay_leases() {
 
 #[async_trait::async_trait]
 impl wacore::runtime::Runtime for ParkedEncodingRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: wacore::runtime::BoxFuture<'static, ()>,
@@ -1762,7 +1767,8 @@ async fn durable_history_cancelled_blocking_replay_reserves_normal_capacity_unti
             1024 * 1024
         );
         client.offline_sync_completed.store(true, Ordering::Relaxed);
-        let mut startup = Box::pin(client.wait_for_startup_sync(std::time::Duration::from_secs(5)));
+        let mut startup =
+            std::pin::pin!(client.wait_for_startup_sync(std::time::Duration::from_secs(5)));
         assert!(futures::poll!(startup.as_mut()).is_pending());
         let before = hook.notifications.load(Ordering::SeqCst);
         assert_eq!(before, usize::from(parsing));
@@ -2154,9 +2160,9 @@ fn on_demand_external_notification() -> (wa::message::HistorySyncNotification, V
     let encrypted =
         wacore::upload::encrypt_media(&compressed, wacore::download::MediaType::History).unwrap();
     notification.direct_path = Some("/synthetic-history".to_string());
-    notification.media_key = Some(encrypted.media_key.to_vec());
-    notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
-    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    notification.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+    notification.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
     (notification, encrypted.data_to_upload)
 }
 
@@ -2230,7 +2236,7 @@ async fn on_demand_external_duplicate_skips_second_download_but_repeats_receipt(
 
 async fn completed_match_receipt_count_after_permit(shutdown: bool) -> usize {
     let (client, hook, transport) = memory_client().await;
-    let digest = [7u8; 32];
+    let digest = wacore::types::byte_roles::OnDemandHistoryDigest::from_bytes([7u8; 32]);
     client.record_completed_on_demand(digest);
     let match_info = info("ONDEMAND_TERMINAL");
     let mut tracker = client.begin_history_sync_task(0);
@@ -2443,9 +2449,12 @@ async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
     let (client, hook, transport) = client(Arc::new(probe)).await;
     let backend = client.persistence_manager.backend();
     let chat = "15550000002@s.whatsapp.net";
-    let secret = [0x44u8; 32];
-    let notification =
-        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
+    let notification = on_demand_payload_notification(vec![secret_conversation(
+        chat,
+        "SECRET_MSG",
+        secret.as_bytes(),
+    )]);
     let dup_info = info("ONDEMAND_SECRET_FAIL");
 
     assert!(receive(&client, &dup_info, notification.clone()).await);
@@ -2475,7 +2484,7 @@ async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
             .get_msg_secret(chat, chat, "SECRET_MSG")
             .await
             .unwrap(),
-        Some(secret.to_vec()),
+        Some(secret),
         "the identical redelivery must retry the failed write"
     );
     assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
@@ -2512,8 +2521,8 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
     let backend = client.persistence_manager.backend();
     let chat_a = "15550000011@s.whatsapp.net";
     let chat_b = "15550000012@s.whatsapp.net";
-    let secret = [0x55u8; 32];
-    let mut conversation_a = secret_conversation(chat_a, "SECRET_A", &secret);
+    let secret = crate::MessageSecret::from_bytes([0x55u8; 32]);
+    let mut conversation_a = secret_conversation(chat_a, "SECRET_A", secret.as_bytes());
     conversation_a.tc_token = Some(vec![0xa1, 0xa2]);
     conversation_a.tc_token_timestamp = Some(1000);
     let mut conversation_b = secret_conversation(chat_b, "HIST_B", &[0x66u8; 32]);
@@ -2557,7 +2566,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
             .get_msg_secret(chat_a, chat_a, "SECRET_A")
             .await
             .unwrap(),
-        Some(secret.to_vec()),
+        Some(secret),
         "secret seeding still runs after tc failures in the same delivery"
     );
     assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
@@ -2577,7 +2586,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
             .unwrap()
             .unwrap()
             .token,
-        vec![0xa1, 0xa2],
+        wacore::types::byte_roles::TcToken::from_vec(vec![0xa1, 0xa2]),
         "the identical redelivery must retry the failed tc write"
     );
     assert_eq!(
@@ -2587,7 +2596,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
             .unwrap()
             .unwrap()
             .token,
-        vec![0xb1, 0xb2]
+        wacore::types::byte_roles::TcToken::from_vec(vec![0xb1, 0xb2])
     );
     assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
     assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
@@ -2609,9 +2618,12 @@ async fn on_demand_replay_keeps_best_effort_secret_write_result() {
     let (client, hook, _transport) = client(Arc::new(probe)).await;
     let backend = client.persistence_manager.backend();
     let chat = "15550000002@s.whatsapp.net";
-    let secret = [0x44u8; 32];
-    let notification =
-        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
+    let notification = on_demand_payload_notification(vec![secret_conversation(
+        chat,
+        "SECRET_MSG",
+        secret.as_bytes(),
+    )]);
     let dup_info = info("ONDEMAND_REPLAY_BEST_EFFORT");
     assert!(receive(&client, &dup_info, notification.clone()).await);
     history_idle(&client).await;
@@ -2649,6 +2661,6 @@ async fn on_demand_replay_keeps_best_effort_secret_write_result() {
             .get_msg_secret(chat, chat, "SECRET_MSG")
             .await
             .unwrap(),
-        Some(secret.to_vec())
+        Some(secret)
     );
 }

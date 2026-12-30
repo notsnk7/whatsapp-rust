@@ -67,6 +67,11 @@ struct ParkedWorker {
 
 #[async_trait]
 impl Runtime for ParkedWorker {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, _: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
         panic!("unexpected background task");
     }
@@ -180,6 +185,11 @@ fn allocation_failure_is_a_terminal_error() {
     struct ImmediateWorker;
     #[async_trait]
     impl Runtime for ImmediateWorker {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: Pin<Box<dyn Future<Output = ()> + Send>>) -> AbortHandle {
             unreachable!()
         }
@@ -228,9 +238,9 @@ fn allocation_failure_is_a_terminal_error() {
     for declared in [BLOB_BYTES as u64, 16 * 1024] {
         let params = DownloadParams::encrypted(
             "/synthetic-allocation-failure",
-            &encrypted.media_key,
-            &encrypted.file_sha256,
-            &encrypted.file_enc_sha256,
+            encrypted.media_key.as_bytes(),
+            encrypted.file_sha256.as_bytes(),
+            encrypted.file_enc_sha256.as_bytes(),
             declared,
             MediaType::AppState,
         )
@@ -241,7 +251,7 @@ fn allocation_failure_is_a_terminal_error() {
         });
         let downloader =
             MediaDownloader::with_default_hosts(http.clone(), Arc::new(ImmediateWorker));
-        let mut download = Box::pin(downloader.download(&params, DownloadLimits::default()));
+        let mut download = std::pin::pin!(downloader.download(&params, DownloadLimits::default()));
         let mut context = Context::from_waker(futures::task::noop_waker_ref());
         REFUSE_BLOB_ALLOCATION.store(true, Ordering::SeqCst);
         let result = download.as_mut().poll(&mut context);

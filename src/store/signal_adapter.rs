@@ -1,3 +1,4 @@
+use crate::message::WasaReceiveCommit;
 use crate::store::Device;
 use crate::store::persistence_manager::PersistenceManager;
 use crate::store::signal_cache::SignalStoreCache;
@@ -149,7 +150,8 @@ pub struct SessionAdapter(
     SharedDevice,
     // Cloned fanout stores keep the caller's locks until their task stops.
     #[allow(dead_code)] Option<Arc<Vec<async_lock::MutexGuardArc<()>>>>,
-    pub(crate) Option<Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>>,
+    // The one concrete receive commit this SDK installs, held concretely.
+    pub(crate) Option<Arc<WasaReceiveCommit>>,
 );
 #[derive(Clone)]
 pub struct IdentityAdapter(SharedDevice);
@@ -243,7 +245,9 @@ impl SessionStore for SessionAdapter {
     fn receive_plaintext_commit(
         &self,
     ) -> Option<&dyn wacore::libsignal::protocol::ReceivePlaintextCommit> {
-        self.2.as_deref()
+        self.2
+            .as_deref()
+            .map(|commit| commit as &dyn wacore::libsignal::protocol::ReceivePlaintextCommit)
     }
 
     async fn load_session(
@@ -789,7 +793,9 @@ impl wacore::libsignal::protocol::SenderKeyStore for SenderKeyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IdentityKeyBytes;
     use wacore::store::in_memory::InMemoryBackend;
+    use wacore::store::traits::PreKeyUploadState;
 
     const PREKEY_ID: u32 = 7777;
 
@@ -911,7 +917,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetSignedPreKey {
             key_pair,
             id: promoted_id,
-            signature: [0u8; 64],
+            signature: crate::SignedPreKeySignature::from_bytes([0u8; 64]),
             rotation_ms: 0,
         })
         .await;
@@ -1019,7 +1025,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetSignedPreKey {
             key_pair,
             id: promoted_id,
-            signature: [0u8; 64],
+            signature: crate::SignedPreKeySignature::from_bytes([0u8; 64]),
             rotation_ms: 0,
         })
         .await;
@@ -1040,7 +1046,7 @@ mod tests {
     async fn buffer_consumed_prekey_defers_backend_delete_to_flush() {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         backend
-            .store_prekey(PREKEY_ID, b"durable-prekey", false)
+            .store_prekey(PREKEY_ID, b"durable-prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
 
@@ -1076,7 +1082,7 @@ mod tests {
     async fn remove_pre_key_deletes_immediately() {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         backend
-            .store_prekey(PREKEY_ID, b"durable-prekey", false)
+            .store_prekey(PREKEY_ID, b"durable-prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
 
@@ -1117,7 +1123,7 @@ mod tests {
             wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
         );
         backend
-            .put_identity(ordinary.as_str(), previous)
+            .put_identity(ordinary.as_str(), IdentityKeyBytes::from_bytes(previous))
             .await
             .unwrap();
         let pm = test_persistence_manager(Arc::new(probe)).await;
@@ -1138,7 +1144,7 @@ mod tests {
         );
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(previous)
+            Some(IdentityKeyBytes::from_bytes(previous))
         );
 
         fail.store(false, Ordering::Relaxed);
@@ -1151,7 +1157,9 @@ mod tests {
         assert_eq!(new, current);
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(*current.public_key().public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *current.public_key().public_key_bytes()
+            ))
         );
     }
 
@@ -1173,7 +1181,7 @@ mod tests {
             wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
         );
         backend
-            .put_identity(ordinary.as_str(), previous)
+            .put_identity(ordinary.as_str(), IdentityKeyBytes::from_bytes(previous))
             .await
             .unwrap();
         let pm = test_persistence_manager(Arc::new(probe)).await;
@@ -1194,7 +1202,7 @@ mod tests {
         );
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(previous)
+            Some(IdentityKeyBytes::from_bytes(previous))
         );
         assert_eq!(
             cache
@@ -1216,7 +1224,9 @@ mod tests {
         assert_eq!(new, current);
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(*current.public_key().public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *current.public_key().public_key_bytes()
+            ))
         );
     }
 
@@ -1269,7 +1279,7 @@ mod tests {
         let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
         backend
             .backend
-            .put_identity("15550009999.0", [11; 32])
+            .put_identity("15550009999.0", IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         let (entered_tx, entered_rx) = async_channel::unbounded();
@@ -1624,7 +1634,7 @@ mod tests {
             .0
             .device()
             .backend
-            .put_identity(addr.as_str(), [11; 32])
+            .put_identity(addr.as_str(), IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         assert!(

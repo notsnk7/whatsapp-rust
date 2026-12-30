@@ -9,6 +9,7 @@ use futures::FutureExt;
 use futures::future::{Shared, WeakShared};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+pub use wacore::download::MediaKey;
 pub use wacore::media_retry::MediaRetryResult;
 use wacore::media_retry::{
     build_media_retry_receipt, encrypt_media_retry_receipt, parse_media_retry_notification,
@@ -23,7 +24,6 @@ const MEDIA_REUPLOAD_CONCURRENCY: usize = 32;
 
 /// The bounded phase in which a reupload stopped making progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum MediaReuploadPhase {
     /// Sending the receipt and waiting for its correlated ACK share one budget.
     SendAndAck,
@@ -34,7 +34,6 @@ pub enum MediaReuploadPhase {
 /// Failure of a media reupload. Shared operations preserve the original cause
 /// for every subscriber, including transport and parsing failures.
 #[derive(Clone)]
-#[non_exhaustive]
 pub enum MediaReuploadError {
     Client(Arc<ClientError>),
     /// Reupload requires the local account's LID. There is no PN fallback.
@@ -134,7 +133,7 @@ impl From<wacore::store::error::StoreError> for MediaReuploadError {
 #[derive(Clone)]
 pub struct MediaReuploadRequest<'a> {
     pub target: MessageRef<'a>,
-    pub media_key: &'a [u8; 32],
+    pub media_key: &'a MediaKey,
 }
 
 impl std::fmt::Debug for MediaReuploadRequest<'_> {
@@ -152,7 +151,7 @@ struct ReuploadTarget {
     chat: Jid,
     participant: Option<Jid>,
     from_me: bool,
-    media_key: [u8; 32],
+    media_key: MediaKey,
 }
 
 type ReuploadFuture = BoxFuture<'static, Result<MediaRetryResult, MediaReuploadError>>;
@@ -295,7 +294,8 @@ impl<'a> MediaReupload<'a> {
         // Preserve the supplied sender; the Web job omits participant when its
         // message model has no sender (possible for an own-send reference).
         let participant = req.participant.as_ref();
-        let (ciphertext, iv) = encrypt_media_retry_receipt(&req.media_key, req.id.as_str())?;
+        let (ciphertext, iv) =
+            encrypt_media_retry_receipt(req.media_key.as_bytes(), req.id.as_str())?;
         let notification = self.client.wait_for_node(
             NodeFilter::tag(StanzaTag::Notification.as_str())
                 .attr("type", NotificationType::MediaRetry.as_str())
@@ -353,7 +353,10 @@ impl<'a> MediaReupload<'a> {
             .map_err(|_| MediaReuploadError::Cancelled {
                 phase: MediaReuploadPhase::Notification,
             })?;
-        Ok(parse_media_retry_notification(node.get(), &req.media_key)?)
+        Ok(parse_media_retry_notification(
+            node.get(),
+            req.media_key.as_bytes(),
+        )?)
     }
 
     /// Recover a batch, preserving input order and cardinality. Identical inputs

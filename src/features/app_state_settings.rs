@@ -15,7 +15,9 @@ use crate::client::Client;
 use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::schemas;
-use wacore::types::events::{DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate};
+use wacore::types::events::{
+    AppStateSyncOrigin, DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate,
+};
 use waproto::whatsapp as wa;
 
 /// Dispatch inbound syncd setting mutations synced from a linked device,
@@ -31,15 +33,15 @@ use waproto::whatsapp as wa;
 pub(crate) fn dispatch_app_state_setting_mutation_outcome(
     current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     dispatch_app_state_setting_mutation_outcome_with_clock(
         current_disabled,
         wacore::time::now_utc,
         event_bus,
         m,
-        event_full_sync,
+        sync_origin,
     )
 }
 
@@ -47,8 +49,8 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set {
         return AppStateDispatchOutcome::Unclaimed;
@@ -74,8 +76,8 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     if unarchive {
         // Same rule as the link-preview flag below: with the flag absent there
         // is no choice to report, and a default would invent one.
-        return if let Some(val) = &mut m.action_value
-            && let Some(act) = val.unarchive_chats_setting.take()
+        return if let Some(val) = &m.action_value
+            && let Some(act) = val.unarchive_chats_setting.as_option().cloned()
             && let Some(unarchive_chats) = act.unarchive_chats
         {
             event_bus.dispatch(Event::UnarchiveChatsSettingUpdate(
@@ -83,7 +85,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
                     .unarchive_chats(unarchive_chats)
                     .timestamp(time)
                     .action(Box::new(act))
-                    .from_full_sync(event_full_sync)
+                    .sync_origin(sync_origin)
                     .build(),
             ));
             AppStateDispatchOutcome::Event("UnarchiveChatsSettingUpdate")
@@ -94,8 +96,11 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
 
     // WA Web counts a mutation whose `isPreviewsDisabled` is absent as a
     // malformed action value and applies nothing, so there is no flag to report.
-    if let Some(val) = &mut m.action_value
-        && let Some(act) = val.privacy_setting_disable_link_previews_action.take()
+    if let Some(val) = &m.action_value
+        && let Some(act) = val
+            .privacy_setting_disable_link_previews_action
+            .as_option()
+            .cloned()
         && let Some(disabled) = act.is_previews_disabled
     {
         // The precommit hook already persisted before the cursor moved.
@@ -114,7 +119,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
                 .previews_disabled(disabled)
                 .timestamp(time)
                 .action(Box::new(act))
-                .from_full_sync(event_full_sync)
+                .sync_origin(sync_origin)
                 .build(),
         ));
         AppStateDispatchOutcome::Event("DisableLinkPreviewsUpdate")
@@ -145,6 +150,9 @@ impl<'a> AppStateSettings<'a> {
     /// devices. It does not stop this client from attaching a preview it was
     /// explicitly asked to send.
     pub async fn set_link_previews_disabled(&self, disabled: bool) -> Result<(), AppStateError> {
+        // Settle any owed backfill first, so its replay cannot dispatch
+        // the old choice after this write lands.
+        self.client.ensure_link_preview_settings().await;
         debug!("Setting disableLinkPreviews -> {disabled}");
         let at_ms = self.client.runtime.wall_time_millis();
         let value = {
@@ -184,7 +192,18 @@ impl<'a> AppStateSettings<'a> {
     /// read back from its snapshot, because app-state collections resume
     /// from saved versions after a restart without redispatching
     /// unchanged mutations.
+    ///
+    /// For an account that synced `regular` before that record existed,
+    /// the first read starts the one-time backfill replay in the
+    /// background; this call still answers from what is already known,
+    /// and the replayed value is what later reads return. Accounts that
+    /// never read the setting never pay the replay.
     pub fn link_previews_disabled(&self) -> Option<bool> {
+        self.client.trigger_link_preview_settings_backfill();
+        self.link_previews_disabled_snapshot()
+    }
+
+    pub(crate) fn link_previews_disabled_snapshot(&self) -> Option<bool> {
         self.client
             .persistence_manager
             .link_preview_settings_snapshot()
@@ -220,7 +239,16 @@ impl Client {
     /// these two bits are retained, persisted in the settings record, because
     /// retaining the whole flag list would grow every connected client's
     /// heap for a capability advertisement readers only branch on.
+    ///
+    /// Like [`AppStateSettings::link_previews_disabled`], the first read
+    /// on an account that predates the record starts its one-time
+    /// backfill in the background and answers from what is known.
     pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
+        self.trigger_link_preview_settings_backfill();
+        self.primary_link_preview_support_snapshot()
+    }
+
+    pub(crate) fn primary_link_preview_support_snapshot(&self) -> Option<(bool, bool)> {
         self.persistence_manager
             .link_preview_settings_snapshot()
             .and_then(|settings| settings.primary_link_preview_support())
@@ -263,8 +291,8 @@ mod tests {
         let outcome = dispatch_app_state_setting_mutation_outcome(
             current_disabled,
             &bus,
-            &mut m.clone(),
-            false,
+            &m.clone(),
+            AppStateSyncOrigin::Incremental,
         );
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)

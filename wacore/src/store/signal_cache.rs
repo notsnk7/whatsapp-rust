@@ -14,6 +14,9 @@ use crate::libsignal::protocol::{
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::store::traits::SignalStore;
+#[cfg(test)]
+use crate::store::traits::{KyberKeyKind, PreKeyUploadState};
+use crate::types::byte_roles::IdentityKeyBytes;
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -61,7 +64,7 @@ type PreviousAnchors = Vec<(Arc<str>, Option<Arc<[u8]>>)>;
 pub struct BootstrapIdentityWrite {
     pub address: ProtocolAddress,
     pub alias: Option<ProtocolAddress>,
-    pub key: [u8; 32],
+    pub key: IdentityKeyBytes,
     pub epoch: Option<u64>,
 }
 
@@ -1460,17 +1463,19 @@ struct ByteStoreState {
 }
 
 impl ByteStoreState {
-    fn collect_flush_records(&self) -> Result<FlushRecords<[u8; 32], [u8]>, SignalCacheFlushError> {
+    fn collect_flush_records(
+        &self,
+    ) -> Result<FlushRecords<IdentityKeyBytes, [u8]>, SignalCacheFlushError> {
         let mut batch = Vec::with_capacity(self.dirty.len());
         let mut versions = Vec::with_capacity(self.dirty.len());
         for address in &self.dirty {
             if let Some(Some(data)) = self.cache.get(address.as_ref()) {
-                let key: [u8; 32] = data.as_ref().try_into().map_err(|_| {
+                let key = IdentityKeyBytes::from_bytes(data.as_ref().try_into().map_err(|_| {
                     SignalCacheFlushError::InvalidIdentity {
                         address: Arc::clone(address),
                         length: data.len(),
                     }
-                })?;
+                })?);
                 batch.push((address.clone(), key));
                 versions.push((address.clone(), Arc::downgrade(data)));
             }
@@ -1566,7 +1571,7 @@ struct PinnedIdentityWrite {
     identity: IdentityKey,
     publication_address: ProtocolAddress,
     generation: u64,
-    bytes: [u8; 32],
+    bytes: IdentityKeyBytes,
     previous: Option<Arc<[u8]>>,
     change: IdentityChange,
 }
@@ -2561,8 +2566,8 @@ impl SignalStoreCache {
             })?;
         let change = Self::identity_change(previous.as_deref(), identity)?;
         let key = address.as_str();
-        let bytes = *identity.public_key().public_key_bytes();
-        if previous.as_deref() == Some(bytes.as_slice())
+        let bytes = IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes());
+        if previous.as_deref() == Some(bytes.as_bytes().as_slice())
             && !self.identities.lock().await.dirty.contains(key)
         {
             return Ok(change);
@@ -2681,7 +2686,7 @@ impl SignalStoreCache {
                     .map_err(|error| {
                         SignalProtocolError::BackendError("load account anchor", Box::new(error))
                     })?;
-                if stored.as_ref().map(|v| v.as_slice()) != previous.as_deref() {
+                if stored.as_ref().map(|v| v.as_bytes().as_slice()) != previous.as_deref() {
                     false
                 } else {
                     // Storage still holds the captured previous anchor, so
@@ -2749,12 +2754,12 @@ impl SignalStoreCache {
             && match state.cache.get(key) {
                 Some(current) => {
                     current.as_deref() == previous.as_deref()
-                        || current.as_deref() == Some(bytes.as_slice())
+                        || current.as_deref() == Some(bytes.as_bytes().as_slice())
                 }
                 None => false,
             };
         if still_pinned {
-            state.put_dedup(key, &bytes);
+            state.put_dedup(key, bytes.as_bytes());
             state.dirty.remove(key);
             state.deleted.remove(key);
             state.evict_if_needed(self.max_entries);
@@ -2813,7 +2818,10 @@ impl SignalStoreCache {
             let previous = previous.map_err(|error| {
                 SignalProtocolError::BackendError("backend get_identity", Box::new(error))
             })?;
-            state.cache.insert(Arc::from(key), previous.map(Arc::from));
+            state.cache.insert(
+                Arc::from(key),
+                previous.map(|key| Arc::from(key.as_bytes().as_slice())),
+            );
             return self.save_identity_locked(&mut state, address, identity);
         }
         // Bound retries under repeated removals, as on the cold read path.
@@ -2822,7 +2830,10 @@ impl SignalStoreCache {
             let previous = backend.load_identity(key).await.map_err(|error| {
                 SignalProtocolError::BackendError("backend get_identity", Box::new(error))
             })?;
-            state.cache.insert(Arc::from(key), previous.map(Arc::from));
+            state.cache.insert(
+                Arc::from(key),
+                previous.map(|key| Arc::from(key.as_bytes().as_slice())),
+            );
         }
         self.save_identity_locked(&mut state, address, identity)
     }
@@ -2858,7 +2869,9 @@ impl SignalStoreCache {
             if state.cache.get(key.as_ref()).is_some() || state.cache.removed_since(&key, since) {
                 continue;
             }
-            let value = found.remove(key.as_ref()).map(Arc::from);
+            let value = found
+                .remove(key.as_ref())
+                .map(|key| Arc::from(key.as_bytes().as_slice()));
             state.cache.insert(key, value);
         }
         state.evict_if_needed(self.max_entries);
@@ -2886,7 +2899,7 @@ impl SignalStoreCache {
             };
             // Backend I/O outside the lock.
             let data = backend.load_identity(key).await?;
-            let arc_data = data.map(Arc::from);
+            let arc_data = data.map(|key| Arc::from(key.as_bytes().as_slice()));
             let mut state = self.identities.lock().await;
             // Re-check: another task may have populated the cache while we awaited.
             if let Some(cached) = state.cache.get(key) {
@@ -2907,7 +2920,10 @@ impl SignalStoreCache {
         if let Some(cached) = state.cache.get(key) {
             return Ok(cached.clone());
         }
-        let arc_data = backend.load_identity(key).await?.map(Arc::from);
+        let arc_data = backend
+            .load_identity(key)
+            .await?
+            .map(|key| Arc::from(key.as_bytes().as_slice()));
         state.cache.insert(Arc::from(key), arc_data.clone());
         state.evict_if_needed(self.max_entries);
         Ok(arc_data)
@@ -2920,7 +2936,7 @@ impl SignalStoreCache {
     pub async fn persist_identity_if_absent_or_equal(
         &self,
         address: &ProtocolAddress,
-        data: &[u8],
+        data: IdentityKeyBytes,
         backend: &dyn SignalStore,
     ) -> Result<bool, IdentityPersistenceError> {
         self.persist_identity_and_alias_if_absent_or_equal(address, None, data, backend)
@@ -2934,7 +2950,7 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         alias: Option<&ProtocolAddress>,
-        data: &[u8],
+        data: IdentityKeyBytes,
         backend: &dyn SignalStore,
     ) -> Result<bool, IdentityPersistenceError> {
         self.persist_identity_and_alias_in_epoch(
@@ -2952,7 +2968,7 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         alias: Option<&ProtocolAddress>,
-        data: &[u8],
+        data: IdentityKeyBytes,
         backend: &dyn SignalStore,
         epoch: Option<u64>,
     ) -> Result<bool, IdentityPersistenceError> {
@@ -2978,14 +2994,12 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         alias: Option<&ProtocolAddress>,
-        data: &[u8],
+        data: IdentityKeyBytes,
         backend: &dyn SignalStore,
         epoch: Option<u64>,
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<bool, IdentityPersistenceError> {
-        let key: [u8; 32] = data
-            .try_into()
-            .map_err(|_| IdentityPersistenceError::InvalidBootstrapIdentity)?;
+        let key = data;
         // Serialize with full flushes so an older snapshot cannot overwrite
         // this write. Persist only this identity: session ratchets may belong
         // to an offline batch whose plaintext is not durable yet.
@@ -2999,12 +3013,14 @@ impl SignalStoreCache {
                 None => backend
                     .load_identity(address.as_str())
                     .await?
-                    .map(Arc::from),
+                    .map(|key| Arc::from(key.as_bytes().as_slice())),
             };
             if previous.as_deref().is_some_and(|known| known.len() != 32) {
                 return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
             }
-            matches &= previous.as_deref().is_none_or(|known| known == data);
+            matches &= previous
+                .as_deref()
+                .is_none_or(|known| known == data.as_bytes() as &[u8]);
             // Preserve the observed absence/equality for change classification.
             // An uncached first write must not retire another request's epoch.
             observed.push((Arc::from(address.as_str()), previous));
@@ -3030,8 +3046,8 @@ impl SignalStoreCache {
         // waiter need not stop a host's write; keep this entry dirty on error
         // or cancellation so another bootstrap cannot authorize a different key
         // and a later flush can retry persistence. Dirty entries are not evicted.
-        let _change = self.identity_write_change(&state, address, data);
-        state.put_dedup(address.as_str(), data);
+        let _change = self.identity_write_change(&state, address, data.as_bytes());
+        state.put_dedup(address.as_str(), data.as_bytes());
         // A storage error can follow a commit. Retirement must run on either
         // outcome before an authenticated but revoked anchor can be retried.
         let write_result = backend.put_identity(address.as_str(), key).await;
@@ -3121,7 +3137,7 @@ impl SignalStoreCache {
                         if let Some((_, slot)) =
                             previous.iter_mut().find(|(known, _)| *known == address)
                         {
-                            *slot = Some(Arc::from(key.as_slice()));
+                            *slot = Some(Arc::from(key.as_bytes().as_slice()));
                         }
                     }
                 }
@@ -3131,7 +3147,7 @@ impl SignalStoreCache {
                         if let Some((_, slot)) =
                             previous.iter_mut().find(|(known, _)| known == address)
                         {
-                            *slot = loaded.map(|key| Arc::from(key.as_slice()));
+                            *slot = loaded.map(|key| Arc::from(key.as_bytes().as_slice()));
                         }
                     }
                 }
@@ -3151,7 +3167,7 @@ impl SignalStoreCache {
         // One anchor per address per batch, aliases included: a second
         // entry claiming an address with a different key would make the
         // batch's last row win over the first entry's verdict.
-        let mut claimed: Vec<(&str, [u8; 32])> = Vec::new();
+        let mut claimed: Vec<(&str, IdentityKeyBytes)> = Vec::new();
         for (index, write) in writes.iter().enumerate() {
             if write.addresses().any(|address| {
                 claimed
@@ -3168,7 +3184,11 @@ impl SignalStoreCache {
                 previous
                     .iter()
                     .find(|(known, _)| known.as_ref() == address.as_str())
-                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key))
+                    .is_some_and(|(_, known)| {
+                        known
+                            .as_deref()
+                            .is_none_or(|key| key == write.key.as_bytes())
+                    })
             });
             if matches && write.epoch_unchanged(&self.identity_continuity) {
                 for address in write.addresses() {
@@ -3206,9 +3226,9 @@ impl SignalStoreCache {
             }
             for &index in &live {
                 let write = &writes[index];
-                state.put_dedup(write.address.as_str(), &write.key);
+                state.put_dedup(write.address.as_str(), write.key.as_bytes());
             }
-            let rows: Vec<(Arc<str>, [u8; 32])> = live
+            let rows: Vec<(Arc<str>, IdentityKeyBytes)> = live
                 .iter()
                 .map(|&index| {
                     let write = &writes[index];
@@ -3282,8 +3302,8 @@ impl SignalStoreCache {
     /// This writes no unrelated session ratchets.
     pub async fn persist_identities_if_equal(
         self: &Arc<Self>,
-        identities: &[(ProtocolAddress, Option<[u8; 32]>)],
-        data: &[u8; 32],
+        identities: &[(ProtocolAddress, Option<IdentityKeyBytes>)],
+        data: IdentityKeyBytes,
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
     ) -> Result<bool, IdentityPersistenceError> {
@@ -3294,8 +3314,8 @@ impl SignalStoreCache {
     /// Carry authentication's pre-request epoch through the owned storage ACK.
     pub async fn persist_identities_if_equal_in_epoch(
         self: &Arc<Self>,
-        identities: &[(ProtocolAddress, Option<[u8; 32]>)],
-        data: &[u8; 32],
+        identities: &[(ProtocolAddress, Option<IdentityKeyBytes>)],
+        data: IdentityKeyBytes,
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
         epoch: Option<u64>,
@@ -3306,21 +3326,20 @@ impl SignalStoreCache {
 
     async fn persist_identities_if_equal_owned(
         self: &Arc<Self>,
-        identities: &[(ProtocolAddress, Option<[u8; 32]>)],
-        data: &[u8; 32],
+        identities: &[(ProtocolAddress, Option<IdentityKeyBytes>)],
+        data: IdentityKeyBytes,
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
         authentication_epoch: Option<Option<u64>>,
     ) -> Result<bool, IdentityPersistenceError> {
         let cache = Arc::clone(self);
         let identities = identities.to_vec();
-        let data = *data;
         let (send, receive) = futures::channel::oneshot::channel();
         runtime.spawn_detached(Box::pin(async move {
             let result = cache
                 .persist_identities_if_equal_inner(
                     &identities,
-                    &data,
+                    data,
                     backend.as_ref(),
                     authentication_epoch,
                 )
@@ -3335,8 +3354,8 @@ impl SignalStoreCache {
     /// Serialize the complete alias write while retaining old anchors on errors.
     async fn persist_identities_if_equal_inner(
         &self,
-        identities: &[(ProtocolAddress, Option<[u8; 32]>)],
-        data: &[u8; 32],
+        identities: &[(ProtocolAddress, Option<IdentityKeyBytes>)],
+        data: IdentityKeyBytes,
         backend: &dyn SignalStore,
         authentication_epoch: Option<Option<u64>>,
     ) -> Result<bool, IdentityPersistenceError> {
@@ -3363,9 +3382,10 @@ impl SignalStoreCache {
                 for (address, _) in identities {
                     if state.cache.get(address.as_str()).is_none() {
                         let previous = backend.load_identity(address.as_str()).await?;
-                        state
-                            .cache
-                            .insert(Arc::from(address.as_str()), previous.map(Arc::from));
+                        state.cache.insert(
+                            Arc::from(address.as_str()),
+                            previous.map(|key| Arc::from(key.as_bytes().as_slice())),
+                        );
                     }
                 }
                 break (flush, state);
@@ -3375,7 +3395,7 @@ impl SignalStoreCache {
         let matches_expected = |state: &ByteStoreState| {
             identities.iter().all(|(address, expected)| {
                 state.cache.get(address.as_str()).is_some_and(|previous| {
-                    previous.as_deref() == expected.as_ref().map(|key| key.as_slice())
+                    previous.as_deref() == expected.as_ref().map(|key| key.as_bytes() as &[u8])
                 })
             })
         };
@@ -3394,7 +3414,7 @@ impl SignalStoreCache {
         let changed_primary: Vec<_> = identities
             .iter()
             .filter(|(address, previous)| {
-                previous.is_some_and(|old| old != *data) && !is_companion_identity_address(address)
+                previous.is_some_and(|old| old != data) && !is_companion_identity_address(address)
             })
             .map(|(address, _)| user_of_protocol_address(address.name()))
             .collect();
@@ -3407,7 +3427,7 @@ impl SignalStoreCache {
         let _companion_changes: Vec<_> = identities
             .iter()
             .filter(|(address, previous)| {
-                previous.is_some_and(|old| old != *data) && is_companion_identity_address(address)
+                previous.is_some_and(|old| old != data) && is_companion_identity_address(address)
             })
             .map(|(address, _)| self.identity_address_change(address))
             .collect();
@@ -3416,7 +3436,7 @@ impl SignalStoreCache {
         // an unchanged key. A later flush may restore these old anchors safely.
         for (address, previous) in identities {
             if let Some(previous) = previous {
-                state.put(address.as_str(), previous);
+                state.put(address.as_str(), previous.as_bytes());
             } else {
                 state.delete(address.as_str());
             }
@@ -3433,7 +3453,7 @@ impl SignalStoreCache {
         drop(state);
         let mut write_result = Ok(());
         for (address, _) in identities {
-            if let Err(error) = backend.put_identity(address.as_str(), *data).await {
+            if let Err(error) = backend.put_identity(address.as_str(), data).await {
                 write_result = Err(error);
                 break;
             }
@@ -3484,7 +3504,7 @@ impl SignalStoreCache {
         }
         write_result?;
         for (address, _) in identities {
-            state.put_dedup(address.as_str(), data);
+            state.put_dedup(address.as_str(), data.as_bytes());
             state.dirty.remove(address.as_str());
             state.deleted.remove(address.as_str());
         }
@@ -3544,7 +3564,7 @@ impl SignalStoreCache {
         &self,
         from: &ProtocolAddress,
         to: &ProtocolAddress,
-        expected: &[u8; 32],
+        expected: &IdentityKeyBytes,
     ) -> bool {
         matches!(
             self.move_identity_to_known_alias_guarded(from, to, expected, || Some(()))
@@ -3563,7 +3583,7 @@ impl SignalStoreCache {
         &self,
         from: &ProtocolAddress,
         to: &ProtocolAddress,
-        expected: &[u8; 32],
+        expected: &IdentityKeyBytes,
         admit: impl FnOnce() -> Option<G>,
     ) -> GuardedIdentityMove {
         let mut state = self.identities.lock().await;
@@ -3572,13 +3592,13 @@ impl SignalStoreCache {
         };
         if from == to
             || state.cache.get(from.as_str()).and_then(Option::as_deref)
-                != Some(expected.as_slice())
+                != Some(expected.as_bytes().as_slice())
             || state.cache.get(to.as_str()).is_none()
             || state
                 .cache
                 .get(to.as_str())
                 .and_then(Option::as_deref)
-                .is_some_and(|key| key != expected)
+                .is_some_and(|key| key != expected.as_bytes())
         {
             return GuardedIdentityMove::ProofFailed;
         }
@@ -3586,7 +3606,7 @@ impl SignalStoreCache {
             user_of_protocol_address(from.name()),
             user_of_protocol_address(to.name()),
         ]);
-        state.put_dedup(to.as_str(), expected);
+        state.put_dedup(to.as_str(), expected.as_bytes());
         state.delete(from.as_str());
         state.evict_if_needed(self.max_entries);
         drop(admission);
@@ -4646,7 +4666,7 @@ mod sender_key_lock_tests {
         started: async_lock::Barrier,
         release: async_lock::Barrier,
         batch_rows: Vec<(Arc<str>, Bytes)>,
-        identity_rows: Vec<(Arc<str>, [u8; 32])>,
+        identity_rows: Vec<(Arc<str>, IdentityKeyBytes)>,
     }
 
     impl BlockingSessionLookup {
@@ -4662,18 +4682,18 @@ mod sender_key_lock_tests {
 
     #[async_trait::async_trait]
     impl SignalStore for BlockingSessionLookup {
-        async fn put_identity(&self, _: &str, _: [u8; 32]) -> StoreResult<()> {
+        async fn put_identity(&self, _: &str, _: IdentityKeyBytes) -> StoreResult<()> {
             unreachable!()
         }
 
-        async fn load_identity(&self, _: &str) -> StoreResult<Option<[u8; 32]>> {
+        async fn load_identity(&self, _: &str) -> StoreResult<Option<IdentityKeyBytes>> {
             unreachable!()
         }
 
         async fn load_identities_batch(
             &self,
             _: &[Arc<str>],
-        ) -> StoreResult<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        ) -> StoreResult<Option<Vec<(Arc<str>, IdentityKeyBytes)>>> {
             self.started.wait().await;
             self.release.wait().await;
             Ok(Some(self.identity_rows.clone()))
@@ -4707,7 +4727,7 @@ mod sender_key_lock_tests {
             unreachable!()
         }
 
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(&self, _: u32, _: &[u8], _: PreKeyUploadState) -> StoreResult<()> {
             unreachable!()
         }
 
@@ -4818,10 +4838,10 @@ mod sender_key_lock_tests {
             Ok(sampled)
         }
 
-        async fn put_identity(&self, _: &str, _: [u8; 32]) -> StoreResult<()> {
+        async fn put_identity(&self, _: &str, _: IdentityKeyBytes) -> StoreResult<()> {
             unreachable!()
         }
-        async fn load_identity(&self, _: &str) -> StoreResult<Option<[u8; 32]>> {
+        async fn load_identity(&self, _: &str) -> StoreResult<Option<IdentityKeyBytes>> {
             unreachable!()
         }
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
@@ -4836,7 +4856,7 @@ mod sender_key_lock_tests {
         async fn delete_session(&self, _: &str) -> StoreResult<()> {
             unreachable!()
         }
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(&self, _: u32, _: &[u8], _: PreKeyUploadState) -> StoreResult<()> {
             unreachable!()
         }
         async fn load_prekey(&self, _: u32) -> StoreResult<Option<Bytes>> {
@@ -5588,7 +5608,10 @@ mod sender_key_lock_tests {
         let evicted_addr =
             ProtocolAddress::new(&format!("{evicted_user}@s.whatsapp.net"), 0.into());
         backend
-            .put_identity(evicted_addr.as_str(), [9u8; 32])
+            .put_identity(
+                evicted_addr.as_str(),
+                IdentityKeyBytes::from_bytes([9u8; 32]),
+            )
             .await
             .unwrap();
         cache.has_session(&evicted_addr, &backend).await.unwrap();
@@ -6295,8 +6318,14 @@ mod sender_key_lock_tests {
         let addresses = [first.clone(), second.clone(), missing.clone()];
         let mut backend = BlockingSessionLookup::new();
         backend.identity_rows = vec![
-            (Arc::from(first.as_str()), [1; 32]),
-            (Arc::from(second.as_str()), [2; 32]),
+            (
+                Arc::from(first.as_str()),
+                IdentityKeyBytes::from_bytes([1; 32]),
+            ),
+            (
+                Arc::from(second.as_str()),
+                IdentityKeyBytes::from_bytes([2; 32]),
+            ),
         ];
         let (result, ()) = tokio::join!(cache.prefetch_identities(&addresses, &backend), async {
             backend.started.wait().await;
@@ -6429,7 +6458,7 @@ mod durable_identity_tests {
         async fn put_identity(
             &self,
             address: &str,
-            key: [u8; 32],
+            key: IdentityKeyBytes,
         ) -> crate::store::error::Result<()> {
             if self.gate_next_write.swap(false, Ordering::SeqCst) {
                 self.entered.send(()).await.unwrap();
@@ -6446,7 +6475,7 @@ mod durable_identity_tests {
         async fn load_identity(
             &self,
             address: &str,
-        ) -> crate::store::error::Result<Option<[u8; 32]>> {
+        ) -> crate::store::error::Result<Option<IdentityKeyBytes>> {
             self.inner.load_identity(address).await
         }
         async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {
@@ -6472,7 +6501,7 @@ mod durable_identity_tests {
             &self,
             id: u32,
             record: &[u8],
-            uploaded: bool,
+            uploaded: PreKeyUploadState,
         ) -> crate::store::error::Result<()> {
             self.inner.store_prekey(id, record, uploaded).await
         }
@@ -6557,7 +6586,7 @@ mod durable_identity_tests {
         let inner = InMemoryBackend::new();
         let address = ProtocolAddress::new("100000000000007@lid", 0.into());
         inner
-            .put_identity(address.as_str(), [11; 32])
+            .put_identity(address.as_str(), IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         let (entered_tx, entered_rx) = async_channel::bounded(1);
@@ -6601,7 +6630,7 @@ mod durable_identity_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([11; 32])
+            Some(IdentityKeyBytes::from_bytes([11; 32]))
         );
     }
 
@@ -6626,7 +6655,7 @@ mod durable_identity_tests {
         // The write committed despite the error.
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         cache.clear_after_flush().await;
         assert_eq!(
@@ -6653,7 +6682,7 @@ mod durable_identity_tests {
         assert_eq!(change.keys(), Some((identity_key(11), identity_key(22))));
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
     }
 
@@ -6695,7 +6724,7 @@ mod durable_identity_tests {
         cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
     }
 
@@ -6751,7 +6780,7 @@ mod durable_identity_tests {
         assert_eq!(change.keys(), Some((identity_key(22), identity_key(33))));
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
     }
 
@@ -6776,7 +6805,7 @@ mod durable_identity_tests {
         assert!(result.is_err());
         assert_eq!(
             backend.load_identity(absent.as_str()).await.unwrap(),
-            Some([22; 32]),
+            Some(IdentityKeyBytes::from_bytes([22; 32])),
             "the failing write committed before reporting the error"
         );
 
@@ -6809,7 +6838,7 @@ mod durable_identity_tests {
         assert_eq!(change, IdentityChange::NewOrUnchanged);
         assert_eq!(
             backend.load_identity(absent.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         let _ = address;
     }
@@ -6835,7 +6864,7 @@ mod durable_identity_tests {
             .unwrap();
         assert_eq!(
             backend.load_identity(absent.as_str()).await.unwrap(),
-            Some([22; 32]),
+            Some(IdentityKeyBytes::from_bytes([22; 32])),
             "the write itself commits before the flush rolls it back"
         );
         cache.flush(&*backend).await.unwrap();
@@ -6862,7 +6891,7 @@ mod durable_identity_tests {
         cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
 
         let tracker = cache.pq_identity_changes();
@@ -6875,7 +6904,9 @@ mod durable_identity_tests {
                     identity: identity_key(22),
                     publication_address: address.clone(),
                     generation,
-                    bytes: *identity_key(22).public_key().public_key_bytes(),
+                    bytes: IdentityKeyBytes::from_bytes(
+                        *identity_key(22).public_key().public_key_bytes(),
+                    ),
                     previous: Some(Arc::from([11u8; 32].as_slice())),
                     change: IdentityChange::ReplacedExistingWithKeys {
                         previous: identity_key(11),
@@ -6890,7 +6921,7 @@ mod durable_identity_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32]),
+            Some(IdentityKeyBytes::from_bytes([33; 32])),
             "storage keeps the newer anchor"
         );
         assert_eq!(
@@ -6912,7 +6943,7 @@ mod durable_identity_tests {
         let cache = Arc::new(SignalStoreCache::with_max_entries(0));
         let address = ProtocolAddress::new("100000000000014@lid", 0.into());
         backend
-            .put_identity(address.as_str(), [11; 32])
+            .put_identity(address.as_str(), IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         cache
@@ -6947,7 +6978,9 @@ mod durable_identity_tests {
                     identity: identity_key(22),
                     publication_address: address.clone(),
                     generation,
-                    bytes: *identity_key(22).public_key().public_key_bytes(),
+                    bytes: IdentityKeyBytes::from_bytes(
+                        *identity_key(22).public_key().public_key_bytes(),
+                    ),
                     previous: Some(Arc::from([11u8; 32].as_slice())),
                     change: IdentityChange::ReplacedExistingWithKeys {
                         previous: identity_key(11),
@@ -6959,7 +6992,7 @@ mod durable_identity_tests {
         result.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         {
             let state = cache.identities.lock().await;
@@ -7047,7 +7080,7 @@ mod durable_identity_tests {
         cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         let tracker = cache.pq_identity_changes();
         assert_eq!(
@@ -7142,7 +7175,7 @@ mod durable_identity_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
 
         // The timed-out clear left its discard pending. The next checkout
@@ -7199,7 +7232,7 @@ mod durable_identity_tests {
         clear.await;
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         let tracker = cache.pq_identity_changes();
         let current = tracker.generation();
@@ -7225,8 +7258,8 @@ mod durable_identity_tests {
             .store_kyber_prekeys(&[KyberPreKeyRow {
                 id: 7,
                 record: bytes::Bytes::from_static(b"kyber-row"),
-                last_resort: false,
-                uploaded: true,
+                kind: KyberKeyKind::OneTime,
+                upload_state: PreKeyUploadState::Uploaded,
                 created_at_ms: 1,
             }])
             .await
@@ -7271,8 +7304,8 @@ mod durable_identity_tests {
             .store_kyber_prekeys(&[KyberPreKeyRow {
                 id: 7,
                 record: bytes::Bytes::from_static(b"kyber-row"),
-                last_resort: false,
-                uploaded: true,
+                kind: KyberKeyKind::OneTime,
+                upload_state: PreKeyUploadState::Uploaded,
                 created_at_ms: 1,
             }])
             .await
@@ -7318,7 +7351,10 @@ mod durable_identity_tests {
 mod consumed_prekey_atomicity_tests {
     use super::*;
     use crate::store::in_memory::InMemoryBackend;
+    #[cfg(test)]
+    use crate::store::traits::PreKeyUploadState;
     use crate::store::traits::SignalStore;
+    use crate::types::byte_roles::IdentityKeyBytes;
 
     const PREKEY_ID: u32 = 4242;
 
@@ -7401,7 +7437,7 @@ mod consumed_prekey_atomicity_tests {
     /// pkmsg promotes a session for.
     async fn seed(backend: &InMemoryBackend) -> ProtocolAddress {
         backend
-            .store_prekey(PREKEY_ID, b"durable-prekey", false)
+            .store_prekey(PREKEY_ID, b"durable-prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
         ProtocolAddress::new("bob", 1.into())
@@ -7506,8 +7542,14 @@ mod consumed_prekey_atomicity_tests {
 
         let backend = InMemoryBackend::new();
         let cache = SignalStoreCache::new();
-        backend.store_prekey(PREKEY_A, b"a", false).await.unwrap();
-        backend.store_prekey(PREKEY_B, b"b", false).await.unwrap();
+        backend
+            .store_prekey(PREKEY_A, b"a", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
+        backend
+            .store_prekey(PREKEY_B, b"b", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
 
         let addr_a = ProtocolAddress::new("alice", 1.into());
         let addr_b = ProtocolAddress::new("bob", 1.into());
@@ -7726,14 +7768,14 @@ mod consumed_prekey_atomicity_tests {
             async fn put_identity(
                 &self,
                 address: &str,
-                key: [u8; 32],
+                key: IdentityKeyBytes,
             ) -> crate::store::error::Result<()> {
                 self.0.put_identity(address, key).await
             }
             async fn load_identity(
                 &self,
                 address: &str,
-            ) -> crate::store::error::Result<Option<[u8; 32]>> {
+            ) -> crate::store::error::Result<Option<IdentityKeyBytes>> {
                 self.0.load_identity(address).await
             }
             async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {
@@ -7759,7 +7801,7 @@ mod consumed_prekey_atomicity_tests {
                 &self,
                 id: u32,
                 record: &[u8],
-                uploaded: bool,
+                uploaded: PreKeyUploadState,
             ) -> crate::store::error::Result<()> {
                 self.0.store_prekey(id, record, uploaded).await
             }
@@ -7898,14 +7940,14 @@ mod consumed_prekey_atomicity_tests {
             async fn put_identity(
                 &self,
                 address: &str,
-                key: [u8; 32],
+                key: IdentityKeyBytes,
             ) -> crate::store::error::Result<()> {
                 self.inner.put_identity(address, key).await
             }
             async fn load_identity(
                 &self,
                 address: &str,
-            ) -> crate::store::error::Result<Option<[u8; 32]>> {
+            ) -> crate::store::error::Result<Option<IdentityKeyBytes>> {
                 self.inner.load_identity(address).await
             }
             async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {
@@ -7931,7 +7973,7 @@ mod consumed_prekey_atomicity_tests {
                 &self,
                 id: u32,
                 record: &[u8],
-                uploaded: bool,
+                uploaded: PreKeyUploadState,
             ) -> crate::store::error::Result<()> {
                 self.inner.store_prekey(id, record, uploaded).await
             }
@@ -7985,11 +8027,11 @@ mod consumed_prekey_atomicity_tests {
 
         let inner = InMemoryBackend::new();
         inner
-            .store_prekey(PREKEY_A, b"prekey-a", false)
+            .store_prekey(PREKEY_A, b"prekey-a", PreKeyUploadState::Pending)
             .await
             .unwrap();
         inner
-            .store_prekey(PREKEY_B, b"prekey-b", false)
+            .store_prekey(PREKEY_B, b"prekey-b", PreKeyUploadState::Pending)
             .await
             .unwrap();
 
@@ -8358,12 +8400,15 @@ mod lease_reload_tests {
         let row = KyberPreKeyRow {
             id: 7,
             record: bytes::Bytes::from_static(b"kyber"),
-            last_resort: false,
-            uploaded: true,
+            kind: KyberKeyKind::OneTime,
+            upload_state: PreKeyUploadState::Uploaded,
             created_at_ms: 1,
         };
         backend.store_kyber_prekeys(&[row]).await.unwrap();
-        backend.store_prekey(7, b"classic", true).await.unwrap();
+        backend
+            .store_prekey(7, b"classic", PreKeyUploadState::Uploaded)
+            .await
+            .unwrap();
         let address = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
         let (previous, checkout) = cache.checkout_session(&address, &backend).await.unwrap();
         assert!(previous.is_none());
@@ -8409,7 +8454,10 @@ mod lease_reload_tests {
         let cache = SignalStoreCache::new();
         let id = (1 << 31) | 7;
         let address = ProtocolAddress::new("100000000000007@lid", 1.into());
-        backend.store_prekey(id, b"classic", true).await.unwrap();
+        backend
+            .store_prekey(id, b"classic", PreKeyUploadState::Uploaded)
+            .await
+            .unwrap();
         cache.put_session(&address, leased_session()).await;
         cache.remove_prekey(id, address.as_str()).await;
         cache.flush(&backend).await.expect("flush");
@@ -8915,7 +8963,10 @@ mod pre_wire_gate_tests {
         let backend = InMemoryBackend::new();
         let cache = SignalStoreCache::new();
         let address = addr("19995551032");
-        backend.store_prekey(9202, b"key", false).await.unwrap();
+        backend
+            .store_prekey(9202, b"key", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         cache.put_session(&address, leased_record()).await;
         cache.remove_prekey(9202, address.as_str()).await;
         let taken = cache
@@ -9002,7 +9053,7 @@ mod pre_wire_gate_tests {
         async fn put_identity(
             &self,
             address: &str,
-            key: [u8; 32],
+            key: IdentityKeyBytes,
         ) -> crate::store::error::Result<()> {
             self.inner.put_identity(address, key).await
         }
@@ -9010,7 +9061,7 @@ mod pre_wire_gate_tests {
         async fn load_identity(
             &self,
             address: &str,
-        ) -> crate::store::error::Result<Option<[u8; 32]>> {
+        ) -> crate::store::error::Result<Option<IdentityKeyBytes>> {
             self.inner.load_identity(address).await
         }
 
@@ -9042,7 +9093,7 @@ mod pre_wire_gate_tests {
             &self,
             id: u32,
             record: &[u8],
-            uploaded: bool,
+            uploaded: PreKeyUploadState,
         ) -> crate::store::error::Result<()> {
             self.inner.store_prekey(id, record, uploaded).await
         }
@@ -9448,7 +9499,7 @@ mod pre_wire_gate_tests {
         cache.put_session(&address, leased_record()).await;
         cache.put_identity(&address, &[7; 32]).await;
         backend
-            .store_prekey(PREKEY_ID, b"prekey", false)
+            .store_prekey(PREKEY_ID, b"prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.remove_prekey(PREKEY_ID, address.as_str()).await;
@@ -9495,7 +9546,7 @@ mod pre_wire_gate_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([7; 32])
+            Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
         assert!(
             backend
@@ -9813,6 +9864,11 @@ struct IdentityTestRuntime;
 
 #[cfg(test)]
 impl crate::runtime::Runtime for IdentityTestRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, future: crate::runtime::BoxFuture<'static, ()>) -> crate::runtime::AbortHandle {
         let task = tokio::spawn(future);
         crate::runtime::AbortHandle::new(move || task.abort())
@@ -9851,10 +9907,10 @@ mod cold_read_race_tests {
         gated_reads: usize,
         reads: AtomicUsize,
         session: SyncMutex<Option<Vec<u8>>>,
-        identity: SyncMutex<Option<[u8; 32]>>,
+        identity: SyncMutex<Option<IdentityKeyBytes>>,
         fail_identity_after_write: AtomicBool,
         pause_identity_write: AtomicBool,
-        pending_identity: SyncMutex<Option<[u8; 32]>>,
+        pending_identity: SyncMutex<Option<IdentityKeyBytes>>,
         identity_write_release: async_lock::Barrier,
         fail_identity_delete: AtomicBool,
         pause_identity_delete: AtomicBool,
@@ -9919,13 +9975,13 @@ mod cold_read_race_tests {
             Ok(())
         }
 
-        async fn load_identity(&self, _: &str) -> StoreResult<Option<[u8; 32]>> {
+        async fn load_identity(&self, _: &str) -> StoreResult<Option<IdentityKeyBytes>> {
             let sampled = *self.identity.lock().unwrap_or_else(|p| p.into_inner());
             self.gate().await;
             Ok(sampled)
         }
 
-        async fn put_identity(&self, _: &str, key: [u8; 32]) -> StoreResult<()> {
+        async fn put_identity(&self, _: &str, key: IdentityKeyBytes) -> StoreResult<()> {
             if self.pause_identity_write.load(Ordering::Relaxed) {
                 *self.pending_identity.lock().unwrap() = Some(key);
                 self.identity_write_release.wait().await;
@@ -9951,7 +10007,7 @@ mod cold_read_race_tests {
             Ok(())
         }
 
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(&self, _: u32, _: &[u8], _: PreKeyUploadState) -> StoreResult<()> {
             unreachable!()
         }
         async fn load_prekey(&self, _: u32) -> StoreResult<Option<Bytes>> {
@@ -9997,16 +10053,20 @@ mod cold_read_race_tests {
             let address = ProtocolAddress::new("12025550111", 0.into());
             assert!(
                 cache
-                    .persist_identity_if_absent_or_equal(&address, &[1; 32], backend.as_ref())
+                    .persist_identity_if_absent_or_equal(
+                        &address,
+                        IdentityKeyBytes::from_bytes([1; 32]),
+                        backend.as_ref()
+                    )
                     .await
                     .unwrap()
             );
             let epoch = cache.identity_continuity.primary_snapshot();
             backend.pause_identity_write.store(true, Ordering::Relaxed);
-            let expected = [(address.clone(), Some([1; 32]))];
+            let expected = [(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))];
             let mut write = Box::pin(cache.persist_identities_if_equal_in_epoch(
                 &expected,
-                &[2; 32],
+                IdentityKeyBytes::from_bytes([2; 32]),
                 backend.clone(),
                 &IdentityTestRuntime,
                 epoch,
@@ -10039,9 +10099,9 @@ mod cold_read_race_tests {
             cache.flush(backend.as_ref()).await.unwrap();
             cache.clear_after_flush().await;
             let expected = match mutation {
-                "aba" => Some([1; 32]),
+                "aba" => Some(IdentityKeyBytes::from_bytes([1; 32])),
                 "retire" => None,
-                _ => Some([2; 32]),
+                _ => Some(IdentityKeyBytes::from_bytes([2; 32])),
             };
             assert_eq!(
                 backend.load_identity(address.as_str()).await.unwrap(),
@@ -10067,15 +10127,19 @@ mod cold_read_race_tests {
         let address = ProtocolAddress::new("12025550114", 0.into());
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&address, &[1; 32], backend.as_ref())
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    backend.as_ref()
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !cache
                 .persist_identities_if_equal_in_epoch(
-                    &[(address.clone(), Some([1; 32]))],
-                    &[2; 32],
+                    &[(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))],
+                    IdentityKeyBytes::from_bytes([2; 32]),
                     backend.clone(),
                     &IdentityTestRuntime,
                     None
@@ -10085,7 +10149,7 @@ mod cold_read_race_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([1; 32])
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
         );
         assert_eq!(
             cache
@@ -10108,10 +10172,16 @@ mod cold_read_race_tests {
             backend
                 .fail_identity_after_write
                 .store(true, Ordering::Relaxed);
-            let mut write =
-                Box::pin(cache.persist_identity_if_absent_or_equal(&address, &[1; 32], &backend));
+            let mut write = Box::pin(cache.persist_identity_if_absent_or_equal(
+                &address,
+                IdentityKeyBytes::from_bytes([1; 32]),
+                &backend,
+            ));
             assert!(futures::poll!(write.as_mut()).is_pending());
-            assert_eq!(*backend.pending_identity.lock().unwrap(), Some([1; 32]));
+            assert_eq!(
+                *backend.pending_identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([1; 32]))
+            );
             if retire {
                 drop(cache.identity_continuity.changing_primary([]));
             }
@@ -10121,7 +10191,7 @@ mod cold_read_race_tests {
                 result.is_err(),
                 "the original storage error must remain observable"
             );
-            let expected = (!retire).then_some([1; 32]);
+            let expected = (!retire).then_some(IdentityKeyBytes::from_bytes([1; 32]));
             assert_eq!(
                 cache
                     .get_identity(&address, &backend)
@@ -10159,16 +10229,20 @@ mod cold_read_race_tests {
             let address = ProtocolAddress::new("12025550113", 0.into());
             assert!(
                 cache
-                    .persist_identity_if_absent_or_equal(&address, &[1; 32], backend.as_ref())
+                    .persist_identity_if_absent_or_equal(
+                        &address,
+                        IdentityKeyBytes::from_bytes([1; 32]),
+                        backend.as_ref()
+                    )
                     .await
                     .unwrap()
             );
             let epoch = cache.identity_continuity.primary_snapshot();
             backend.pause_identity_write.store(true, Ordering::Relaxed);
-            let expected = [(address.clone(), Some([1; 32]))];
+            let expected = [(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))];
             let mut write = Box::pin(cache.persist_identities_if_equal_in_epoch(
                 &expected,
-                &[2; 32],
+                IdentityKeyBytes::from_bytes([2; 32]),
                 backend.clone(),
                 &IdentityTestRuntime,
                 epoch,
@@ -10237,7 +10311,11 @@ mod cold_read_race_tests {
             let address = ProtocolAddress::new("12025550117", 0.into());
             assert!(
                 cache
-                    .persist_identity_if_absent_or_equal(&address, &[1; 32], backend.as_ref())
+                    .persist_identity_if_absent_or_equal(
+                        &address,
+                        IdentityKeyBytes::from_bytes([1; 32]),
+                        backend.as_ref()
+                    )
                     .await
                     .unwrap()
             );
@@ -10246,10 +10324,10 @@ mod cold_read_race_tests {
             backend
                 .fail_identity_after_write
                 .store(true, Ordering::Relaxed);
-            let expected = [(address.clone(), Some([1; 32]))];
+            let expected = [(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))];
             let mut write = Box::pin(cache.persist_identities_if_equal_in_epoch(
                 &expected,
-                &[2; 32],
+                IdentityKeyBytes::from_bytes([2; 32]),
                 backend.clone(),
                 &IdentityTestRuntime,
                 epoch,
@@ -10268,7 +10346,7 @@ mod cold_read_race_tests {
             backend.pause_identity_write.store(false, Ordering::Relaxed);
             backend.identity_write_release.wait().await;
             assert!(write.await.is_err());
-            let expected = (!retire).then_some([1; 32]);
+            let expected = (!retire).then_some(IdentityKeyBytes::from_bytes([1; 32]));
             assert_eq!(
                 cache
                     .get_identity(&address, backend.as_ref())
@@ -10280,7 +10358,7 @@ mod cold_read_race_tests {
             );
             assert_eq!(
                 backend.load_identity(address.as_str()).await.unwrap(),
-                (!retire).then_some([2; 32])
+                (!retire).then_some(IdentityKeyBytes::from_bytes([2; 32]))
             );
             backend
                 .fail_identity_after_write
@@ -10310,15 +10388,19 @@ mod cold_read_race_tests {
         let address = ProtocolAddress::new("12025550168", 0.into());
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&address, &[1; 32], backend.as_ref())
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    backend.as_ref()
+                )
                 .await
                 .unwrap()
         );
         backend.pause_identity_write.store(true, Ordering::Relaxed);
-        let first = [(address.clone(), Some([1; 32]))];
+        let first = [(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))];
         let mut write = Box::pin(cache.persist_identities_if_equal(
             &first,
-            &[2; 32],
+            IdentityKeyBytes::from_bytes([2; 32]),
             backend.clone(),
             &IdentityTestRuntime,
         ));
@@ -10346,15 +10428,18 @@ mod cold_read_race_tests {
         .await
         .expect("hosted backend I/O must not hold the identity mutex");
         drop(write);
-        let second = [(address.clone(), Some([2; 32]))];
+        let second = [(address.clone(), Some(IdentityKeyBytes::from_bytes([2; 32])))];
         let mut newer = Box::pin(cache.persist_identities_if_equal(
             &second,
-            &[3; 32],
+            IdentityKeyBytes::from_bytes([3; 32]),
             backend.clone(),
             &IdentityTestRuntime,
         ));
         assert!(futures::poll!(newer.as_mut()).is_pending());
-        assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
+        );
         backend.pause_identity_write.store(false, Ordering::Relaxed);
         backend.identity_write_release.wait().await;
         assert!(
@@ -10363,7 +10448,10 @@ mod cold_read_race_tests {
                 .unwrap()
                 .unwrap()
         );
-        assert_eq!(*backend.identity.lock().unwrap(), Some([3; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([3; 32]))
+        );
         assert_eq!(
             cache
                 .get_identity(&address, backend.as_ref())
@@ -10386,7 +10474,7 @@ mod cold_read_race_tests {
     /// Eviction while waiting for a writer is not a change of the trusted key.
     #[tokio::test]
     async fn verified_identity_cas_reloads_an_evicted_anchor_before_claiming_a_conflict() {
-        for previous in [Some([1; 32]), None] {
+        for previous in [Some(IdentityKeyBytes::from_bytes([1; 32])), None] {
             let backend = Arc::new(GatedColdRead::new(1));
             *backend.identity.lock().unwrap() = previous;
             let cache = Arc::new(SignalStoreCache::new());
@@ -10400,7 +10488,7 @@ mod cold_read_race_tests {
                     cache
                         .persist_identities_if_equal(
                             &[(address, previous)],
-                            &[2; 32],
+                            IdentityKeyBytes::from_bytes([2; 32]),
                             backend,
                             &IdentityTestRuntime,
                         )
@@ -10435,14 +10523,17 @@ mod cold_read_race_tests {
                     .unwrap(),
                 "cache eviction is not a CAS conflict"
             );
-            assert_eq!(*backend.identity.lock().unwrap(), Some([2; 32]));
+            assert_eq!(
+                *backend.identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([2; 32]))
+            );
         }
     }
 
     /// A batch exceeding cache slack exercises bounded retries and the fallback.
     #[tokio::test]
     async fn verified_identity_cas_finishes_under_continuous_cache_eviction() {
-        for previous in [Some([1; 32]), None] {
+        for previous in [Some(IdentityKeyBytes::from_bytes([1; 32])), None] {
             let backend = Arc::new(GatedColdRead::new(0));
             *backend.identity.lock().unwrap() = previous;
             let cache = Arc::new(SignalStoreCache::with_max_entries(0));
@@ -10459,7 +10550,7 @@ mod cold_read_race_tests {
                     std::time::Duration::from_secs(5),
                     cache.persist_identities_if_equal(
                         &expected,
-                        &[2; 32],
+                        IdentityKeyBytes::from_bytes([2; 32]),
                         backend.clone(),
                         &IdentityTestRuntime
                     )
@@ -10468,7 +10559,10 @@ mod cold_read_race_tests {
                 .unwrap()
                 .unwrap()
             );
-            assert_eq!(*backend.identity.lock().unwrap(), Some([2; 32]));
+            assert_eq!(
+                *backend.identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([2; 32]))
+            );
             assert!(backend.reads() <= expected.len() * (UNLOCKED_COLD_READ_ATTEMPTS + 2));
         }
     }
@@ -10481,15 +10575,19 @@ mod cold_read_race_tests {
         let address = ProtocolAddress::new("12025550185", 0.into());
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&address, &[1; 32], backend.as_ref())
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    backend.as_ref()
+                )
                 .await
                 .unwrap()
         );
         backend.pause_identity_write.store(true, Ordering::Relaxed);
-        let expected = [(address.clone(), Some([1; 32]))];
+        let expected = [(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))];
         let mut write = Box::pin(cache.persist_identities_if_equal(
             &expected,
-            &[2; 32],
+            IdentityKeyBytes::from_bytes([2; 32]),
             backend.clone(),
             &IdentityTestRuntime,
         ));
@@ -10530,7 +10628,10 @@ mod cold_read_race_tests {
                 .contains(address.as_str())
         );
         cache.flush(backend.as_ref()).await.unwrap();
-        assert_eq!(*backend.identity.lock().unwrap(), Some([3; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([3; 32]))
+        );
         assert!(
             !cache
                 .identities
@@ -10557,11 +10658,14 @@ mod cold_read_race_tests {
                     .is_none()
             );
             backend.pause_identity_write.store(true, Ordering::Relaxed);
-            let mut write =
-                Box::pin(cache.persist_identity_if_absent_or_equal(&address, &[1; 32], &backend));
+            let mut write = Box::pin(cache.persist_identity_if_absent_or_equal(
+                &address,
+                IdentityKeyBytes::from_bytes([1; 32]),
+                &backend,
+            ));
             assert!(futures::poll!(write.as_mut()).is_pending());
             let pending = backend.pending_identity.lock().unwrap().take().unwrap();
-            assert_eq!(pending, [1; 32]);
+            assert_eq!(pending, IdentityKeyBytes::from_bytes([1; 32]));
             if commit_point == 0 {
                 *backend.identity.lock().unwrap() = Some(pending);
             }
@@ -10572,7 +10676,11 @@ mod cold_read_race_tests {
             }
             backend.pause_identity_write.store(false, Ordering::Relaxed);
             let accepted = cache
-                .persist_identity_if_absent_or_equal(&address, &[2; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([2; 32]),
+                    &backend,
+                )
                 .await
                 .unwrap();
             if commit_point == 2 {
@@ -10606,7 +10714,17 @@ mod cold_read_race_tests {
                 &[1; 32]
             );
         }
-        assert_eq!(outcomes, vec![(false, Some([1; 32]), vec![1; 32]); 3]);
+        assert_eq!(
+            outcomes,
+            vec![
+                (
+                    false,
+                    Some(IdentityKeyBytes::from_bytes([1; 32])),
+                    vec![1; 32]
+                );
+                3
+            ]
+        );
     }
 
     #[tokio::test]
@@ -10626,7 +10744,11 @@ mod cold_read_race_tests {
             .store(true, Ordering::Relaxed);
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&address, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await
                 .is_err()
         );
@@ -10635,13 +10757,17 @@ mod cold_read_race_tests {
             .store(false, Ordering::Relaxed);
         assert!(
             !cache
-                .persist_identity_if_absent_or_equal(&address, &[2; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([2; 32]),
+                    &backend
+                )
                 .await
                 .unwrap()
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([1; 32])
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
         );
     }
 
@@ -10678,12 +10804,15 @@ mod cold_read_race_tests {
         let mut write = Box::pin(cache.persist_identity_and_alias_in_epoch(
             &primary,
             Some(&alias),
-            &[1; 32],
+            IdentityKeyBytes::from_bytes([1; 32]),
             &backend,
             epoch,
         ));
         assert!(futures::poll!(write.as_mut()).is_pending());
-        assert_eq!(*backend.pending_identity.lock().unwrap(), Some([1; 32]));
+        assert_eq!(
+            *backend.pending_identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
+        );
         drop(
             cache
                 .identity_continuity
@@ -10719,7 +10848,7 @@ mod cold_read_race_tests {
                     .persist_identity_and_alias_in_epoch_guarded(
                         &primary,
                         None,
-                        &[1; 32],
+                        IdentityKeyBytes::from_bytes([1; 32]),
                         &*backend,
                         epoch,
                         &move || admitted.load(Ordering::Relaxed),
@@ -10747,7 +10876,7 @@ mod cold_read_race_tests {
                 .persist_identity_and_alias_in_epoch_guarded(
                     &primary,
                     None,
-                    &[1; 32],
+                    IdentityKeyBytes::from_bytes([1; 32]),
                     &*backend,
                     epoch,
                     &move || admitted.load(Ordering::Relaxed),
@@ -10756,7 +10885,10 @@ mod cold_read_race_tests {
                 .expect("persist succeeds"),
             "admitted write still lands"
         );
-        assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
+        );
     }
 
     #[tokio::test]
@@ -10773,10 +10905,13 @@ mod cold_read_race_tests {
                 .store(cancel, Ordering::Relaxed);
             let primary = ProtocolAddress::new("12025550176@s.whatsapp.net", 0.into());
             let epoch = cache.identity_continuity.snapshot();
-            let mut write = Box::pin(
-                cache
-                    .persist_identity_and_alias_in_epoch(&primary, None, &[1; 32], &backend, epoch),
-            );
+            let mut write = Box::pin(cache.persist_identity_and_alias_in_epoch(
+                &primary,
+                None,
+                IdentityKeyBytes::from_bytes([1; 32]),
+                &backend,
+                epoch,
+            ));
             assert!(futures::poll!(write.as_mut()).is_pending());
             drop(cache.identity_continuity.changing_primary(["12025550176"]));
             backend.identity_write_release.wait().await;
@@ -10787,7 +10922,10 @@ mod cold_read_race_tests {
                 assert!(write.await.is_err());
             }
             assert_eq!(cache.try_get_identity(&primary), Some(None));
-            assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+            assert_eq!(
+                *backend.identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([1; 32]))
+            );
             assert!(
                 cache
                     .identities
@@ -10830,12 +10968,15 @@ mod cold_read_race_tests {
             .map(|index| BootstrapIdentityWrite {
                 address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
                 alias: None,
-                key: [index as u8; 32],
+                key: IdentityKeyBytes::from_bytes([index as u8; 32]),
                 epoch,
             })
             .collect();
         backend
-            .put_identity(writes[1].address.as_str(), [9; 32])
+            .put_identity(
+                writes[1].address.as_str(),
+                IdentityKeyBytes::from_bytes([9; 32]),
+            )
             .await
             .unwrap();
         let outcomes = cache
@@ -10860,7 +11001,7 @@ mod cold_read_race_tests {
                 .load_identity(writes[1].address.as_str())
                 .await
                 .unwrap(),
-            Some([9; 32]),
+            Some(IdentityKeyBytes::from_bytes([9; 32])),
             "the conflicting anchor is untouched"
         );
         assert_eq!(
@@ -10876,7 +11017,7 @@ mod cold_read_race_tests {
                 .load_identity(writes[209].address.as_str())
                 .await
                 .unwrap(),
-            Some([209; 32])
+            Some(IdentityKeyBytes::from_bytes([209; 32]))
         );
         // A second batch over the same anchors is absent-or-equal: the
         // already-persisted members accept again, verdicts unchanged.
@@ -10896,7 +11037,7 @@ mod cold_read_race_tests {
         let writes = vec![BootstrapIdentityWrite {
             address: ProtocolAddress::new("100000000000010@lid", 0.into()),
             alias: None,
-            key: [1; 32],
+            key: IdentityKeyBytes::from_bytes([1; 32]),
             epoch: None,
         }];
         assert_eq!(
@@ -10928,7 +11069,7 @@ mod cold_read_race_tests {
             .map(|index| BootstrapIdentityWrite {
                 address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
                 alias: None,
-                key: [index as u8; 32],
+                key: IdentityKeyBytes::from_bytes([index as u8; 32]),
                 epoch,
             })
             .collect();
@@ -10982,7 +11123,7 @@ mod cold_read_race_tests {
             .map(|index| BootstrapIdentityWrite {
                 address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
                 alias: None,
-                key: [index as u8 + 1; 32],
+                key: IdentityKeyBytes::from_bytes([index as u8 + 1; 32]),
                 epoch,
             })
             .collect();
@@ -11322,7 +11463,7 @@ mod cold_read_race_tests {
         );
         assert_eq!(
             cache.try_get_identity(&address).unwrap().unwrap().as_ref(),
-            &[3; 32]
+            [3; 32].as_slice()
         );
         cache
             .flush(&*backend)
@@ -11336,7 +11477,7 @@ mod cold_read_race_tests {
                 .expect("cold reload")
                 .expect("identity present")
                 .as_ref(),
-            &[3; 32],
+            [3; 32].as_slice(),
             "the retried replacement must reload from the backend"
         );
         assert_eq!(backend.reads(), 3, "the final read must miss the cache");
@@ -11569,7 +11710,10 @@ mod flush_contention_reproduction_tests {
         ChainKey, IdentityKey, KeyPair, ProtocolAddress, RootKey, SessionRecord, SessionState,
     };
     use crate::store::in_memory::InMemoryBackend;
+    #[cfg(test)]
+    use crate::store::traits::PreKeyUploadState;
     use crate::store::traits::SignalStore;
+    use crate::types::byte_roles::IdentityKeyBytes;
     use std::future::poll_fn;
     use std::pin::pin;
     use std::sync::Arc;
@@ -11671,7 +11815,7 @@ mod flush_contention_reproduction_tests {
 
         async fn put_identities_batch(
             &self,
-            rows: &[(Arc<str>, [u8; 32])],
+            rows: &[(Arc<str>, IdentityKeyBytes)],
         ) -> crate::store::error::Result<()> {
             self.gate(FlushTarget::Identities).await;
             self.inner.put_identities_batch(rows).await
@@ -11731,14 +11875,14 @@ mod flush_contention_reproduction_tests {
         async fn load_identity(
             &self,
             address: &str,
-        ) -> crate::store::error::Result<Option<[u8; 32]>> {
+        ) -> crate::store::error::Result<Option<IdentityKeyBytes>> {
             self.inner.load_identity(address).await
         }
 
         async fn put_identity(
             &self,
             address: &str,
-            key: [u8; 32],
+            key: IdentityKeyBytes,
         ) -> crate::store::error::Result<()> {
             self.inner.put_identity(address, key).await
         }
@@ -11751,7 +11895,7 @@ mod flush_contention_reproduction_tests {
             &self,
             id: u32,
             record: &[u8],
-            uploaded: bool,
+            uploaded: PreKeyUploadState,
         ) -> crate::store::error::Result<()> {
             self.inner.store_prekey(id, record, uploaded).await
         }
@@ -11900,7 +12044,7 @@ mod flush_contention_reproduction_tests {
                 .unwrap();
             backend
                 .inner
-                .store_prekey(9301, b"key", false)
+                .store_prekey(9301, b"key", PreKeyUploadState::Pending)
                 .await
                 .unwrap();
             cache.remove_prekey(9301, address.as_str()).await;
@@ -11913,7 +12057,7 @@ mod flush_contention_reproduction_tests {
             match race {
                 Race::None => {}
                 Race::Checkout => {
-                    let mut checkout = Box::pin(cache.checkout_session(&address, &backend));
+                    let mut checkout = std::pin::pin!(cache.checkout_session(&address, &backend));
                     let Poll::Ready(Ok((record, token))) = futures::poll!(checkout.as_mut()) else {
                         panic!("readonly durability probe blocked session checkout");
                     };
@@ -11925,11 +12069,11 @@ mod flush_contention_reproduction_tests {
                         .is_ok()
                 ),
                 Race::Delete => {
-                    let mut delete = Box::pin(cache.delete_session(&address));
+                    let mut delete = std::pin::pin!(cache.delete_session(&address));
                     assert!(futures::poll!(delete.as_mut()).is_ready());
                 }
                 Race::Reconsume => {
-                    let mut reconsume = Box::pin(cache.remove_prekey(9301, address.as_str()));
+                    let mut reconsume = std::pin::pin!(cache.remove_prekey(9301, address.as_str()));
                     assert!(futures::poll!(reconsume.as_mut()).is_ready());
                 }
             }
@@ -11980,7 +12124,7 @@ mod flush_contention_reproduction_tests {
             } else {
                 let mut record = SenderKeyRecord::new_empty();
                 record.mark_wire_gated();
-                let mut put = Box::pin(cache.put_sender_key(&name, record));
+                let mut put = std::pin::pin!(cache.put_sender_key(&name, record));
                 assert!(futures::poll!(put.as_mut()).is_ready());
             }
             release_tx.try_send(()).unwrap();
@@ -11996,7 +12140,7 @@ mod flush_contention_reproduction_tests {
                 );
                 assert_eq!(
                     backend.inner.load_identity(address.as_str()).await.unwrap(),
-                    Some([1; 32])
+                    Some(IdentityKeyBytes::from_bytes([1; 32]))
                 );
             } else {
                 assert!(
@@ -12015,7 +12159,7 @@ mod flush_contention_reproduction_tests {
             if target == FlushTarget::Identities {
                 assert_eq!(
                     backend.inner.load_identity(address.as_str()).await.unwrap(),
-                    Some([2; 32])
+                    Some(IdentityKeyBytes::from_bytes([2; 32]))
                 );
             }
         }
@@ -12047,7 +12191,7 @@ mod flush_contention_reproduction_tests {
             } else {
                 let mut record = SenderKeyRecord::new_empty();
                 record.mark_wire_gated();
-                let mut put = Box::pin(cache.put_sender_key(&name, record));
+                let mut put = std::pin::pin!(cache.put_sender_key(&name, record));
                 assert!(futures::poll!(put.as_mut()).is_ready());
             }
             release_tx.try_send(()).unwrap();
@@ -12092,7 +12236,7 @@ mod flush_contention_reproduction_tests {
         let mut flush = Box::pin(cache.flush(&backend));
         assert!(futures::poll!(flush.as_mut()).is_pending());
         entered_rx.try_recv().unwrap();
-        let mut delete = Box::pin(cache.delete_session(&address));
+        let mut delete = std::pin::pin!(cache.delete_session(&address));
         assert!(futures::poll!(delete.as_mut()).is_ready());
         release_tx.try_send(()).unwrap();
         flush.await.unwrap();
@@ -12126,12 +12270,12 @@ mod flush_contention_reproduction_tests {
         let address = signal_address("19995551028");
         backend
             .inner
-            .store_prekey(9101, b"first", false)
+            .store_prekey(9101, b"first", PreKeyUploadState::Pending)
             .await
             .unwrap();
         backend
             .inner
-            .store_prekey(9102, b"second", false)
+            .store_prekey(9102, b"second", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.put_session(&address, session_at_index(20)).await;
@@ -12165,7 +12309,7 @@ mod flush_contention_reproduction_tests {
         let address = signal_address("19995551033");
         backend
             .inner
-            .store_prekey(9201, b"key", false)
+            .store_prekey(9201, b"key", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.put_session(&address, session_at_index(20)).await;
@@ -12201,7 +12345,7 @@ mod flush_contention_reproduction_tests {
         let address = signal_address("19995551034");
         backend
             .inner
-            .store_prekey(9203, b"key", false)
+            .store_prekey(9203, b"key", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.put_session(&address, session_at_index(20)).await;
@@ -12464,7 +12608,7 @@ mod flush_contention_reproduction_tests {
         let mut flush = Box::pin(cache.flush(&backend));
         assert!(futures::poll!(flush.as_mut()).is_pending());
         entered_rx.try_recv().unwrap();
-        let mut cold = Box::pin(cache.checkout_session(&c, &backend));
+        let mut cold = std::pin::pin!(cache.checkout_session(&c, &backend));
         let Poll::Ready(Ok((record, token))) = futures::poll!(cold.as_mut()) else {
             panic!("cold read blocked before reaching an independent backend read");
         };
@@ -12520,12 +12664,6 @@ mod identity_continuity_tests {
         let cache = SignalStoreCache::new();
         let backend = crate::store::in_memory::InMemoryBackend::new();
         let address = ProtocolAddress::new("15550001000", 0.into());
-        assert!(matches!(
-            cache
-                .persist_identity_if_absent_or_equal(&address, &[1; 31], &backend)
-                .await,
-            Err(IdentityPersistenceError::InvalidBootstrapIdentity)
-        ));
         assert!(
             backend
                 .load_identity(address.as_str())
@@ -12536,7 +12674,11 @@ mod identity_continuity_tests {
         cache.put_identity(&address, &[2; 31]).await;
         assert!(matches!(
             cache
-                .persist_identity_if_absent_or_equal(&address, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &address,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await,
             Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity)
         ));
@@ -12564,10 +12706,20 @@ mod identity_continuity_tests {
             let backend = crate::store::in_memory::InMemoryBackend::new();
             let from = ProtocolAddress::new("12025550171@s.whatsapp.net", 0.into());
             let to = ProtocolAddress::new("100000000000271@lid", 0.into());
-            backend.put_identity(from.as_str(), [1; 32]).await.unwrap();
+            backend
+                .put_identity(from.as_str(), IdentityKeyBytes::from_bytes([1; 32]))
+                .await
+                .unwrap();
             if case == "equal" || case == "conflict_to" {
                 backend
-                    .put_identity(to.as_str(), if case == "equal" { [1; 32] } else { [2; 32] })
+                    .put_identity(
+                        to.as_str(),
+                        IdentityKeyBytes::from_bytes(if case == "equal" {
+                            [1; 32]
+                        } else {
+                            [2; 32]
+                        }),
+                    )
                     .await
                     .unwrap();
             }
@@ -12585,7 +12737,11 @@ mod identity_continuity_tests {
             let epoch = cache.identity_continuity.snapshot();
             let destination = if case == "same_address" { &from } else { &to };
             let moved = cache
-                .move_identity_to_known_alias(&from, destination, &[1; 32])
+                .move_identity_to_known_alias(
+                    &from,
+                    destination,
+                    &IdentityKeyBytes::from_bytes([1; 32]),
+                )
                 .await;
             assert_eq!(moved, case == "absent" || case == "equal", "{case}");
             if moved {
@@ -12614,14 +12770,14 @@ mod identity_continuity_tests {
                 );
                 assert_eq!(
                     backend.load_identity(to.as_str()).await.unwrap(),
-                    Some([1; 32])
+                    Some(IdentityKeyBytes::from_bytes([1; 32]))
                 );
                 assert!(
                     cache
                         .persist_identity_and_alias_in_epoch(
                             &to,
                             Some(&from),
-                            &[1; 32],
+                            IdentityKeyBytes::from_bytes([1; 32]),
                             &backend,
                             epoch
                         )
@@ -12634,7 +12790,7 @@ mod identity_continuity_tests {
                         .persist_identity_and_alias_in_epoch(
                             &to,
                             Some(&from),
-                            &[1; 32],
+                            IdentityKeyBytes::from_bytes([1; 32]),
                             &backend,
                             epoch
                         )
@@ -12717,10 +12873,11 @@ mod identity_continuity_tests {
             let held = cache.identities.lock().await;
             let valid = Arc::new(AtomicBool::new(true));
             let valid_in_helper = valid.clone();
+            let expected = IdentityKeyBytes::from_bytes([1; 32]);
             let mut helper = Box::pin(cache.move_identity_to_known_alias_guarded(
                 &from,
                 &to,
-                &[1; 32],
+                &expected,
                 move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
             ));
             assert!(futures::poll!(helper.as_mut()).is_pending());
@@ -13001,14 +13158,18 @@ mod identity_continuity_tests {
         drop(cache.identity_continuity.changing_primary(["12025550106"]));
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&primary, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &primary,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await
                 .unwrap(),
             "a newly authenticated bootstrap must not inherit a completed retirement"
         );
         assert_eq!(
             backend.load_identity(primary.as_str()).await.unwrap(),
-            Some([1; 32])
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
         );
         let earlier = cache.identity_continuity.changing_primary(["12025550106"]);
         let later = cache.identity_continuity.changing_primary(["12025550106"]);
@@ -13018,7 +13179,11 @@ mod identity_continuity_tests {
         }
         assert!(
             !cache
-                .persist_identity_if_absent_or_equal(&primary, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &primary,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await
                 .unwrap(),
             "the remaining active primary guard must revoke authentication after compaction"
@@ -13026,21 +13191,33 @@ mod identity_continuity_tests {
         drop(later);
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&primary, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &primary,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await
                 .unwrap()
         );
         let reset = cache.identity_continuity.changing_primary([]);
         assert!(
             !cache
-                .persist_identity_if_absent_or_equal(&primary, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &primary,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await
                 .unwrap()
         );
         drop(reset);
         assert!(
             cache
-                .persist_identity_if_absent_or_equal(&primary, &[1; 32], &backend)
+                .persist_identity_if_absent_or_equal(
+                    &primary,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend
+                )
                 .await
                 .unwrap()
         );
@@ -13056,7 +13233,13 @@ mod identity_continuity_tests {
         cache.delete_identity(&companion).await;
         assert!(
             cache
-                .persist_identity_and_alias_in_epoch(&primary, None, &[1; 32], &backend, epoch,)
+                .persist_identity_and_alias_in_epoch(
+                    &primary,
+                    None,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend,
+                    epoch,
+                )
                 .await
                 .unwrap()
         );
@@ -13065,7 +13248,13 @@ mod identity_continuity_tests {
         cache.clear_after_flush().await;
         assert!(
             cache
-                .persist_identity_and_alias_in_epoch(&primary, None, &[1; 32], &backend, epoch,)
+                .persist_identity_and_alias_in_epoch(
+                    &primary,
+                    None,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend,
+                    epoch,
+                )
                 .await
                 .unwrap()
         );
@@ -13073,7 +13262,13 @@ mod identity_continuity_tests {
         cache.delete_identity(&primary).await;
         assert!(
             !cache
-                .persist_identity_and_alias_in_epoch(&primary, None, &[1; 32], &backend, epoch,)
+                .persist_identity_and_alias_in_epoch(
+                    &primary,
+                    None,
+                    IdentityKeyBytes::from_bytes([1; 32]),
+                    &backend,
+                    epoch,
+                )
                 .await
                 .unwrap()
         );
@@ -13113,7 +13308,11 @@ mod identity_continuity_tests {
                 assert!(
                     cache
                         .persist_identity_and_alias_in_epoch(
-                            &primary, None, &[1; 32], &backend, epoch
+                            &primary,
+                            None,
+                            IdentityKeyBytes::from_bytes([1; 32]),
+                            &backend,
+                            epoch
                         )
                         .await
                         .unwrap()
@@ -13123,7 +13322,13 @@ mod identity_continuity_tests {
             cache.delete_identity(&companion).await;
             assert!(
                 cache
-                    .persist_identity_and_alias_in_epoch(&primary, None, &[1; 32], &backend, epoch,)
+                    .persist_identity_and_alias_in_epoch(
+                        &primary,
+                        None,
+                        IdentityKeyBytes::from_bytes([1; 32]),
+                        &backend,
+                        epoch,
+                    )
                     .await
                     .unwrap(),
                 "companion cleanup retired primary authentication for {server:?}"
@@ -13132,7 +13337,13 @@ mod identity_continuity_tests {
             cache.delete_identity(&primary).await;
             assert!(
                 !cache
-                    .persist_identity_and_alias_in_epoch(&primary, None, &[1; 32], &backend, epoch,)
+                    .persist_identity_and_alias_in_epoch(
+                        &primary,
+                        None,
+                        IdentityKeyBytes::from_bytes([1; 32]),
+                        &backend,
+                        epoch,
+                    )
                     .await
                     .unwrap(),
                 "primary retirement must still fence earlier authentication"
@@ -13209,24 +13420,24 @@ mod identity_continuity_tests {
             cache
                 .persist_identities_if_equal(
                     &[(address.clone(), None)],
-                    &[1; 32],
+                    IdentityKeyBytes::from_bytes([1; 32]),
                     backend.clone(),
                     &IdentityTestRuntime
                 )
                 .await
                 .unwrap()
         );
-        let expected = [(address.clone(), Some([1; 32]))];
+        let expected = [(address.clone(), Some(IdentityKeyBytes::from_bytes([1; 32])))];
         let (first, second) = futures::join!(
             cache.persist_identities_if_equal(
                 &expected,
-                &[2; 32],
+                IdentityKeyBytes::from_bytes([2; 32]),
                 backend.clone(),
                 &IdentityTestRuntime
             ),
             cache.persist_identities_if_equal(
                 &expected,
-                &[3; 32],
+                IdentityKeyBytes::from_bytes([3; 32]),
                 backend.clone(),
                 &IdentityTestRuntime
             ),
@@ -13258,7 +13469,7 @@ mod identity_continuity_tests {
             !cold
                 .persist_identities_if_equal(
                     &[(address.clone(), None)],
-                    &[4; 32],
+                    IdentityKeyBytes::from_bytes([4; 32]),
                     backend.clone(),
                     &IdentityTestRuntime
                 )
@@ -13280,23 +13491,31 @@ mod identity_continuity_tests {
         let backend = crate::store::in_memory::InMemoryBackend::new();
         let address = ProtocolAddress::new("15550000002", 0.into());
         let (first, second) = futures::join!(
-            cache.persist_identity_if_absent_or_equal(&address, &[1; 32], &backend),
-            cache.persist_identity_if_absent_or_equal(&address, &[2; 32], &backend),
+            cache.persist_identity_if_absent_or_equal(
+                &address,
+                IdentityKeyBytes::from_bytes([1; 32]),
+                &backend
+            ),
+            cache.persist_identity_if_absent_or_equal(
+                &address,
+                IdentityKeyBytes::from_bytes([2; 32]),
+                &backend
+            ),
         );
         let first = first.unwrap();
         assert_ne!(first, second.unwrap());
-        let accepted = if first { [1; 32] } else { [2; 32] };
-        let rejected = if first { [2; 32] } else { [1; 32] };
+        let accepted = IdentityKeyBytes::from_bytes(if first { [1; 32] } else { [2; 32] });
+        let rejected = IdentityKeyBytes::from_bytes(if first { [2; 32] } else { [1; 32] });
         cache.flush(&backend).await.unwrap();
         let cold = SignalStoreCache::new();
         assert!(
             !cold
-                .persist_identity_if_absent_or_equal(&address, &rejected, &backend)
+                .persist_identity_if_absent_or_equal(&address, rejected, &backend)
                 .await
                 .unwrap()
         );
         assert!(
-            cold.persist_identity_if_absent_or_equal(&address, &accepted, &backend)
+            cold.persist_identity_if_absent_or_equal(&address, accepted, &backend)
                 .await
                 .unwrap()
         );
@@ -13305,7 +13524,7 @@ mod identity_continuity_tests {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some(accepted.as_slice())
+            Some(accepted.as_bytes().as_slice())
         );
     }
 

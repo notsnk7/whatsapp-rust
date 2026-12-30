@@ -331,8 +331,21 @@ async fn retry_phone_metadata_requires_matching_account_namespace() {
     let (_, chat) = seed_dm_wire_namespace_state(&client).await;
     let own = client.persistence_manager.get_device_snapshot();
     let requester = Jid::lid(own.pn.as_ref().unwrap().user.as_str()).with_device(7);
-    let node = capture_retry(&client, &chat, &requester, Some(&chat)).await;
-    assert!(node.attrs().optional_jid("peer_recipient_pn").is_none());
+    let request = crate::features::MessageRetransmission::new(
+        chat.clone(),
+        requester.clone(),
+        wacore::messages::wrap_device_sent(text(), chat.to_string()),
+        crate::MessageId::new("RETRY_PEER_PHONE").unwrap(),
+        1,
+    )
+    .with_recipient(chat);
+    assert!(matches!(
+        client.retransmit_message(request).await,
+        Err(SendError::InvalidRequest(crate::error::InvalidSendRequest::InvalidRecipient {
+            jid: Some(rejected),
+            requirement: crate::error::RecipientRequirement::LocalDeviceOrBot,
+        })) if rejected == requester
+    ));
 }
 
 #[tokio::test]
@@ -367,4 +380,57 @@ async fn self_chat_uses_own_phone_without_a_cached_mapping() {
     let node = capture(&client, lid.clone(), &text(), "SELF_PEER_PHONE").await;
     assert_eq!(node.attrs().optional_jid("to"), Some(lid));
     assert_eq!(node.attrs().optional_jid("peer_recipient_pn"), Some(phone));
+}
+
+#[tokio::test]
+async fn post_lookup_dm_route_requires_the_proven_signal_address() {
+    let client = crate::test_utils::create_test_client().await;
+    let phone = Jid::pn("15555550140");
+    let lid = Jid::lid("100000000000140");
+    let other = Jid::lid("100000000000141");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let devices = [phone.with_device(1)];
+    let resolved = [lid.with_device(1)];
+    let stale = [other.with_device(1)];
+    let outcome = ColdLidOutcome::Resolved(lid.user.clone());
+
+    client
+        .confirm_dm_phone_route(&phone, &phone, Some(&outcome), &devices, &resolved, &scope)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .confirm_dm_phone_route(&phone, &phone, Some(&outcome), &devices, &stale, &scope)
+            .await,
+        Err(SendError::Preparation(_))
+    ));
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+            lid: lid.user.to_string(),
+            phone_number: "15555550141".into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .confirm_dm_phone_route(&phone, &phone, Some(&outcome), &devices, &resolved, &scope)
+            .await,
+        Err(SendError::Preparation(_))
+    ));
 }

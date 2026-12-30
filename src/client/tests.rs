@@ -1063,51 +1063,6 @@ async fn test_offline_sync_lifecycle() {
     info!("✅ test_offline_sync_lifecycle passed");
 }
 
-/// Test that log_primary_phone_session_state returns error when no PN is set.
-/// This verifies the "not logged in" guard works.
-#[tokio::test]
-async fn test_primary_phone_session_probe_fails_without_pn() {
-    let backend = Arc::new(
-        crate::store::SqliteStore::open("file:memdb_no_pn?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create in-memory backend for test"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("persistence manager should initialize"),
-    );
-    let (client, _rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(Arc::new(crate::transport::mock::MockTransportFactory::new()))
-        .with_http_client_arc(Arc::new(MockHttpClient))
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
-
-    // No PN set, so this should fail
-    let result = client.log_primary_phone_session_state().await;
-
-    assert!(
-        result.is_err(),
-        "log_primary_phone_session_state should fail when no PN is set"
-    );
-
-    let err = result.unwrap_err();
-    assert!(
-        matches!(err, ClientError::NotLoggedIn),
-        "Error should be ClientError::NotLoggedIn, got: {}",
-        err
-    );
-
-    info!("✅ test_primary_phone_session_probe_fails_without_pn passed");
-}
-
-/// Test that ensure_e2e_sessions waits for offline sync to complete.
-/// This is the CRITICAL difference between ensure_e2e_sessions and
-/// log_primary_phone_session_state.
 #[tokio::test]
 async fn test_ensure_e2e_sessions_waits_for_offline_sync() {
     use std::sync::atomic::Ordering;
@@ -1220,213 +1175,6 @@ async fn ensure_sessions_warm_cache_short_circuits() {
         .ensure_e2e_sessions_resolved(&[jid])
         .await
         .expect("cached session must satisfy ensure without network");
-}
-
-/// Integration test: the primary-phone probe answers from local state alone —
-/// it never blocks on the offline drain, which is what would make it unsafe to
-/// run at login at all.
-#[tokio::test]
-async fn test_primary_phone_session_probe_does_not_wait_for_offline_sync() {
-    use std::sync::atomic::Ordering;
-    use wacore_binary::Jid;
-
-    let backend = Arc::new(
-        crate::store::SqliteStore::open("file:memdb_immediate_no_wait?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create in-memory backend for test"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend.clone())
-            .await
-            .expect("persistence manager should initialize"),
-    );
-
-    // Set a PN so log_primary_phone_session_state doesn't fail early
-    pm.modify_device(|device| {
-        device.pn = Some(Jid::pn("559999999999"));
-    })
-    .await;
-
-    let (client, _rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(Arc::new(crate::transport::mock::MockTransportFactory::new()))
-        .with_http_client_arc(Arc::new(MockHttpClient))
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
-
-    // Flag is false (offline sync not complete - simulating login state)
-    assert!(!client.offline_sync_completed.load(Ordering::Relaxed));
-
-    // Call log_primary_phone_session_state
-    // It should NOT wait for offline sync - it should proceed immediately
-    let start = wacore::time::Instant::now();
-
-    // Note: This will fail because we can't actually fetch prekeys in tests,
-    // but the important thing is that it doesn't WAIT for offline sync
-    let result = tokio::time::timeout(
-        Duration::from_millis(500),
-        client.log_primary_phone_session_state(),
-    )
-    .await;
-
-    let elapsed = start.elapsed();
-
-    // The call should complete (or fail) quickly, NOT wait for 10 second timeout
-    assert!(
-        result.is_ok(),
-        "log_primary_phone_session_state should not wait for offline sync, timed out"
-    );
-
-    // It should complete in < 500ms (not 10 second wait)
-    assert!(
-        elapsed.as_millis() < 500,
-        "log_primary_phone_session_state should not wait, took {:?}",
-        elapsed
-    );
-
-    // The actual result might be an error (no network), but that's fine
-    // The important thing is it didn't wait for offline sync
-    info!(
-        "log_primary_phone_session_state completed in {:?} (result: {:?})",
-        elapsed,
-        result.unwrap().is_ok()
-    );
-
-    info!("✅ test_primary_phone_session_probe_does_not_wait_for_offline_sync passed");
-}
-
-/// Integration test: the probe reports an existing session and touches nothing.
-///
-/// It once called `process_prekey_bundle()` unconditionally, replacing a live
-/// session with a fresh one while the remote device kept using the old state —
-/// which is how MAC verification started failing. It must stay read-only.
-#[tokio::test]
-async fn test_primary_phone_session_probe_leaves_an_existing_session_alone() {
-    use wacore::libsignal::protocol::SessionRecord;
-    use wacore::libsignal::store::SessionStore;
-    use wacore::types::jid::JidExt;
-    use wacore_binary::Jid;
-
-    let backend = Arc::new(
-        crate::store::SqliteStore::open("file:memdb_skip_existing?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create in-memory backend for test"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend.clone())
-            .await
-            .expect("persistence manager should initialize"),
-    );
-
-    // A PN so the probe does not fail early, and a LID so it reaches the
-    // session check at all: without an own LID it returns before probing.
-    let own_pn = Jid::pn("559999999999");
-    pm.process_command(DeviceCommand::SetId(Some(own_pn.clone())))
-        .await;
-    pm.process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000002"))))
-        .await;
-
-    // Pre-populate a session for the primary phone JID (device 0)
-    let primary_phone_jid = own_pn.with_device(0);
-    let signal_addr = primary_phone_jid.to_protocol_address();
-
-    // Create a dummy session record
-    let dummy_session = SessionRecord::new_fresh();
-    let record_before = {
-        let device = pm.get_device_snapshot();
-        device
-            .store_session(&signal_addr, &dummy_session)
-            .await
-            .expect("Failed to store test session");
-
-        // Verify session exists
-        let exists = device
-            .contains_session(&signal_addr)
-            .await
-            .expect("Failed to check session");
-        assert!(exists, "Session should exist after store");
-        device
-            .load_session(&signal_addr)
-            .await
-            .expect("Failed to load the stored session")
-            .serialize()
-            .expect("a stored session serializes")
-    };
-
-    let (client, _rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(Arc::new(crate::transport::mock::MockTransportFactory::new()))
-        .with_http_client_arc(Arc::new(MockHttpClient))
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
-
-    // Call log_primary_phone_session_state
-    // It should return Ok(()) immediately without fetching prekeys
-    let result = client.log_primary_phone_session_state().await;
-
-    assert!(
-        result.is_ok(),
-        "log_primary_phone_session_state should succeed when session exists"
-    );
-
-    // The critical assertion: a replaced record is what caused the MAC failures,
-    // and `contains_session` alone cannot tell a replaced record from the original.
-    // A missing session loads as a fresh record, so existence is still checked
-    // separately.
-    {
-        let device = pm.get_device_snapshot();
-        let exists = device
-            .contains_session(&signal_addr)
-            .await
-            .expect("Failed to check session");
-        assert!(exists, "Session should still exist after the call");
-        let record_after = device
-            .load_session(&signal_addr)
-            .await
-            .expect("Failed to load the session after the probe")
-            .serialize()
-            .expect("a stored session serializes");
-        assert_eq!(
-            record_after, record_before,
-            "the probe must leave the existing session record untouched"
-        );
-    }
-
-    info!("✅ test_primary_phone_session_probe_leaves_an_existing_session_alone passed");
-}
-
-/// Integration test: Verify that the session check prevents MAC failures
-/// by documenting the exact control flow that caused the bug.
-#[test]
-fn test_mac_failure_prevention_flow_documentation() {
-    // Simulate the decision logic
-    fn should_establish_session(check_result: Result<bool, &'static str>) -> Result<bool, String> {
-        match check_result {
-            Ok(true) => Ok(false), // Session exists → DON'T establish
-            Ok(false) => Ok(true), // No session → establish
-            Err(e) => Err(format!("Cannot verify session: {}", e)), // Fail-safe
-        }
-    }
-
-    // Test Case 1: Session exists → skip (prevents MAC failure)
-    let result = should_establish_session(Ok(true));
-    assert_eq!(result, Ok(false), "Should skip when session exists");
-
-    // Test Case 2: No session → establish
-    let result = should_establish_session(Ok(false));
-    assert_eq!(result, Ok(true), "Should establish when no session");
-
-    // Test Case 3: Check fails → error (fail-safe)
-    let result = should_establish_session(Err("database error"));
-    assert!(result.is_err(), "Should fail when check fails");
-
-    info!("✅ test_mac_failure_prevention_flow_documentation passed");
 }
 
 #[test]
@@ -2198,26 +1946,8 @@ async fn test_offline_message_increments_processed() {
     );
 }
 
-// ---------------------------------------------------------------
-// Server-initiated ping detection tests
-//
-// The WhatsApp server can send pings in two formats:
-//
-// 1. Child-element format (legacy/whatsmeow style):
-//    <iq type="get" from="s.whatsapp.net" id="...">
-//      <ping/>
-//    </iq>
-//
-// 2. xmlns-attribute format (real WhatsApp Web format):
-//    <iq from="s.whatsapp.net" t="..." type="get" xmlns="urn:xmpp:ping"/>
-//    This is a self-closing tag with NO child elements.
-//    Verified against captured WhatsApp Web JS (WAWebCommsHandleStanza):
-//      if (t.xmlns === "urn:xmpp:ping") return wap("iq", { type: "result", to: t.from });
-//
-// Both must be recognized and answered with a pong, otherwise the
-// server considers the client dead and stops responding to keepalive
-// pings — causing a timeout cascade and forced reconnect.
-// ---------------------------------------------------------------
+// Server pings: legacy child-element and WA Web xmlns-attribute formats
+// (WAWebCommsHandleStanza); both need a pong or keepalive times out.
 
 #[tokio::test]
 async fn test_handle_iq_ping_with_child_element() {
@@ -3410,8 +3140,8 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
          that may keep answering pings on the logged-out session"
     );
     assert_eq!(
-        client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        client.stream_error_code(),
+        Some(Some(429)),
         "429 must report as an unexpected disconnect so the reconnect owes its backoff"
     );
     let after = client.reconnect_errors(Ordering::Relaxed);
@@ -3513,8 +3243,15 @@ async fn test_stream_error_neighbours_keep_their_events() {
 
 #[tokio::test]
 async fn test_stream_error_503_keeps_reconnect() {
+    use wacore::types::events::{Event, EventHandler};
+
     let client = create_offline_sync_test_client().await;
     client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client
+        .subscribe_handler(collector.clone() as Arc<dyn EventHandler>)
+        .detach();
+
     let node = NodeBuilder::new("stream:error").attr("code", "503").build();
     client.handle_stream_error(&node.as_node_ref()).await;
     assert!(
@@ -3535,10 +3272,29 @@ async fn test_stream_error_503_keeps_reconnect() {
          not wait for a teardown that may never come"
     );
     assert_eq!(
-        client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        client.stream_error_code(),
+        Some(Some(503)),
         "503 must report as an unexpected disconnect, not swallow the event"
     );
+    let events = collector.events();
+    let stream_errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &**event {
+            Event::StreamError(stream_error) => Some(stream_error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stream_errors.len(),
+        1,
+        "503 must dispatch exactly one StreamError, got {events:?}"
+    );
+    assert_eq!(stream_errors[0].code, "503");
+    let raw = stream_errors[0]
+        .raw
+        .as_ref()
+        .expect("503 StreamError must include the raw stanza");
+    assert_eq!(raw.tag, "stream:error");
 }
 
 /// Every 5xx outside 515/516 closes the socket; the penalty for a repeated
@@ -3780,8 +3536,13 @@ async fn runtime_cache_config_propagates_nondefault_settings() {
     struct StubResolver;
     #[async_trait::async_trait]
     impl crate::cache_config::OriginalMessageResolver for StubResolver {
-        async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<[u8; 32]> {
-            Some([0xABu8; 32])
+        async fn resolve_msg_secret(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Option<crate::MessageSecret> {
+            Some(crate::MessageSecret::from_bytes([0xABu8; 32]))
         }
     }
 
@@ -3903,6 +3664,11 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The dedicated notifier `reconnect_immediately()` wakes a parked
     // reconnect backoff through (#1903).
     expected += size_of::<event_listener::Event>();
+    // The offline receipt buffer slot shrinks below its base
+    // `Mutex<Vec<_>>`: the entries sit behind a pointer that is `None`
+    // outside the offline window, and the requeue epoch word beside it
+    // still leaves the pair one word under the base slot.
+    expected -= size_of::<usize>();
     if cfg!(feature = "client-lifecycle") {
         expected += size_of::<std::sync::Mutex<()>>() + size_of::<Option<Arc<()>>>();
     }
@@ -4020,6 +3786,16 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The fatal-sync outcome gate is test-only too; charge its cell by
     // representation rather than raising the fixed base.
     expected += size_of::<std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>>();
+    // Retry admission carries its semaphore and saturation counter inline;
+    // derive their cost from the representations rather than raising the base.
+    expected += size_of::<Arc<async_lock::Semaphore>>() + size_of::<AtomicUsize>();
+    // With ureq-client the typed slot keeps the old 16 B size and the erased
+    // accessor handle adds another 16 B; charge that handle rather than
+    // raising the base. Without the feature there is no direct arm and no
+    // erased handle field, and the enum occupies the old slot exactly.
+    if cfg!(feature = "ureq-client") {
+        expected += size_of::<crate::http::AnyHttpClient>();
+    }
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
@@ -4690,6 +4466,11 @@ struct DropSpawnRuntime;
 
 #[async_trait::async_trait]
 impl Runtime for DropSpawnRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -5763,45 +5544,6 @@ async fn memory_report_counts_the_offline_device_sync_queue() {
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 }
 
-#[tokio::test]
-async fn memory_report_counts_lid_pn_hashes_and_persisted_pairs() {
-    let client = crate::test_utils::create_test_client_with_name("lid_pn_side_maps").await;
-    let before = client.memory_report().await;
-    assert_eq!(before.lid_pn_contact_hash_entries.entries, 0);
-    assert_eq!(before.lid_pn_persisted_entries.entries, 0);
-
-    let entry = crate::lid_pn_cache::LidPnEntry::new(
-        "100000000000002".to_string(),
-        "19045550180".to_string(),
-        LearningSource::Usync,
-    );
-    client.lid_pn_cache.add(&entry).await;
-    client
-        .lid_pn_cache
-        .mark_persisted(&entry.phone_number, &entry.lid)
-        .await;
-
-    let report = client.memory_report().await;
-    assert_eq!(
-        report.lid_pn_contact_hash_entries.entries, 2,
-        "both sides of a pair are hash-indexed"
-    );
-    assert_eq!(report.lid_pn_persisted_entries.entries, 1);
-    assert!(report.lid_pn_contact_hash_entries.bytes > 0);
-    assert_eq!(report.lid_pn_persisted_entries.bytes, 0);
-    assert!(
-        report.lid_pn_contact_hash_entries.bytes < report.lid_pn_lid_entries.bytes,
-        "a side map must not re-charge the payload the entry map already counts"
-    );
-    let names: Vec<&str> = report
-        .unbounded_counts()
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
-    assert!(names.contains(&"lid_pn_contact_hash_entries"));
-    assert!(names.contains(&"lid_pn_persisted_entries"));
-}
-
 /// Backlog remains visible even though admission is now structurally bounded.
 #[tokio::test]
 async fn memory_report_sums_chat_lane_backlog() {
@@ -5975,7 +5717,7 @@ async fn startup_maintenance_sweeps_expired_secrets_without_a_connection() {
                 chat: "19045550180@s.whatsapp.net".into(),
                 sender: "19045550180@s.whatsapp.net".into(),
                 msg_id: "STARTUP_NEVER".into(),
-                secret: [1u8; 32],
+                secret: crate::MessageSecret::from_bytes([1u8; 32]),
                 expires_at: 0,
                 message_ts: 0,
             },
@@ -5983,7 +5725,7 @@ async fn startup_maintenance_sweeps_expired_secrets_without_a_connection() {
                 chat: "19045550180@s.whatsapp.net".into(),
                 sender: "19045550180@s.whatsapp.net".into(),
                 msg_id: "STARTUP_FUTURE".into(),
-                secret: [2u8; 32],
+                secret: crate::MessageSecret::from_bytes([2u8; 32]),
                 expires_at: now + 86_400,
                 message_ts: 0,
             },
@@ -5991,7 +5733,7 @@ async fn startup_maintenance_sweeps_expired_secrets_without_a_connection() {
                 chat: "19045550180@s.whatsapp.net".into(),
                 sender: "19045550180@s.whatsapp.net".into(),
                 msg_id: "STARTUP_EXPIRED".into(),
-                secret: [3u8; 32],
+                secret: crate::MessageSecret::from_bytes([3u8; 32]),
                 expires_at: now - 86_400,
                 message_ts: 0,
             },
@@ -6475,6 +6217,12 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
     use crate::client::{PhashWaiter, ResponseWaiter, ResponseWaiterMap};
     use futures::channel::oneshot;
 
+    use std::mem::{align_of, size_of};
+    type GroupSnapshot = crate::send::group_repair::GroupSendSnapshot;
+    assert!(
+        size_of::<ResponseWaiter>()
+            <= size_of::<(PhashWaiter, Box<GroupSnapshot>)>() + align_of::<ResponseWaiter>()
+    );
     let mut map = ResponseWaiterMap::default();
     let waiter = |registered_epoch: u64| {
         ResponseWaiter::Phash(PhashWaiter {
@@ -7667,7 +7415,8 @@ mod ensure_sessions_concurrency {
             crate::test_utils::answer_iq(&client, &id, &response).await;
             let outcome = task.await.unwrap().unwrap();
             assert_eq!(outcome.bundles.len(), if explicit_primary { 3 } else { 2 });
-            let expected = *keys.identity.public_key().public_key_bytes();
+            let expected =
+                crate::IdentityKeyBytes::from_bytes(*keys.identity.public_key().public_key_bytes());
             assert_eq!(
                 client.cached_adv_account_identity(&primary).await.unwrap(),
                 Some(expected)
@@ -7692,6 +7441,7 @@ mod ensure_sessions_concurrency {
                     client.as_ref(),
                     companion,
                     outcome.bundles.get(companion).unwrap(),
+                    &wacore::client::context::SessionLockGuard::none(),
                 )
                 .await
                 .unwrap();
@@ -7777,6 +7527,7 @@ mod ensure_sessions_concurrency {
                 client.as_ref(),
                 companion,
                 outcome.bundles.get(companion).unwrap(),
+                &wacore::client::context::SessionLockGuard::none(),
             )
             .await
             .unwrap();
@@ -7785,7 +7536,9 @@ mod ensure_sessions_concurrency {
             raw.load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*keys.identity.public_key().public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *keys.identity.public_key().public_key_bytes()
+            ))
         );
         assert_eq!(transport.sent().len(), 1);
         client.signal_shutdown_sync();
@@ -7829,7 +7582,9 @@ mod ensure_sessions_concurrency {
         assert!(result.is_err());
         assert_eq!(
             client.cached_adv_account_identity(&primary).await.unwrap(),
-            Some(*newer.public_key.public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *newer.public_key.public_key_bytes()
+            ))
         );
         assert!(
             !client
@@ -7974,7 +7729,9 @@ mod ensure_sessions_concurrency {
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*keys.identity.public_key().public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *keys.identity.public_key().public_key_bytes()
+            ))
         );
         let next = primary.with_device(3);
         let running = client.clone();
@@ -9648,7 +9405,7 @@ async fn offline_resume_inactivity_timeout_completes_the_drain() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    arm_offline_drain(&client, 711, 5).await;
+    arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     offline_resume::spawn_inactivity_watchdog(
         Arc::clone(&client),
@@ -9673,7 +9430,7 @@ async fn offline_resume_inactivity_timer_is_rearmed_by_progress() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    arm_offline_drain(&client, 711, 5).await;
+    arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     let timeout = Duration::from_millis(30);
     offline_resume::spawn_inactivity_watchdog(Arc::clone(&client), generation, timeout);
@@ -10115,9 +9872,9 @@ async fn repeated_offline_previews_do_not_restart_the_pull() {
         1
     );
 
-    // The server repeats the preview with an added count, well inside the
-    // window of the first preview. It adds to the announcement and leaves the
-    // booked and processed counts alone, and it sends no batch of its own.
+    // The server repeats the preview with an added count. It adds to the
+    // announcement and leaves the booked and processed counts alone, and it
+    // sends no batch of its own.
     client
         .process_node(node_to_owned_ref(offline_preview(400)))
         .await;
@@ -10199,10 +9956,9 @@ async fn repeated_offline_previews_do_not_restart_the_pull() {
     );
 }
 
-/// A drain small enough to reach its first announced total inside the
-/// accumulation window stops counting there. An incremental preview in the
-/// same window adds items, and counting resumes for them without resetting
-/// what was already processed.
+/// A drain small enough to reach its first announced total stops counting
+/// there. An incremental preview adds items whenever it lands, and counting
+/// resumes for them without resetting what was already processed.
 #[tokio::test]
 async fn an_incremental_preview_extends_a_drain_that_reached_its_first_total() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
@@ -10717,12 +10473,8 @@ async fn group_notifications_queued_in_a_lane_obey_the_same_bound() {
     .await;
 }
 
-/// Review of whatsapp-rust#1814: a watchdog window without a stanza does not
-/// mean the server dropped what it still owes. The resume completes as it did
-/// before pacing, but no request leaves on top of the late responses, so they
-/// can never add up to a third batch in one lane.
 #[tokio::test(start_paused = true)]
-async fn silence_does_not_forgive_responses_the_server_still_owes() {
+async fn silence_with_unbooked_backlog_does_not_complete_the_drain() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
     client.enter_drain_mode_for_tests();
     let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
@@ -10744,14 +10496,21 @@ async fn silence_does_not_forgive_responses_the_server_still_owes() {
         offline_batch_requests(&recorder).len() == 2
     })
     .await;
-    // The second batch's first stanza parks the third request: 398 are owed.
+    // The second batch's first stanza parks the third request: 398 are owed
+    // and 600 are still unbooked.
     client.process_node(offline_receipt(&chat, 1)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(client.offline_batch.unbooked() > 0);
 
     tokio::time::sleep(Duration::from_secs(121)).await;
     assert!(
-        client.offline_sync_completed.load(Ordering::Acquire),
-        "with nothing in a lane, silence still completes the resume"
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "silence must not complete a drain with unbooked backlog"
+    );
+    assert_ne!(
+        client.offline_batch.stanza_activity(),
+        u64::MAX,
+        "a drain held open by unbooked backlog is not claimed as inactive"
     );
     assert_eq!(
         offline_batch_requests(&recorder),
@@ -10759,13 +10518,51 @@ async fn silence_does_not_forgive_responses_the_server_still_owes() {
         "silence must not release a request while 398 stanzas are still owed"
     );
 
-    // The late responses arrive after all; nothing else was asked for.
+    // The late responses arrive after all; nothing else was asked for, and
+    // the drain is still the one silence refused to complete.
     for id in 0..398 {
         client.process_node(offline_message(&chat, id)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(offline_batch_requests(&recorder), vec![200, 200]);
     assert_eq!(lane.queue_tx.len(), 398);
+    assert!(!client.offline_sync_completed.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_watchdog_window_resends_a_failed_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the resume's first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    let booked = client.offline_batch.outstanding();
+    client.offline_batch.mark_failed_pull();
+
+    // Two watchdog windows of silence: the first resends the failed pull.
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    crate::test_utils::poll_until("the watchdog's resend of the failed pull", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        booked,
+        "the resend asks for the batch already booked"
+    );
+    assert_eq!(client.offline_batch.failed_pulls(), 0);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "the watchdog resends instead of completing"
+    );
 }
 
 /// Review of whatsapp-rust#1814: a message a stanza interceptor claims never
@@ -10879,8 +10676,8 @@ async fn quiescence_collectors_cannot_split_the_drain_pool() {
     *client.message_processing_semaphore.lock().unwrap() = MessagePermitSemaphore::drain(2);
     let first_stanza = client.acquire_message_processing_permit().await;
     let second_stanza = client.acquire_message_processing_permit().await;
-    let mut first = Box::pin(client.acquire_message_quiescence());
-    let mut second = Box::pin(client.acquire_message_quiescence());
+    let mut first = std::pin::pin!(client.acquire_message_quiescence());
+    let mut second = std::pin::pin!(client.acquire_message_quiescence());
     assert!(futures::poll!(first.as_mut()).is_pending());
     assert!(futures::poll!(second.as_mut()).is_pending());
     drop(first_stanza);

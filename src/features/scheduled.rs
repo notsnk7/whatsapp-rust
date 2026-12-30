@@ -566,11 +566,15 @@ impl<'a> Scheduled<'a> {
                     stanza_type: Some(stanza_type),
                     send_scope: Some(send_scope),
                     caller_ack: Some(&mut ack_context),
-                    send_observer: Some(Box::new(ScheduledWriteObserver {
-                        handoff: Arc::clone(&handoff),
-                        runtime: Arc::clone(&client.runtime),
-                        cancel,
-                    })),
+                    send_observer: Some(Box::new(
+                        crate::send_observer::InternalSendObserver::Scheduled(
+                            ScheduledWriteObserver {
+                                handoff: Arc::clone(&handoff),
+                                runtime: Arc::clone(&client.runtime),
+                                cancel,
+                            },
+                        ),
+                    )),
                     creation_sender: capture_author.then_some(&mut author),
                     ..Default::default()
                 },
@@ -684,6 +688,21 @@ fn settle_scheduled_ack(
         && let Some(client) = client
     {
         rollback_done = client.check_scheduled_phash(ack, repair, None);
+    }
+    // An accepted scheduled ack binds audience evidence through
+    // the same owning writer as ordinary group acks, whatever its
+    // phash says. Admission is independent of SKDM marking: a warm
+    // publish that distributed to no new device still binds.
+    // Mismatch and rejection keep their existing handling below.
+    if to.is_group()
+        && matches!(result, ScheduledAcknowledgement::Accepted)
+        && let Some(client) = client
+        && let Some(snapshot) = context
+            .repair
+            .as_ref()
+            .and_then(|repair| repair.group.as_ref())
+    {
+        client.spawn_audience_bind(snapshot, to, message_id);
     }
     // An accepted group ack confirms the SKDM delivery this attempt
     // marked, which is the settlement an older owed cleanup waits
@@ -1062,7 +1081,7 @@ struct CancelRepair {
     target: MessageId,
 }
 
-struct ScheduledWriteObserver {
+pub(crate) struct ScheduledWriteObserver {
     handoff: Arc<ScheduledAckHandoff>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
     cancel: Option<CancelRepair>,
@@ -1386,14 +1405,14 @@ impl Drop for ScheduledWireGuard {
 pub(crate) struct ScheduledWire {
     retry: ScheduledRetry,
     reporting_content: Option<Vec<u8>>,
-    message_secret: [u8; 32],
+    message_secret: wacore::types::message_secret::MessageSecret,
 }
 
 impl ScheduledWire {
     pub(crate) fn new(
         retry: ScheduledRetry,
         reporting_content: Option<Vec<u8>>,
-        message_secret: [u8; 32],
+        message_secret: wacore::types::message_secret::MessageSecret,
     ) -> Self {
         Self {
             retry,
@@ -1412,7 +1431,9 @@ impl ScheduledWire {
         key: &ScheduledRevealKey,
     ) -> Result<Node, SendError> {
         let envelope = ScheduledMessage::from_message(message).ok_or_else(|| {
-            SendError::InvalidRequest("scheduled repair needs a reveal envelope".into())
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                crate::error::MissingMaterial::RevealEnvelope,
+            ))
         })?;
         Ok(scheduled::schedule_meta(
             self.retry.scheduled_at as u64,
@@ -1428,7 +1449,7 @@ impl ScheduledWire {
         id: &str,
         group: Option<&Jid>,
         own: Option<&Jid>,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<wacore::types::message_secret::MessageSecret> {
         let remote = match group {
             Some(group) => Some(group.clone()),
             None => stanza.attrs().optional_jid("to"),
@@ -1772,7 +1793,7 @@ mod tests {
                 scheduled_at: 1,
             },
             None,
-            [7u8; 32],
+            crate::MessageSecret::from_bytes([7u8; 32]),
         ))));
         let wire = cell
             .lock()
@@ -2317,7 +2338,7 @@ mod tests {
                 scheduled_at: 1,
             },
             None,
-            [7u8; 32],
+            crate::MessageSecret::from_bytes([7u8; 32]),
         ))));
         let wire = cell
             .lock()

@@ -28,6 +28,7 @@ const MAX_PENDING_LINK_PREVIEWS: usize = 32;
 const LINK_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_LINK_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINK_PREVIEW_CACHE_ENTRIES: usize = 128;
+const SETTINGS_BACKFILL_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_LINK_PREVIEW_TIMEOUT_SECS: i64 = 7;
 const MAX_LINK_PREVIEW_TIMEOUT_SECS: i64 = 30;
 
@@ -176,6 +177,17 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = start + 1;
             continue;
         };
+        // A scheme glued to a preceding letter, digit or `+` belongs to a
+        // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
+        // Only the candidate is rejected: a later scheme with a real left
+        // boundary still previews, wherever it sits.
+        if start > 0
+            && let Some(prev) = text[..start].chars().next_back()
+            && (prev.is_alphanumeric() || prev == '+')
+        {
+            search_from = start + scheme_len;
+            continue;
+        }
         while span < excluded.len() && start >= excluded[span].1 {
             span += 1;
         }
@@ -311,19 +323,68 @@ struct LinkPreviewScope {
     pn_user: Option<String>,
 }
 
+/// How far the owner's send progressed. Before `SentUnwritten`, an owner
+/// leaving means the phone may never receive anything, so attached
+/// waiters fail fast. After it, the phone may still answer the original
+/// stanza, so the ask transfers to remaining waiters. `Written` is the
+/// socket write itself succeeding, as opposed to merely starting: a
+/// handoff whose write then fails must settle the ask, because no answer
+/// can arrive for a frame that never reached the phone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendProgress {
+    Unsent,
+    SentUnwritten,
+    Written,
+}
+
+/// One pending ask's phase. The response exists only once settled, and
+/// the send progress survives settling because the socket observer's
+/// discard check still reads it.
+enum PendingPhase {
+    Open(SendProgress),
+    Settled {
+        progress: SendProgress,
+        response: Option<Arc<PdoLinkPreviewResponse>>,
+    },
+}
+
+impl PendingPhase {
+    fn progress(&self) -> SendProgress {
+        match self {
+            Self::Open(progress) | Self::Settled { progress, .. } => *progress,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        matches!(self, Self::Settled { .. })
+    }
+
+    fn response(&self) -> Option<&Arc<PdoLinkPreviewResponse>> {
+        match self {
+            Self::Settled { response, .. } => response.as_ref(),
+            Self::Open(_) => None,
+        }
+    }
+
+    fn settle(&mut self, response: Option<Arc<PdoLinkPreviewResponse>>) {
+        *self = Self::Settled {
+            progress: self.progress(),
+            response,
+        };
+    }
+}
+
 struct PendingInner {
-    settled: bool,
-    /// The owner finished sending the request to the phone. Before this,
-    /// an owner leaving means the phone may never receive anything, so
-    /// attached waiters fail fast. After it, the phone may still answer
-    /// the original stanza, so the ask transfers to remaining waiters.
-    sent: bool,
-    /// The socket write itself succeeded, as opposed to merely starting.
-    /// A handoff whose write then fails must settle the ask: no answer
-    /// can arrive for a frame that never reached the phone.
-    written: bool,
-    response: Option<Arc<PdoLinkPreviewResponse>>,
+    phase: PendingPhase,
     waiters: usize,
+}
+
+/// Whether a claimant owns the ask (and must send it) or attached to an
+/// ask another caller already owns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimRole {
+    Owner,
+    Attached,
 }
 
 pub(crate) struct PendingLinkPreview {
@@ -358,11 +419,19 @@ impl PendingLinkPreview {
     }
 
     fn mark_sent(&self) {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).sent = true;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let PendingPhase::Open(progress @ SendProgress::Unsent) = &mut inner.phase {
+            *progress = SendProgress::SentUnwritten;
+        }
     }
 
     fn mark_written(&self) {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).written = true;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut inner.phase {
+            PendingPhase::Open(progress) | PendingPhase::Settled { progress, .. } => {
+                *progress = SendProgress::Written;
+            }
+        }
     }
 
     /// Settle empty when the socket dropped the frame after handoff but
@@ -370,11 +439,10 @@ impl PendingLinkPreview {
     /// attached waiters now beats their timeouts.
     fn settle_send_failed(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.settled || !inner.sent || inner.written {
+        if !matches!(inner.phase, PendingPhase::Open(SendProgress::SentUnwritten)) {
             return;
         }
-        inner.settled = true;
-        inner.response = None;
+        inner.phase.settle(None);
         drop(inner);
         self.settled_event.notify(usize::MAX);
     }
@@ -384,8 +452,7 @@ impl PendingLinkPreview {
     /// and see a failure rather than hanging until their own timeout.
     fn settle_without_response(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.settled = true;
-        inner.response = None;
+        inner.phase.settle(None);
         drop(inner);
         self.settled_event.notify(usize::MAX);
     }
@@ -396,11 +463,10 @@ impl PendingLinkPreview {
     /// a waiter may already be converting.
     fn settle_with(&self, response: Arc<PdoLinkPreviewResponse>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.settled {
+        if inner.phase.is_settled() {
             return;
         }
-        inner.settled = true;
-        inner.response = Some(response);
+        inner.phase.settle(Some(response));
         drop(inner);
         self.settled_event.notify(usize::MAX);
     }
@@ -454,14 +520,134 @@ impl CacheInner {
     }
 }
 
+/// Single-flight gate for the one-time settings backfill. `Arc`-shared so
+/// the claim guard can outlive the borrow that took it: a backfill started
+/// from a synchronous getter runs in a spawned task, and a cancelled owner
+/// must still release the claim through the guard's drop.
+#[derive(Default)]
+struct SettingsBackfillGate {
+    inner: Mutex<SettingsBackfillGateInner>,
+    done: event_listener::Event,
+}
+
+#[derive(Default)]
+struct SettingsBackfillGateInner {
+    running: Option<u64>,
+    next_claim: u64,
+    retry_after: Option<wacore::time::Instant>,
+}
+
+enum SettingsBackfillClaim {
+    Run(SettingsBackfillGuard),
+    Wait(event_listener::EventListener),
+    Skip,
+}
+
+/// How a backfill claim ended, as read by the guard's drop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackfillOutcome {
+    /// Still running; dropping now is a cancellation.
+    Running,
+    /// Inline fallback only: dropping the caller mid-replay is its
+    /// choice, not a failed attempt, so the next use retries at once
+    /// instead of waiting out the failure cooldown. `settle` replaces
+    /// it, so a completed unsettled run still cools down.
+    CancelledWithoutCooldown,
+    Settled,
+    Failed,
+}
+
+/// Releases the backfill claim on drop, settled or not, so a cancelled
+/// owner cannot strand every later first use behind a claim nobody holds.
+struct SettingsBackfillGuard {
+    gate: Arc<SettingsBackfillGate>,
+    claim: u64,
+    outcome: BackfillOutcome,
+    // The cooldown is measured from completion, sampled on the
+    // runtime clock at drop: an attempt that itself outlasts the
+    // cooldown must not wake its waiters into an immediate retry.
+    runtime: Arc<dyn wacore::runtime::Runtime>,
+}
+
+impl SettingsBackfillGuard {
+    fn settle(mut self, outcome: BackfillOutcome) {
+        self.outcome = outcome;
+    }
+
+    /// Release without a cooldown: the attempt never ran (no executor
+    /// reachable from the calling thread), so a later use on a thread
+    /// that can spawn must not wait out a failure that never happened.
+    fn release_without_cooldown(self) {
+        self.settle(BackfillOutcome::Settled);
+    }
+}
+
+impl Drop for SettingsBackfillGuard {
+    fn drop(&mut self) {
+        {
+            let mut inner = self
+                .gate
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.running == Some(self.claim) {
+                inner.running = None;
+                inner.retry_after = if matches!(
+                    self.outcome,
+                    BackfillOutcome::Settled | BackfillOutcome::CancelledWithoutCooldown
+                ) {
+                    None
+                } else {
+                    Some(self.runtime.monotonic_time() + SETTINGS_BACKFILL_RETRY_COOLDOWN)
+                };
+            }
+        }
+        self.gate.done.notify(usize::MAX);
+    }
+}
+
 /// Pending asks and the preview cache, built on first use.
 #[derive(Default)]
 pub(crate) struct LinkPreviewState {
     pending: Mutex<PendingMap>,
     cache: Mutex<CacheInner>,
+    settings_backfill: Arc<SettingsBackfillGate>,
 }
 
 impl LinkPreviewState {
+    fn claim_settings_backfill(
+        &self,
+        now: wacore::time::Instant,
+        runtime: &Arc<dyn wacore::runtime::Runtime>,
+    ) -> SettingsBackfillClaim {
+        let mut inner = self
+            .settings_backfill
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.running.is_some() {
+            // Listened under the lock: the owner's drop clears `running`
+            // under the same lock before notifying, so this listener is
+            // registered before that notify can fire.
+            return SettingsBackfillClaim::Wait(self.settings_backfill.done.listen());
+        }
+        if inner
+            .retry_after
+            .is_some_and(|retry_after| retry_after > now)
+        {
+            return SettingsBackfillClaim::Skip;
+        }
+        let claim = inner.next_claim;
+        inner.next_claim = inner.next_claim.wrapping_add(1);
+        inner.running = Some(claim);
+        SettingsBackfillClaim::Run(SettingsBackfillGuard {
+            gate: Arc::clone(&self.settings_backfill),
+            claim,
+            outcome: BackfillOutcome::Running,
+            runtime: Arc::clone(runtime),
+        })
+    }
+
     fn claim(
         &self,
         key: LinkPreviewKey,
@@ -497,7 +683,8 @@ impl LinkPreviewState {
                         .inner
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .settled;
+                        .phase
+                        .is_settled();
                     if !settled {
                         entry.settle_without_response();
                     }
@@ -514,10 +701,7 @@ impl LinkPreviewState {
             pn_user: scope.pn_user.clone(),
             generation: scope.generation,
             inner: Mutex::new(PendingInner {
-                settled: false,
-                sent: false,
-                written: false,
-                response: None,
+                phase: PendingPhase::Open(SendProgress::Unsent),
                 waiters: 1,
             }),
             settled_event: event_listener::Event::new(),
@@ -573,11 +757,11 @@ impl LinkPreviewState {
     /// transfers the ask: the phone may still answer the original stanza,
     /// so remaining waiters keep waiting on it. An unsettled ask whose
     /// last waiter leaves is removed along with it.
-    fn abandon(&self, entry: &Arc<PendingLinkPreview>, owner: bool) {
+    fn abandon(&self, entry: &Arc<PendingLinkPreview>, role: ClaimRole) {
         let notify = {
             let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let mut inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.settled {
+            if inner.phase.is_settled() {
                 inner.waiters = inner.waiters.saturating_sub(1);
                 // The last waiter to leave retires the answered ask,
                 // whoever owned it. Otherwise a caller that returns early
@@ -593,7 +777,7 @@ impl LinkPreviewState {
                     map.by_stanza.remove(&entry.stanza_id);
                 }
                 false
-            } else if owner && !inner.sent {
+            } else if role == ClaimRole::Owner && inner.phase.progress() == SendProgress::Unsent {
                 if map
                     .by_stanza
                     .get(&entry.stanza_id)
@@ -601,8 +785,7 @@ impl LinkPreviewState {
                 {
                     map.by_stanza.remove(&entry.stanza_id);
                 }
-                inner.settled = true;
-                inner.response = None;
+                inner.phase.settle(None);
                 true
             } else {
                 inner.waiters = inner.waiters.saturating_sub(1);
@@ -713,7 +896,7 @@ enum LinkPreviewWait {
 struct PendingGuard<'a> {
     state: &'a LinkPreviewState,
     entry: Arc<PendingLinkPreview>,
-    owner: bool,
+    role: ClaimRole,
 }
 
 /// Marks the ask sent when the socket queues the frame: the sender
@@ -723,7 +906,7 @@ struct PendingGuard<'a> {
 /// settles the ask empty so attached waiters wake at once instead of
 /// waiting out their timeouts on a request that never reached the
 /// phone.
-struct SentMarkingObserver {
+pub(crate) struct SentMarkingObserver {
     entry: Arc<PendingLinkPreview>,
     client: std::sync::Weak<Client>,
 }
@@ -740,7 +923,9 @@ impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            inner.waiters == 0 && inner.response.is_none() && !inner.written
+            inner.waiters == 0
+                && inner.phase.response().is_none()
+                && inner.phase.progress() != SendProgress::Written
         };
         if no_waiter {
             return true;
@@ -776,7 +961,7 @@ impl Drop for SentMarkingObserver {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        self.state.abandon(&self.entry, self.owner);
+        self.state.abandon(&self.entry, self.role);
     }
 }
 
@@ -858,7 +1043,248 @@ impl Client {
     }
 
     fn link_previews_now_disabled(&self) -> bool {
-        self.app_state_settings().link_previews_disabled() == Some(true)
+        self.app_state_settings().link_previews_disabled_snapshot() == Some(true)
+    }
+
+    pub(crate) fn link_preview_settings_bootstrapped(&self) -> bool {
+        self.persistence_manager
+            .link_preview_settings_snapshot()
+            .is_some_and(|settings| settings.link_preview_bootstrapped())
+    }
+
+    pub(crate) fn link_preview_snapshot_pending(&self) -> bool {
+        self.persistence_manager
+            .link_preview_settings_snapshot()
+            .is_some_and(|settings| settings.link_preview_snapshot_pending())
+    }
+
+    /// `regular` reached its head. If a snapshot page was applied
+    /// earlier with pages owed, that settles the settings now; a
+    /// resume sync that finished the tail must not leave the pending
+    /// bit for first use to sync again.
+    pub(crate) async fn note_regular_sync_completed(&self) {
+        if self.link_preview_snapshot_pending() {
+            self.note_regular_snapshot_applied().await;
+        }
+    }
+
+    /// A whole `regular` replay applied its snapshot but later pages
+    /// are still owed. Recorded so settling at first use only syncs
+    /// incrementally to the head instead of replaying the snapshot
+    /// again, while the bootstrapped mark itself waits for the final
+    /// page that can still carry a newer setting.
+    pub(crate) async fn note_regular_snapshot_page_applied(&self) {
+        if self.link_preview_settings_bootstrapped() || self.link_preview_snapshot_pending() {
+            return;
+        }
+        if let Err(error) = self
+            .persistence_manager
+            .mark_link_preview_snapshot_pending()
+            .await
+        {
+            debug!("Link-preview snapshot-pending mark failed; first use will replay: {error}");
+        }
+    }
+
+    /// A whole `regular` snapshot has been applied, so the settings it
+    /// carries (or their absence) are already persisted and no backfill
+    /// replay is owed. Called by every snapshot-apply path; the check
+    /// first keeps it a snapshot read once the mark is set.
+    #[inline(never)]
+    pub(crate) async fn note_regular_snapshot_applied(&self) {
+        if self.link_preview_settings_bootstrapped() {
+            return;
+        }
+        if let Err(error) = self
+            .persistence_manager
+            .mark_link_preview_settings_bootstrapped()
+            .await
+        {
+            debug!("Link-preview settings bootstrap mark failed; first use will retry: {error}");
+        }
+    }
+
+    /// Replay `regular` once for an account that synced it before the
+    /// persisted link-preview settings existed. Their saved cursor means
+    /// incremental sync will never redeliver the unchanged setting or
+    /// flag list. Returns whether the question is settled: the mark is
+    /// set, so no later use replays again.
+    ///
+    /// Scope-bound to the connection that asked: a drop mid-replay
+    /// reports retryable instead of parking on the next connection or
+    /// rebuilding on a replacement. No stored version is not a reason
+    /// to skip — it is also the state a failed rebuild leaves behind,
+    /// and the snapshot this asks for is what settles either case. A
+    /// snapshot already in flight is waited on, and the rebuild is
+    /// skipped if it settled the mark while waiting.
+    #[inline(never)]
+    async fn run_link_preview_settings_backfill(&self) -> BackfillOutcome {
+        if self.link_preview_settings_bootstrapped() {
+            return BackfillOutcome::Settled;
+        }
+        let account = Self::account_label(&self.persistence_manager.get_device_snapshot());
+        if account.is_empty() || !self.can_reach_server() {
+            return BackfillOutcome::Failed;
+        }
+        // A snapshot already applied with pages still owed only needs
+        // the incremental tail; rebuilding would replay what was
+        // already delivered.
+        let snapshot_pending = self.link_preview_snapshot_pending();
+        let scope = self.sync_scope(None);
+        let (outcome, error) = self
+            .sync_collections_batched_plan_with_outcome(
+                vec![wacore::appstate::patch_decode::WAPatchName::Regular],
+                scope,
+                crate::client::BatchedSyncPlan {
+                    request: crate::client::BatchedSyncRequest {
+                        mode: if snapshot_pending {
+                            crate::client::BatchedSyncMode::Incremental
+                        } else {
+                            crate::client::BatchedSyncMode::Rebuild
+                        },
+                        holder_wait: crate::client::SyncHolderWait::WaitForHolder,
+                    },
+                    rebuild_skip: crate::client::RebuildSkipPolicy::IfLinkPreviewSettled,
+                },
+            )
+            .await;
+        if error.is_none() && outcome.all_synced() {
+            // The snapshot apply marks the bootstrap itself. The
+            // account recheck keeps a mark earned by one account
+            // from settling another that paired in between.
+            if Self::account_label(&self.persistence_manager.get_device_snapshot()) != account {
+                return BackfillOutcome::Failed;
+            }
+            if snapshot_pending {
+                // The snapshot was already applied and this sync
+                // reached the head, so the settings are settled.
+                self.note_regular_snapshot_applied().await;
+            }
+            // A patches-only answer to the snapshot request synced
+            // without replaying the settings, so it leaves the mark
+            // unset and this returns false: a later use retries.
+            return if self.link_preview_settings_bootstrapped() {
+                BackfillOutcome::Settled
+            } else {
+                BackfillOutcome::Failed
+            };
+        }
+        debug!("Link-preview settings backfill did not settle; will retry on a later use");
+        BackfillOutcome::Failed
+    }
+
+    /// Spawn the claimed backfill detached from any caller, so dropping
+    /// a preview call (a timeout, a plain-text send giving up) cannot
+    /// interrupt the replay halfway through standing the collection
+    /// down. On failure the claim is handed back still running, so
+    /// waiters never observe a released claim before the caller
+    /// decides what to do with it.
+    fn spawn_link_preview_settings_backfill(
+        &self,
+        guard: SettingsBackfillGuard,
+    ) -> Result<event_listener::EventListener, SettingsBackfillGuard> {
+        let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
+            return Err(guard);
+        };
+        // Listened before spawning: the guard's drop notifies, and a
+        // listener created after that notify would wait forever.
+        let done = self.link_preview_state().settings_backfill.done.listen();
+        // The guard rides in a slot the task empties when it starts:
+        // a future dropped unspawned leaves the guard recoverable
+        // instead of releasing the claim into a cooldown.
+        let slot = Arc::new(Mutex::new(Some(guard)));
+        let task_slot = Arc::clone(&slot);
+        let spawned = self.runtime.try_spawn_detached(Box::pin(async move {
+            let guard = task_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("backfill guard present until the task starts");
+            let outcome = client.run_link_preview_settings_backfill().await;
+            guard.settle(outcome);
+        }));
+        if spawned {
+            Ok(done)
+        } else {
+            Err(slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("unspawned backfill guard still in its slot"))
+        }
+    }
+
+    /// Settle the settings before an async first use reads them. The
+    /// replay runs detached; this waits for it, or for a concurrent
+    /// one, instead of duplicating it. A failed replay cools down
+    /// instead of running on every call, and the caller proceeds with
+    /// whatever settings are already known.
+    #[inline(never)]
+    pub(crate) async fn ensure_link_preview_settings(&self) {
+        if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
+            return;
+        }
+        loop {
+            match self
+                .link_preview_state()
+                .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
+            {
+                SettingsBackfillClaim::Run(guard) => {
+                    match self.spawn_link_preview_settings_backfill(guard) {
+                        Ok(done) => done.await,
+                        // Detached first, so dropping this caller
+                        // cannot interrupt the replay. A runtime that
+                        // cannot spawn from here — this future is
+                        // polled outside its executor — runs the replay
+                        // inline under the same claim instead of
+                        // leaving the settings stale or panicking in
+                        // a guaranteed spawn. A panic from an
+                        // executor-bound runtime polled outside its
+                        // executor settles as a failed attempt; the
+                        // next use inside it replays from the
+                        // snapshot the stand-down left owed.
+                        Err(mut guard) => {
+                            use futures::FutureExt as _;
+                            guard.outcome = BackfillOutcome::CancelledWithoutCooldown;
+                            let outcome = std::panic::AssertUnwindSafe(
+                                self.run_link_preview_settings_backfill(),
+                            )
+                            .catch_unwind()
+                            .await
+                            .unwrap_or(BackfillOutcome::Failed);
+                            guard.settle(outcome);
+                        }
+                    }
+                }
+                SettingsBackfillClaim::Wait(done) => done.await,
+                SettingsBackfillClaim::Skip => return,
+            }
+            if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
+                return;
+            }
+        }
+    }
+
+    /// Start the backfill behind a synchronous first read of the
+    /// settings. The read itself answers from what is already known;
+    /// the replay lands in the persisted record for the next one.
+    /// Safe outside the executor's context: with no executor reachable
+    /// from this thread the trigger is skipped, never a panic, and a
+    /// later read retries.
+    #[inline(never)]
+    pub(crate) fn trigger_link_preview_settings_backfill(&self) {
+        if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
+            return;
+        }
+        let SettingsBackfillClaim::Run(guard) = self
+            .link_preview_state()
+            .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
+        else {
+            return;
+        };
+        if let Err(guard) = self.spawn_link_preview_settings_backfill(guard) {
+            guard.release_without_cooldown();
+        }
     }
 
     async fn wait_for_pending(
@@ -873,8 +1299,8 @@ impl Client {
             let listen = entry.settled_event.listen();
             {
                 let inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if inner.settled {
-                    return match &inner.response {
+                if inner.phase.is_settled() {
+                    return match inner.phase.response() {
                         Some(response) => LinkPreviewWait::Answered(Arc::clone(response)),
                         None => LinkPreviewWait::Failed,
                     };
@@ -933,6 +1359,22 @@ impl Client {
         if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(LinkPreviewError::InvalidUrl(url.to_string()));
         }
+        // Captured before the backfill await, like the timeout wait
+        // below: a connection replaced while it runs must not receive
+        // this ask, which was made under the old generation.
+        let captured_generation = self.link_preview_scope().generation;
+        self.ensure_link_preview_settings().await;
+        if self.link_preview_scope().generation != captured_generation {
+            return if self.link_previews_now_disabled() {
+                Err(LinkPreviewError::Disabled)
+            } else if options.minimal_fallback {
+                Ok(minimal_link_preview(url))
+            } else {
+                Err(LinkPreviewError::Failed(
+                    "connection changed while settling link preview settings".into(),
+                ))
+            };
+        }
         if self.link_previews_now_disabled() {
             return Err(LinkPreviewError::Disabled);
         }
@@ -941,7 +1383,7 @@ impl Client {
         // simply not be on the rollout that sends them, and a phone that
         // never synced flags must not read as one that refused. An explicit
         // list without the flag is the refusal.
-        let support = self.primary_link_preview_support();
+        let support = self.primary_link_preview_support_snapshot();
         let primary_supports = support.is_none_or(|(link_preview, _)| link_preview);
         if !primary_supports {
             return if options.minimal_fallback {
@@ -992,7 +1434,7 @@ impl Client {
         if self.link_previews_now_disabled() {
             return Err(LinkPreviewError::Disabled);
         }
-        let support = self.primary_link_preview_support();
+        let support = self.primary_link_preview_support_snapshot();
         if !support.is_none_or(|(link_preview, _)| link_preview) {
             return if options.minimal_fallback {
                 Ok(minimal_link_preview(url))
@@ -1037,14 +1479,18 @@ impl Client {
                 ))
             };
         }
-        let owner = matches!(claim, LinkPreviewClaim::Owner(_));
+        let role = if matches!(claim, LinkPreviewClaim::Owner(_)) {
+            ClaimRole::Owner
+        } else {
+            ClaimRole::Attached
+        };
         let entry = claim.entry();
         let _guard = PendingGuard {
             state,
             entry: Arc::clone(&entry),
-            owner,
+            role,
         };
-        if owner {
+        if role == ClaimRole::Owner {
             // Another waiter may have published the cache while this
             // caller was resolving its timeout. Recheck after claiming so
             // the race cannot send a duplicate ask.
@@ -1087,10 +1533,14 @@ impl Client {
                     crate::send::SendPipelineOptions {
                         request_id: Some(&stanza_id),
                         peer: true,
-                        send_observer: Some(Box::new(SentMarkingObserver {
-                            entry: Arc::clone(&entry),
-                            client: Arc::downgrade(self),
-                        })),
+                        send_observer: Some(Box::new(
+                            crate::send_observer::InternalSendObserver::LinkPreview(
+                                SentMarkingObserver {
+                                    entry: Arc::clone(&entry),
+                                    client: Arc::downgrade(self),
+                                },
+                            ),
+                        )),
                         ..Default::default()
                     },
                 )
@@ -1199,6 +1649,7 @@ impl Client {
         if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(LinkPreviewError::InvalidUrl(url.to_string()));
         }
+        self.ensure_link_preview_settings().await;
         if self.link_previews_now_disabled() {
             return Err(LinkPreviewError::Disabled);
         }
@@ -1224,9 +1675,9 @@ impl Client {
                 preview.hq_thumbnail = Some(
                     HqThumbnail::builder()
                         .direct_path(upload.direct_path)
-                        .thumb_hash(upload.file_sha256.to_vec())
-                        .enc_thumb_hash(upload.file_enc_sha256.to_vec())
-                        .media_key(upload.media_key.to_vec())
+                        .thumb_hash(upload.file_sha256)
+                        .enc_thumb_hash(upload.file_enc_sha256)
+                        .media_key(upload.media_key)
                         .media_key_timestamp_ms(upload.media_key_timestamp.saturating_mul(1000))
                         .maybe_width(skeleton.as_ref().and_then(|s| s.width))
                         .maybe_height(skeleton.as_ref().and_then(|s| s.height))
@@ -1269,8 +1720,19 @@ impl Client {
         options: LinkPreviewOptions,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         let text = text.into();
-        if self.app_state_settings().link_previews_disabled() != Some(true)
-            && let Some(url) = first_link_url(&text)
+        // Settle before the disabled check: a partial record can hold
+        // a stale `Some(true)` the owed backfill would correct, and
+        // skipping generation on it would never start that backfill.
+        let url = first_link_url(&text);
+        let captured_generation = self.link_preview_scope().generation;
+        if url.is_some() {
+            self.ensure_link_preview_settings().await;
+        }
+        // A replacement connection during the backfill must not
+        // inherit this send's preview ask; plain text still sends.
+        if self.link_preview_scope().generation == captured_generation
+            && self.app_state_settings().link_previews_disabled_snapshot() != Some(true)
+            && let Some(url) = url
         {
             let mut options = options;
             options.minimal_fallback = true;
@@ -1336,8 +1798,8 @@ mod tests {
         assert_eq!(state.pending_count(), 1);
         assert!(retained_bytes(&state) > 0);
 
-        state.abandon(&first.entry(), true);
-        state.abandon(&second.entry(), false);
+        state.abandon(&first.entry(), ClaimRole::Owner);
+        state.abandon(&second.entry(), ClaimRole::Attached);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
@@ -1361,8 +1823,8 @@ mod tests {
         // Answered but not yet published to the cache: the claim remains
         // until its owner removes it.
         assert_eq!(state.pending_count(), 1);
-        state.abandon(&first.entry(), false);
-        state.abandon(&second.entry(), true);
+        state.abandon(&first.entry(), ClaimRole::Attached);
+        state.abandon(&second.entry(), ClaimRole::Owner);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
@@ -1381,14 +1843,14 @@ mod tests {
         assert!(matches!(late, LinkPreviewClaim::Attached(_)));
         let late_entry = late.entry();
         let inner = late_entry.inner.lock().unwrap();
-        assert!(inner.settled);
-        assert!(inner.response.is_some());
+        assert!(inner.phase.is_settled());
+        assert!(inner.phase.response().is_some());
         drop(inner);
 
         state.remove_pending(&owner.entry());
         assert_eq!(state.pending_count(), 0);
-        state.abandon(&owner.entry(), true);
-        state.abandon(&late_entry, false);
+        state.abandon(&owner.entry(), ClaimRole::Owner);
+        state.abandon(&late_entry, ClaimRole::Attached);
         assert_eq!(retained_bytes(&state), 0);
     }
 
@@ -1401,7 +1863,7 @@ mod tests {
             let claim = state.claim(key("https://example.com/a"), stanza.clone(), &scope(1));
             assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
             assert!(state.complete(&stanza, &response, &scope(1)));
-            state.abandon(&claim.entry(), true);
+            state.abandon(&claim.entry(), ClaimRole::Owner);
             assert_eq!(state.pending_count(), 0);
         }
         assert_eq!(retained_bytes(&state), 0);
@@ -1412,13 +1874,13 @@ mod tests {
         let state = LinkPreviewState::default();
         let first = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
         let second = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
-        state.abandon(&first.entry(), false);
+        state.abandon(&first.entry(), ClaimRole::Attached);
         assert_eq!(
             state.pending_count(),
             1,
             "one waiter left, so the ask stays claimable"
         );
-        state.abandon(&second.entry(), false);
+        state.abandon(&second.entry(), ClaimRole::Attached);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
@@ -1431,20 +1893,20 @@ mod tests {
         assert!(matches!(attached, LinkPreviewClaim::Attached(_)));
 
         // The owner's future was dropped before any answer arrived.
-        state.abandon(&owner.entry(), true);
+        state.abandon(&owner.entry(), ClaimRole::Owner);
         assert_eq!(state.pending_count(), 0);
         let attached_entry = attached.entry();
         let inner = attached_entry.inner.lock().unwrap();
-        assert!(inner.settled);
-        assert!(inner.response.is_none());
+        assert!(inner.phase.is_settled());
+        assert!(inner.phase.response().is_none());
         drop(inner);
 
         // A fresh ask for the same URL sends anew instead of attaching to
         // the abandoned claim.
         let retry = state.claim(key("https://example.com/a"), "s3".into(), &scope(1));
         assert!(matches!(retry, LinkPreviewClaim::Owner(_)));
-        state.abandon(&attached.entry(), false);
-        state.abandon(&retry.entry(), true);
+        state.abandon(&attached.entry(), ClaimRole::Attached);
+        state.abandon(&retry.entry(), ClaimRole::Owner);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
@@ -1458,12 +1920,12 @@ mod tests {
         // The owner sent, then its short timeout fired. The attached
         // caller with the longer wait must not be failed by that.
         owner.entry().mark_sent();
-        state.abandon(&owner.entry(), true);
+        state.abandon(&owner.entry(), ClaimRole::Owner);
         assert_eq!(state.pending_count(), 1);
         let attached_entry = attached.entry();
         {
             let inner = attached_entry.inner.lock().unwrap();
-            assert!(!inner.settled, "transfer keeps the ask open");
+            assert!(!inner.phase.is_settled(), "transfer keeps the ask open");
         }
 
         // The phone answers the original stanza inside the attached
@@ -1471,7 +1933,7 @@ mod tests {
         let mut response = PdoLinkPreviewResponse::default();
         response.title = Some("Late answer".into());
         assert!(state.complete("s1", &response, &scope(1)));
-        state.abandon(&attached_entry, false);
+        state.abandon(&attached_entry, ClaimRole::Attached);
         state.remove_pending(&attached_entry);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
@@ -1490,19 +1952,19 @@ mod tests {
         // Owner leaves after the answer (its caller returns through the
         // disabled recheck without publishing). The attached waiter is
         // still there, so the answered ask stays claimable for it.
-        state.abandon(&owner.entry(), true);
+        state.abandon(&owner.entry(), ClaimRole::Owner);
         assert_eq!(state.pending_count(), 1);
 
         // The last waiter leaving retires it instead of stranding the
         // response in the pending map past the cache TTL.
-        state.abandon(&attached.entry(), false);
+        state.abandon(&attached.entry(), ClaimRole::Attached);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
 
         // A later caller sends anew rather than reusing the old response.
         let retry = state.claim(key("https://example.com/a"), "s3".into(), &scope(1));
         assert!(matches!(retry, LinkPreviewClaim::Owner(_)));
-        state.abandon(&retry.entry(), true);
+        state.abandon(&retry.entry(), ClaimRole::Owner);
     }
 
     #[test]
@@ -1518,12 +1980,12 @@ mod tests {
         let entry = owner.entry();
         let inner = entry.inner.lock().unwrap();
         assert_eq!(
-            inner.response.as_ref().and_then(|r| r.title.as_deref()),
+            inner.phase.response().and_then(|r| r.title.as_deref()),
             Some("First")
         );
         drop(inner);
         state.remove_pending(&entry);
-        state.abandon(&entry, true);
+        state.abandon(&entry, ClaimRole::Owner);
         assert_eq!(state.pending_count(), 0);
     }
 
@@ -1536,7 +1998,7 @@ mod tests {
         let entry = owner.entry();
         // Before handoff, an owner leaving settles the ask empty.
         let early = state.claim(key("https://example.com/early"), "s3".into(), &scope(1));
-        state.abandon(&early.entry(), true);
+        state.abandon(&early.entry(), ClaimRole::Owner);
         assert_eq!(state.pending_count(), 1);
 
         // At handoff the socket worker owns the frame even if this caller
@@ -1546,13 +2008,13 @@ mod tests {
             client: std::sync::Weak::new(),
         }
         .sending();
-        state.abandon(&entry, true);
+        state.abandon(&entry, ClaimRole::Owner);
         assert_eq!(
             state.pending_count(),
             1,
             "handed-off ask survives its owner while a waiter remains"
         );
-        state.abandon(&attached.entry(), false);
+        state.abandon(&attached.entry(), ClaimRole::Attached);
         assert_eq!(state.pending_count(), 0);
     }
 
@@ -1575,11 +2037,11 @@ mod tests {
         let attached_entry = attached.entry();
         {
             let inner = attached_entry.inner.lock().unwrap();
-            assert!(inner.settled);
-            assert!(inner.response.is_none());
+            assert!(inner.phase.is_settled());
+            assert!(inner.phase.response().is_none());
         }
-        state.abandon(&owner.entry(), true);
-        state.abandon(&attached_entry, false);
+        state.abandon(&owner.entry(), ClaimRole::Owner);
+        state.abandon(&attached_entry, ClaimRole::Attached);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
@@ -1832,7 +2294,9 @@ mod tests {
             panic!("the dispatch must answer the pending ask");
         };
         assert_eq!(answer.title.as_deref(), Some("From primary"));
-        client.link_preview_state().abandon(&claim.entry(), true);
+        client
+            .link_preview_state()
+            .abandon(&claim.entry(), ClaimRole::Owner);
         assert_eq!(client.link_preview_state().pending_count(), 0);
     }
 
@@ -1859,7 +2323,9 @@ mod tests {
         assert_eq!(report.link_preview_cache.entries, 1);
         assert!(report.link_preview_cache.bytes > 0);
 
-        client.link_preview_state().abandon(&claim.entry(), true);
+        client
+            .link_preview_state()
+            .abandon(&claim.entry(), ClaimRole::Owner);
         assert_eq!(client.memory_report().await.link_preview_pending, 0);
     }
 
@@ -1963,7 +2429,9 @@ mod tests {
             preview: LinkPreview::builder()
                 .url("https://example.com/a")
                 .title("Fetched")
-                .jpeg_thumbnail(vec![0xFF, 0xD8])
+                .jpeg_thumbnail(wacore::types::byte_roles::JpegThumbnail::from_vec(vec![
+                    0xFF, 0xD8,
+                ]))
                 .build(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1977,7 +2445,10 @@ mod tests {
             .expect("fetcher preview");
         assert_eq!(preview.title.as_deref(), Some("Fetched"));
         assert_eq!(
-            preview.jpeg_thumbnail.as_deref(),
+            preview
+                .jpeg_thumbnail
+                .as_ref()
+                .map(|thumb| thumb.as_slice()),
             Some([0xFF, 0xD8].as_slice())
         );
         assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2069,6 +2540,44 @@ mod tests {
             first_link_url("go to WWW.EXAMPLE.COM now"),
             None,
             "bare hosts get no preview from the convenience path"
+        );
+    }
+
+    #[test]
+    fn first_link_url_ignores_schemes_glued_to_a_preceding_token() {
+        assert_eq!(first_link_url("use shttp://example.com/a"), None);
+        assert_eq!(
+            first_link_url("clone git+https://example.com/repo.git"),
+            None
+        );
+        assert_eq!(first_link_url("see 1https://example.com/a"), None);
+        assert_eq!(first_link_url("see \u{e9}https://example.com/a"), None);
+        assert_eq!(
+            first_link_url("skip shttp://example.com/a and pick https://example.com/b").as_deref(),
+            Some("https://example.com/b")
+        );
+        // Delimiters and formatting markers before the scheme still start a URL.
+        assert_eq!(
+            first_link_url("(https://example.com/a)").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("_https://example.com/b_").as_deref(),
+            Some("https://example.com/b")
+        );
+        assert_eq!(
+            first_link_url("-https://example.com/c").as_deref(),
+            Some("https://example.com/c")
+        );
+        assert_eq!(
+            first_link_url("path/https://example.com/d").as_deref(),
+            Some("https://example.com/d")
+        );
+        // A nested scheme with a real left boundary is a genuine candidate,
+        // even inside a rejected glued token.
+        assert_eq!(
+            first_link_url("shttp://example.com/?next=(https://example.com/b)").as_deref(),
+            Some("https://example.com/b")
         );
     }
 
@@ -2252,7 +2761,7 @@ mod tests {
         // An attached waiter keeps the transferred ask pending after
         // the owner leaves, with the original stanza still completing.
         let _attached = state.claim(key("https://example.com/a"), "s-waiter".into(), &scope(1));
-        state.abandon(&queued_entry, true);
+        state.abandon(&queued_entry, ClaimRole::Owner);
         assert_eq!(
             state.pending_count(),
             1,
@@ -2263,7 +2772,8 @@ mod tests {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .settled,
+                .phase
+                .is_settled(),
             "a queued ask transfers to its waiters instead of retiring empty"
         );
         assert!(
@@ -2275,9 +2785,9 @@ mod tests {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert!(inner.settled, "the completed ask stays settled");
+        assert!(inner.phase.is_settled(), "the completed ask stays settled");
         assert!(
-            inner.response.is_some(),
+            inner.phase.response().is_some(),
             "observer drop must not clear the completed answer"
         );
         drop(inner);
@@ -2293,18 +2803,18 @@ mod tests {
             "the control claim owns a fresh entry"
         );
         let plain_entry = plain_claim.entry();
-        plain_state.abandon(&plain_entry, true);
+        plain_state.abandon(&plain_entry, ClaimRole::Owner);
         {
             let inner = plain_entry
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert!(
-                inner.settled,
+                inner.phase.is_settled(),
                 "an ask that never reached the socket retires empty"
             );
             assert!(
-                inner.response.is_none(),
+                inner.phase.response().is_none(),
                 "the retired ask holds no response"
             );
         }
@@ -2327,12 +2837,12 @@ mod tests {
             "the owner still waits, so the queued frame must send"
         );
         let _attached = state.claim(key("https://example.com/a"), "s-attached".into(), &scope(1));
-        state.abandon(&entry, true);
+        state.abandon(&entry, ClaimRole::Owner);
         assert!(
             !observer.should_discard(),
             "an attached waiter keeps the queued frame useful after the owner leaves"
         );
-        state.abandon(&entry, false);
+        state.abandon(&entry, ClaimRole::Attached);
         assert!(
             observer.should_discard(),
             "with no waiter left, the queued frame is discarded instead of sent"
@@ -2374,7 +2884,8 @@ mod tests {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .settled,
+                .phase
+                .is_settled(),
             "the mismatched answer retires the ask empty"
         );
 
@@ -2484,8 +2995,11 @@ mod tests {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert!(inner.settled, "stale entry settles empty");
-            assert!(inner.response.is_none(), "stale entry holds no response");
+            assert!(inner.phase.is_settled(), "stale entry settles empty");
+            assert!(
+                inner.phase.response().is_none(),
+                "stale entry holds no response"
+            );
         }
 
         // A claimant captured under the older generation must not retire
@@ -2516,7 +3030,8 @@ mod tests {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .settled,
+                .phase
+                .is_settled(),
             "live newer-generation work stays pending"
         );
     }
@@ -2536,8 +3051,324 @@ mod tests {
             )
             .await;
         assert!(matches!(waited, LinkPreviewWait::TimedOut));
-        client.link_preview_state().abandon(&claim.entry(), true);
+        client
+            .link_preview_state()
+            .abandon(&claim.entry(), ClaimRole::Owner);
         assert_eq!(client.link_preview_state().pending_count(), 0);
         assert_eq!(retained_bytes(client.link_preview_state()), 0);
+    }
+
+    async fn reachable_client_with_regular_version(
+        version: Option<u64>,
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetId(Some(
+                wacore_binary::Jid::pn("15551234567"),
+            )))
+            .await;
+        if let Some(version) = version {
+            client
+                .persistence_manager
+                .backend()
+                .set_version(
+                    "regular",
+                    wacore::appstate::hash::HashState {
+                        version,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("persist regular version");
+        }
+        (client, transport)
+    }
+
+    /// Answer the next IQ as an empty `regular` collection and return the
+    /// collection node that was asked for.
+    async fn answer_regular_sync(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        frame: usize,
+    ) -> wacore_binary::node::Node {
+        let sent = crate::test_utils::decode_sent_iq(transport, frame).await;
+        let node = sent.get().to_owned();
+        let collection = node
+            .get_optional_child_by_tag(&["sync", "collection"])
+            .expect("the request asks about a collection")
+            .clone();
+        let id = node
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        crate::test_utils::answer_iq(
+            client,
+            &id,
+            &crate::client::batch_result(&id, &[("regular", None)]),
+        )
+        .await;
+        collection
+    }
+
+    fn asked_for_snapshot(collection: &wacore_binary::node::Node) -> bool {
+        collection
+            .attrs()
+            .optional_string("return_snapshot")
+            .as_deref()
+            == Some("true")
+    }
+
+    #[tokio::test]
+    async fn first_async_use_replays_regular_once_and_marks_the_bootstrap() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+        assert!(!client.link_preview_settings_bootstrapped());
+
+        let ensure = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.ensure_link_preview_settings().await })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(
+            asked_for_snapshot(&collection),
+            "the backfill replays the whole collection"
+        );
+        ensure.await.expect("ensure task");
+        assert!(
+            client.link_preview_settings_bootstrapped(),
+            "the replay settles the bootstrap"
+        );
+
+        // Settled: a later use asks for nothing. The transport would
+        // record a second frame if it did.
+        client.ensure_link_preview_settings().await;
+        assert_eq!(transport.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_sync_read_starts_one_backfill_for_concurrent_readers() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+
+        assert_eq!(client.app_state_settings().link_previews_disabled(), None);
+        assert_eq!(client.primary_link_preview_support(), None);
+        assert_eq!(client.app_state_settings().link_previews_disabled(), None);
+
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.link_preview_settings_bootstrapped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the background backfill settles the bootstrap");
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "concurrent first reads share one replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_regular_version_still_settles_on_first_use() {
+        // No version is also what a failed rebuild leaves behind after
+        // standing the collection down, so first use drives the
+        // snapshot either way instead of treating the account as
+        // never synced and staying missing.
+        let (client, transport) = reachable_client_with_regular_version(None).await;
+
+        let ensure = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.ensure_link_preview_settings().await })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        ensure.await.expect("ensure task");
+        assert!(client.link_preview_settings_bootstrapped());
+    }
+
+    #[tokio::test]
+    async fn a_pending_snapshot_settles_incrementally_without_replaying() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+        client.note_regular_snapshot_page_applied().await;
+        assert!(!client.link_preview_settings_bootstrapped());
+        assert!(client.link_preview_snapshot_pending());
+
+        let ensure = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.ensure_link_preview_settings().await })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(
+            !asked_for_snapshot(&collection),
+            "the snapshot already applied; only the tail is owed"
+        );
+        ensure.await.expect("ensure task");
+        assert!(client.link_preview_settings_bootstrapped());
+        assert!(!client.link_preview_snapshot_pending());
+    }
+
+    #[tokio::test]
+    async fn a_settings_read_outside_the_executor_does_not_panic() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+
+        // A plain thread has no Tokio context: the getter must answer
+        // from the snapshot and skip the trigger, not panic in spawn.
+        let reader = {
+            let client = Arc::clone(&client);
+            std::thread::spawn(move || client.app_state_settings().link_previews_disabled())
+        };
+        assert_eq!(reader.join().expect("reader thread"), None);
+        assert_eq!(
+            transport.sent().len(),
+            0,
+            "no executor reachable, no replay started"
+        );
+
+        // The skipped trigger left no cooldown: a read inside the
+        // executor starts the backfill at once.
+        assert_eq!(client.app_state_settings().link_previews_disabled(), None);
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.link_preview_settings_bootstrapped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the backfill settles the bootstrap");
+    }
+
+    #[tokio::test]
+    async fn a_regular_snapshot_marks_the_bootstrap_without_any_preview_use() {
+        let (client, transport) = reachable_client_with_regular_version(None).await;
+
+        // The initial sync of a newly paired account: no version stored,
+        // so the batched sync asks for the snapshot itself.
+        let sync = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .resync_app_state(
+                        [wacore::appstate::patch_decode::WAPatchName::Regular],
+                        crate::features::AppStateResyncMode::Incremental,
+                    )
+                    .await
+            })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        sync.await.expect("sync task").expect("the server answered");
+        assert!(
+            client.link_preview_settings_bootstrapped(),
+            "applying the whole snapshot settles the settings, so the next              connection does not replay it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incremental_regular_sync_does_not_mark_the_bootstrap() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+
+        let sync = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .resync_app_state(
+                        [wacore::appstate::patch_decode::WAPatchName::Regular],
+                        crate::features::AppStateResyncMode::Incremental,
+                    )
+                    .await
+            })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(!asked_for_snapshot(&collection));
+        sync.await.expect("sync task").expect("the server answered");
+        assert!(
+            !client.link_preview_settings_bootstrapped(),
+            "patches after a saved cursor never redeliver the unchanged              setting, so the backfill is still owed at first use"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_settles_the_backfill_before_refusing_a_disabled_account() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+        client
+            .persistence_manager
+            .persist_link_previews_disabled(true, 120_000)
+            .await
+            .expect("persist disabled setting");
+
+        let generate = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .generate_link_preview("https://example.com/a", LinkPreviewOptions::default())
+                    .await
+            })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        let error = generate
+            .await
+            .expect("generate task")
+            .expect_err("disabled previews refuse");
+        assert!(matches!(error, LinkPreviewError::Disabled), "{error:?}");
+        assert!(client.link_preview_settings_bootstrapped());
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "only the backfill reached the wire, never the primary ask"
+        );
+    }
+
+    fn test_runtime() -> Arc<dyn wacore::runtime::Runtime> {
+        Arc::new(crate::runtime_impl::TokioRuntime)
+    }
+
+    #[test]
+    fn a_failed_backfill_cools_down_and_a_cancelled_one_releases_the_claim() {
+        let state = LinkPreviewState::default();
+        let now = wacore::time::Instant::now();
+
+        let SettingsBackfillClaim::Run(guard) = state.claim_settings_backfill(now, &test_runtime())
+        else {
+            panic!("first claim runs");
+        };
+        assert!(
+            matches!(
+                state.claim_settings_backfill(now, &test_runtime()),
+                SettingsBackfillClaim::Wait(_)
+            ),
+            "a concurrent claim waits instead of duplicating the replay"
+        );
+        // Dropped unsettled, as a cancelled owner leaves it.
+        drop(guard);
+        assert!(
+            matches!(
+                state.claim_settings_backfill(now, &test_runtime()),
+                SettingsBackfillClaim::Skip
+            ),
+            "the claim is released but the failure cools down"
+        );
+        let later = now + SETTINGS_BACKFILL_RETRY_COOLDOWN + Duration::from_secs(1);
+        let SettingsBackfillClaim::Run(guard) =
+            state.claim_settings_backfill(later, &test_runtime())
+        else {
+            panic!("after the cooldown a later use retries");
+        };
+        guard.settle(BackfillOutcome::Settled);
+        assert!(
+            matches!(
+                state.claim_settings_backfill(later, &test_runtime()),
+                SettingsBackfillClaim::Run(_)
+            ),
+            "a settled backfill leaves no cooldown behind"
+        );
     }
 }

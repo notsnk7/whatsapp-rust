@@ -66,6 +66,23 @@ pub enum PropsParseError {
 
 debug_as_display!(PropsParseError);
 
+impl crate::protocol::ProtocolNodeErrorFactory for PropsParseError {
+    fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        use crate::protocol::ProtocolNodeError as NodeError;
+        match error {
+            NodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            NodeError::MissingAttribute { name } => Self::MissingAttribute(name),
+            NodeError::InvalidInteger { source, .. } => Self::Integer(source),
+            NodeError::Binary(error) => Self::Binary(error),
+            NodeError::AmbiguousVariant { attrs, .. } => Self::BothCodes(attrs),
+            NodeError::MissingVariant { attrs, .. } => Self::NeitherCode(attrs),
+            other => Self::Binary(wacore_binary::BinaryError::AttrParse(other.to_string())),
+        }
+    }
+}
+
 /// IQ namespace for A/B props.
 pub const PROPS_NAMESPACE: &str = "abt";
 
@@ -765,263 +782,131 @@ pub const WATCHED: &[abprops::AbProp] = &[
 pub const PROPS_PROTOCOL_VERSION: &str = "1";
 
 /// A/B experiment property returned from the server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "prop", error = "PropsParseError", validate = "validate")]
 pub struct AbProp {
     /// The config code (property identifier).
+    #[attr(name = "config_code", u32, strict)]
     pub config_code: u32,
     /// The config value. CompactString inlines values <=24 bytes (covers most props).
+    #[attr(name = "config_value")]
     pub config_value: CompactString,
     /// Optional experiment exposure key.
+    #[attr(name = "config_expo_key", u32, lenient)]
     pub config_expo_key: Option<u32>,
 }
 
-impl ProtocolNode for AbProp {
-    type Error = PropsParseError;
-
-    fn tag(&self) -> &'static str {
-        "prop"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("prop")
-            .attr("config_code", self.config_code)
-            .attr("config_value", &*self.config_value);
-
-        if let Some(expo_key) = self.config_expo_key {
-            builder = builder.attr("config_expo_key", expo_key);
-        }
-
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use crate::iq::node::optional_attr;
-
-        if node.tag != "prop" {
-            return Err(PropsParseError::UnexpectedTag {
-                expected: "prop",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let config_code: u32 = optional_attr(node, "config_code")
-            .ok_or(PropsParseError::MissingAttribute("config_code"))?
-            .parse()?;
-        if config_code == 0 {
+impl AbProp {
+    fn validate(&self) -> Result<(), PropsParseError> {
+        if self.config_code == 0 {
             return Err(PropsParseError::ZeroCode("config_code"));
         }
-        let config_value = optional_attr(node, "config_value")
-            .ok_or(PropsParseError::MissingAttribute("config_value"))?;
-        let config_value = CompactString::from(config_value.as_ref());
-        let config_expo_key = optional_attr(node, "config_expo_key").and_then(|s| s.parse().ok());
-
-        Ok(Self {
-            config_code,
-            config_value,
-            config_expo_key,
-        })
+        Ok(())
     }
 }
 
 /// A/B sampling property returned from the server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "prop", error = "PropsParseError", validate = "validate")]
 pub struct SamplingProp {
     /// The event code (sampling identifier).
+    #[attr(name = "event_code", u32, strict)]
     pub event_code: u32,
     /// The sampling weight (typically -10000..=10000).
+    #[attr(name = "sampling_weight", i32, strict)]
     pub sampling_weight: i32,
 }
 
-impl ProtocolNode for SamplingProp {
-    type Error = PropsParseError;
-
-    fn tag(&self) -> &'static str {
-        "prop"
-    }
-
-    fn into_node(self) -> Node {
-        NodeBuilder::new("prop")
-            .attr("event_code", self.event_code)
-            .attr("sampling_weight", self.sampling_weight)
-            .build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use crate::iq::node::optional_attr;
-
-        if node.tag != "prop" {
-            return Err(PropsParseError::UnexpectedTag {
-                expected: "prop",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let event_code: u32 = optional_attr(node, "event_code")
-            .ok_or(PropsParseError::MissingAttribute("event_code"))?
-            .parse()?;
-        if event_code == 0 {
+impl SamplingProp {
+    fn validate(&self) -> Result<(), PropsParseError> {
+        if self.event_code == 0 {
             return Err(PropsParseError::ZeroCode("event_code"));
         }
-
-        let sampling_weight: i32 = optional_attr(node, "sampling_weight")
-            .ok_or(PropsParseError::MissingAttribute("sampling_weight"))?
-            .parse()?;
-        if !(-10000..=10000).contains(&sampling_weight) {
-            return Err(PropsParseError::SamplingWeight(sampling_weight));
+        if !(-10000..=10000).contains(&self.sampling_weight) {
+            return Err(PropsParseError::SamplingWeight(self.sampling_weight));
         }
-
-        Ok(Self {
-            event_code,
-            sampling_weight,
-        })
+        Ok(())
     }
 }
 
 /// A/B config entry, which can be an experiment or sampling config.
-#[derive(Debug, Clone)]
+/// The discriminating attribute decides the variant; a `<prop>` with
+/// both codes or neither is rejected.
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "prop", error = "PropsParseError")]
 pub enum AbPropConfig {
+    #[protocol(attr = "config_code")]
     Experiment(AbProp),
+    #[protocol(attr = "event_code")]
     Sampling(SamplingProp),
 }
 
-impl ProtocolNode for AbPropConfig {
-    type Error = PropsParseError;
+/// Experiment props as lightweight (code, value) tuples: sampling
+/// props and malformed entries are skipped, as the response parser
+/// has always read them.
+fn parse_experiment_props(node: &NodeRef<'_>) -> Vec<(u32, CompactString)> {
+    use crate::iq::node::optional_attr;
 
-    fn tag(&self) -> &'static str {
-        "prop"
-    }
-
-    fn into_node(self) -> Node {
-        match self {
-            Self::Experiment(prop) => prop.into_node(),
-            Self::Sampling(prop) => prop.into_node(),
+    let mut experiment_props = Vec::new();
+    for child in node.get_children_by_tag("prop") {
+        if let Some(code_str) = optional_attr(child, "config_code")
+            && let Ok(code) = code_str.parse::<u32>()
+            && code > 0
+            && let Some(value) = optional_attr(child, "config_value")
+        {
+            experiment_props.push((code, CompactString::from(value.as_ref())));
         }
     }
+    experiment_props
+}
 
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use crate::iq::node::optional_attr;
-
-        if node.tag != "prop" {
-            return Err(PropsParseError::UnexpectedTag {
-                expected: "prop",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        // Check discriminating attribute to avoid double-parse allocations
-        let has_config = optional_attr(node, "config_code").is_some();
-        let has_event = optional_attr(node, "event_code").is_some();
-
-        if has_config && has_event {
-            Err(PropsParseError::BothCodes(format!("{:?}", node.attrs)))
-        } else if has_config {
-            Ok(Self::Experiment(AbProp::try_from_node_ref(node)?))
-        } else if has_event {
-            Ok(Self::Sampling(SamplingProp::try_from_node_ref(node)?))
-        } else {
-            Err(PropsParseError::NeitherCode(format!("{:?}", node.attrs)))
-        }
-    }
+fn experiment_prop_nodes(props: Vec<(u32, CompactString)>) -> Vec<Node> {
+    // Round-trip with parse_experiment_props. config_expo_key is
+    // dropped on both sides; extend the tuple type before adding it
+    // back.
+    props
+        .into_iter()
+        .map(|(code, value)| {
+            NodeBuilder::new("prop")
+                .attr("config_code", code)
+                .attr("config_value", &*value)
+                .build()
+        })
+        .collect()
 }
 
 /// Response from props query.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(
+    tag = "props",
+    error = "PropsParseError",
+    empty_children,
+    const_attr(name = "protocol", value_const = "PROPS_PROTOCOL_VERSION", first)
+)]
 pub struct PropsResponse {
     /// A/B key for this configuration set.
+    #[attr(name = "ab_key", optional)]
     pub ab_key: Option<String>,
     /// Hash of the current configuration.
+    #[attr(name = "hash", optional)]
     pub hash: Option<String>,
     /// Refresh interval in seconds.
+    #[attr(name = "refresh", u32, lenient)]
     pub refresh: Option<u32>,
     /// Refresh ID for delta updates.
+    #[attr(name = "refresh_id", u32, lenient)]
     pub refresh_id: Option<u32>,
     /// Whether this is a delta update.
+    #[attr(name = "delta_update", bool, literal_true)]
     pub delta_update: bool,
     /// Experiment prop code-value pairs (lightweight, no enum wrapper).
     /// Sampling props are skipped during parsing.
+    #[child(
+        name = "prop",
+        with_parse = "parse_experiment_props",
+        with_emit = "experiment_prop_nodes"
+    )]
     pub experiment_props: Vec<(u32, CompactString)>,
-}
-
-impl ProtocolNode for PropsResponse {
-    type Error = PropsParseError;
-
-    fn tag(&self) -> &'static str {
-        "props"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("props").attr("protocol", PROPS_PROTOCOL_VERSION);
-
-        if let Some(ref ab_key) = self.ab_key {
-            builder = builder.attr("ab_key", ab_key);
-        }
-        if let Some(ref hash) = self.hash {
-            builder = builder.attr("hash", hash);
-        }
-        if let Some(refresh) = self.refresh {
-            builder = builder.attr("refresh", refresh);
-        }
-        if let Some(refresh_id) = self.refresh_id {
-            builder = builder.attr("refresh_id", refresh_id);
-        }
-        builder = builder.attr("delta_update", self.delta_update);
-
-        // Round-trip with try_from_node_ref. config_expo_key is dropped on
-        // both sides; extend the tuple type before adding it back.
-        let prop_nodes: Vec<Node> = self
-            .experiment_props
-            .into_iter()
-            .map(|(code, value)| {
-                NodeBuilder::new("prop")
-                    .attr("config_code", code)
-                    .attr("config_value", &*value)
-                    .build()
-            })
-            .collect();
-
-        builder.children(prop_nodes).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use crate::iq::node::optional_attr;
-
-        if node.tag != "props" {
-            return Err(PropsParseError::UnexpectedTag {
-                expected: "props",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let ab_key = optional_attr(node, "ab_key").map(|s| s.into_owned());
-        let hash = optional_attr(node, "hash").map(|s| s.into_owned());
-        let refresh = optional_attr(node, "refresh").and_then(|s| s.parse().ok());
-        let refresh_id = optional_attr(node, "refresh_id").and_then(|s| s.parse().ok());
-        let delta_update = optional_attr(node, "delta_update")
-            .map(|s| s == "true")
-            .unwrap_or(false);
-
-        // Parse experiment props as lightweight (code, value) tuples.
-        // Sampling props (missing config_code or config_value) are skipped.
-        let mut experiment_props = Vec::new();
-        for child in node.get_children_by_tag("prop") {
-            if let Some(code_str) = optional_attr(child, "config_code")
-                && let Ok(code) = code_str.parse::<u32>()
-                && code > 0
-                && let Some(value) = optional_attr(child, "config_value")
-            {
-                experiment_props.push((code, CompactString::from(value.as_ref())));
-            }
-        }
-
-        Ok(Self {
-            ab_key,
-            hash,
-            refresh,
-            refresh_id,
-            delta_update,
-            experiment_props,
-        })
-    }
 }
 
 /// Fetches A/B testing properties from the server.

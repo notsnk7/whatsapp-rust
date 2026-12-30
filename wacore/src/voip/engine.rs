@@ -11,6 +11,7 @@
 //! This is the portable orchestration the example's `run_media` task did by hand, lifted into pure
 //! logic so the Tokio driver, the WASM bridge, and (for the control plane) embedded consumers all
 //! drive one implementation.
+use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -181,32 +182,43 @@ const MIC_FRAME_SAMPLES: usize = 960;
 const MLOW_ENCODED_CAPACITY: usize = 513;
 const MAX_INVALID_AUDIO_WARNINGS: u8 = 3;
 
-/// Supplies STUN transaction ids. Injected so the core stays RNG-free and deterministically
-/// testable. Production shells MUST back this with a real RNG (the ids gate consent freshness);
-/// [`SequentialTxIds`] is for tests and deterministic drives only.
-pub trait TxIdSource: crate::sync_marker::MaybeSendSync {
-    fn next_tx_id(&mut self) -> [u8; 12];
+/// Supplies STUN transaction ids. A closed enum, not a trait object: the set
+/// of sources is finite (a host RNG function, or the deterministic counter),
+/// so the engine pays no allocation or vtable for it. Injected so the core
+/// stays RNG-free and deterministically testable. Production shells MUST use
+/// [`Self::random`] backed by a real RNG (the ids gate consent freshness);
+/// [`Self::sequential`] is for tests and deterministic drives only.
+pub enum TxIdSource {
+    /// Host-supplied randomness: one fresh id per call.
+    Random(fn() -> [u8; 12]),
+    /// Deterministic counter ids. NOT for production: predictable transaction
+    /// ids weaken consent freshness.
+    #[doc(hidden)]
+    Sequential(u64),
 }
 
-/// Deterministic counter ids for tests / deterministic drives. NOT for production: predictable
-/// transaction ids weaken consent freshness. Doc-hidden and kept off the `voip` facade so a
-/// consumer never reaches for it; production shells default to an OS-RNG `TxIdSource` (`RandTxIds`).
-#[doc(hidden)]
-#[derive(Default)]
-pub struct SequentialTxIds(u64);
-
-impl SequentialTxIds {
-    pub fn new() -> Self {
-        Self::default()
+impl TxIdSource {
+    /// Production source: `next` must return unpredictable ids from a real RNG.
+    pub fn random(next: fn() -> [u8; 12]) -> Self {
+        Self::Random(next)
     }
-}
 
-impl TxIdSource for SequentialTxIds {
-    fn next_tx_id(&mut self) -> [u8; 12] {
-        self.0 = self.0.wrapping_add(1);
-        let mut id = [0u8; 12];
-        id[..8].copy_from_slice(&self.0.to_be_bytes());
-        id
+    /// Deterministic counter ids for tests / deterministic drives.
+    #[doc(hidden)]
+    pub fn sequential() -> Self {
+        Self::Sequential(0)
+    }
+
+    pub fn next_tx_id(&mut self) -> [u8; 12] {
+        match self {
+            Self::Random(next) => next(),
+            Self::Sequential(counter) => {
+                *counter = counter.wrapping_add(1);
+                let mut id = [0u8; 12];
+                id[..8].copy_from_slice(&counter.to_be_bytes());
+                id
+            }
+        }
     }
 }
 
@@ -223,12 +235,12 @@ pub struct CallConfig {
     /// The peer's participant LID (the E2E-SRTP recv keys are derived from this).
     pub peer_lid: String,
     /// The 32-byte callKey.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
     pub ssrc: u32,
     /// Codec, timing, and whether the engine sees PCM or complete encoded payloads.
     pub audio: AudioConfig,
     /// Relay endpoint allocate inputs.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The selected endpoint's `<auth_token>`, which is a different indexed set from
     /// [`Self::relay_token`] and is indexed by `auth_token_id` rather than `token_id`.
     ///
@@ -246,11 +258,11 @@ pub struct CallConfig {
     /// Empty when the offer genuinely carries no matching token, because such a call must still
     /// connect for media (`get_media_relay_endpoint` says so). Best-effort, therefore, and the
     /// transport that cannot do without it is the one that says so.
-    pub auth_token: Vec<u8>,
+    pub auth_token: VoipAuthToken,
     pub relay_ip: String,
     pub relay_port: u16,
     /// The relay `<key>` (ASCII) used as the STUN MESSAGE-INTEGRITY key.
-    pub integrity_key: Vec<u8>,
+    pub integrity_key: VoipIntegrityKey,
     /// The relay `<warp_mi_tag_len>` (default 4); a non-4 length must not desync the WARP MI tag.
     pub warp_mi_tag_len: usize,
     /// Run the media plane (MLow + playout). Off for the esp32 control plane.
@@ -274,7 +286,7 @@ pub struct CallConfig {
 /// default to when the attribute is absent, so skipping it would blank the credential for the most
 /// common shape of offer. An empty or absent slot answers empty, which is the honest "there is no
 /// token here" and is what a transport needing one checks.
-fn select_auth_token(auth_tokens: &[Vec<u8>], auth_token_id: u32) -> Vec<u8> {
+fn select_auth_token(auth_tokens: &[VoipAuthToken], auth_token_id: u32) -> VoipAuthToken {
     auth_tokens
         .get(auth_token_id as usize)
         .filter(|token| !token.is_empty())
@@ -296,7 +308,7 @@ pub struct GroupEngineConfig {
 pub struct DirectPeer {
     pub user_jid: Jid,
     pub device_jid: Jid,
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
 }
 
 // Manual Debug so a stray `{:?}` can't leak the SRTP callKey, the STUN integrity key, or the relay
@@ -372,7 +384,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         use super::{relay_parse, ssrc};
@@ -445,7 +457,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         Self::from_relay(
@@ -464,7 +476,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         Self::from_relay(
@@ -511,7 +523,7 @@ impl CallConfig {
             direction,
             self_lid: self_lid.to_string(),
             peer_lid: call_creator.to_string(),
-            call_key: vec![0; 32],
+            call_key: CallKey::from_vec(vec![0; 32]),
             ssrc: ssrc::derive_wasm_participant_ssrc(
                 call_id,
                 &ssrc::format_e2e_srtp_participant_id(self_lid),
@@ -695,7 +707,7 @@ struct MediaState {
     audio_reception: RtpReceptionStats,
     /// Retained so the caller can re-derive the recv keys once the answering device is known (the
     /// callee's `<accept>` carries its device LID). See [`CallEngine::rekey_recv`].
-    call_key: Vec<u8>,
+    call_key: CallKey,
     /// Retained for a mid-call [`CallEngine::enable_video`]: the video pipeline derives its own
     /// SSRC and send keys from these on demand.
     self_lid: String,
@@ -735,6 +747,11 @@ struct MediaState {
     pcm: Option<PcmAudioState>,
     /// `NEVER` for encoded I/O, which has no core-side playout timer.
     playout_deadline: Millis,
+    /// Lazy PT 119 app-data sender/retransmit state for direct 1:1 call reactions.
+    app_data: Option<MediaPipeline>,
+    reaction_transaction: u64,
+    reaction_last_seen: u64,
+    pending_reactions: VecDeque<PendingReaction>,
 }
 
 struct PcmAudioState {
@@ -1133,7 +1150,7 @@ fn fold_video_reassembly(stats: &mut CallMediaStats, r: &VideoReassemblyStats) {
 /// malformed callKey (a setup invariant the audio plane already validated).
 fn make_video_plane(
     call_id: &str,
-    call_key: &[u8],
+    call_key: &CallKey,
     self_lid: &str,
     recv_peer_lid: &str,
     warp_mi_tag_len: usize,
@@ -1146,7 +1163,7 @@ fn make_video_plane(
     );
     let pipe = VideoPipeline::new_with_rtcp_cname(
         &VideoPipelineParams {
-            call_key,
+            key_material: call_key.into(),
             self_lid,
             peer_lid: recv_peer_lid,
             ssrc: video_ssrc,
@@ -1224,18 +1241,31 @@ struct PendingReaction {
     next_at: Millis,
 }
 
+/// Pending reactions stay ordered by deadline: a late tick must not strand an earlier retry
+/// behind a later one, for either the direct or the group queue.
+fn insert_pending_reaction(queue: &mut VecDeque<PendingReaction>, pending: PendingReaction) {
+    if queue.len() == MAX_PENDING_REACTIONS {
+        queue.pop_front();
+    }
+    let at = queue
+        .iter()
+        .position(|held| held.next_at > pending.next_at)
+        .unwrap_or(queue.len());
+    queue.insert(at, pending);
+}
+
 /// The sans-IO call engine. See the module docs for the drive contract.
 pub struct CallEngine {
     call_id: String,
     direction: CallDirection,
     // Control plane.
-    relay_token: Vec<u8>,
+    relay_token: RelayToken,
     endpoint_xor: [u8; 6],
     relay_addr: SocketAddr,
-    integrity_key: Vec<u8>,
+    integrity_key: VoipIntegrityKey,
     allocate: Bytes,
     allocate_transaction_id: Option<[u8; 12]>,
-    tx_ids: Box<dyn TxIdSource>,
+    tx_ids: TxIdSource,
     keepalive_deadline: Millis,
     /// Next RTCP Sender-Report tick (NEVER until the relay allocates).
     rtcp_deadline: Millis,
@@ -1299,7 +1329,7 @@ impl CallEngine {
             err(Debug)
         )
     )]
-    pub fn new(config: CallConfig, mut tx_ids: Box<dyn TxIdSource>) -> Result<Self, EngineError> {
+    pub fn new(config: CallConfig, mut tx_ids: TxIdSource) -> Result<Self, EngineError> {
         if config.enable_media && !config.audio.format.is_valid() {
             return Err(EngineError::BadAudioFormat);
         }
@@ -1338,7 +1368,7 @@ impl CallEngine {
             let audio_rtcp_cname = build_whatsapp_rtcp_cname(&tx_ids.next_tx_id());
             let mut pipe = MediaPipeline::new_with_rtcp_cname(
                 &MediaPipelineParams {
-                    call_key: &config.call_key,
+                    key_material: (&config.call_key).into(),
                     self_lid: &config.self_lid,
                     peer_lid: &config.peer_lid,
                     ssrc: config.ssrc,
@@ -1411,6 +1441,10 @@ impl CallEngine {
                     playout_cap: playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
                 }),
                 playout_deadline: NEVER,
+                app_data: None,
+                reaction_transaction: 0,
+                reaction_last_seen: 0,
+                pending_reactions: VecDeque::new(),
             })
         } else {
             None
@@ -1513,6 +1547,10 @@ impl CallEngine {
             VIDEO_TS_STRIDE_15FPS,
         )?;
         let direct_fallback_active = config.direct_peer.is_some();
+        let direct_peer_device_jid = config
+            .direct_peer
+            .as_ref()
+            .map(|peer| peer.device_jid.clone());
         if let Some(DirectPeer {
             user_jid,
             device_jid,
@@ -1531,7 +1569,6 @@ impl CallEngine {
             call_key.zeroize();
         }
         registry.apply_group_update(&config.initial_update)?;
-
         let live_sender = self.started || self.allocated || self.allocate_pending;
         let local_sender = if live_sender {
             self.media
@@ -1565,20 +1602,67 @@ impl CallEngine {
             ssrc::APP_DATA_SSRC_SLOT_WORD,
         );
         let stream_ssrcs = self.prepare_group_stream_ssrcs(&local_participant_id, app_data_ssrc)?;
-        let media = self.media.as_ref().ok_or(GroupMediaError::Pipeline)?;
-        let mut app_data = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &media.call_key,
-            self_lid: &local_sender,
-            peer_lid: &media.recv_peer_lid,
-            ssrc: app_data_ssrc,
-            samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
-            warp_mi_tag_len: media.warp_mi_tag_len,
-        })
-        .ok_or(GroupMediaError::Pipeline)?;
-        if !app_data.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
-            return Err(GroupMediaError::Pipeline.into());
+        let media = self.media.as_mut().ok_or(GroupMediaError::Pipeline)?;
+        let carried_app_data = if live_sender {
+            media.app_data.take()
+        } else {
+            None
+        };
+        let carried_tx = if live_sender {
+            std::mem::take(&mut media.reaction_transaction)
+        } else {
+            0
+        };
+        let carried_pending = if live_sender && !config.initial_update.rekey_requested {
+            std::mem::take(&mut media.pending_reactions)
+        } else {
+            media.pending_reactions.clear();
+            VecDeque::new()
+        };
+        let carried_last_seen = if live_sender {
+            std::mem::take(&mut media.reaction_last_seen)
+        } else {
+            0
+        };
+        let app_data = if let Some(existing) = carried_app_data {
+            existing
+        } else {
+            let mut pipe = MediaPipeline::new(&MediaPipelineParams {
+                key_material: (&media.call_key).into(),
+                self_lid: &local_sender,
+                peer_lid: &media.recv_peer_lid,
+                ssrc: app_data_ssrc,
+                samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
+                warp_mi_tag_len: media.warp_mi_tag_len,
+            })
+            .ok_or(GroupMediaError::Pipeline)?;
+            if !pipe.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
+                return Err(GroupMediaError::Pipeline.into());
+            }
+            pipe.set_audio_mlow_profile(false);
+            pipe
+        };
+        let mut reaction_last_seen = HashMap::new();
+        if carried_last_seen > 0
+            && let Some(direct_device_jid) = &direct_peer_device_jid
+        {
+            let peer_id = ssrc::format_e2e_srtp_participant_id(&direct_device_jid.to_string());
+            let adopted_pid = config
+                .initial_update
+                .participants
+                .iter()
+                .filter(|p| p.state.as_deref() != Some("disconnected"))
+                .flat_map(|p| &p.devices)
+                .find(|d| &d.jid == direct_device_jid)
+                .and_then(|d| d.pid);
+            reaction_last_seen.insert(
+                peer_id,
+                ReactionWatermark {
+                    pid: adopted_pid,
+                    transaction_id: carried_last_seen,
+                },
+            );
         }
-        app_data.set_audio_mlow_profile(false);
         let hbh_fec_ssrcs = [
             ssrc::derive_wasm_participant_ssrc(
                 &self.call_id,
@@ -1616,9 +1700,9 @@ impl CallEngine {
             app_data_ssrc,
             hbh_fec_ssrcs,
             app_data,
-            reaction_transaction: 0,
-            reaction_last_seen: HashMap::new(),
-            pending_reactions: VecDeque::new(),
+            reaction_transaction: carried_tx,
+            reaction_last_seen,
+            pending_reactions: carried_pending,
             mixer: ParticipantAudioMixer::new(),
             video_orientations: HashMap::new(),
             audio_reception: HashMap::new(),
@@ -1631,6 +1715,18 @@ impl CallEngine {
             foreign_participants: HashSet::new(),
         };
         group.mixer.retain(group.registry.active_participant_ids());
+        if let Some(device_jid) = &direct_peer_device_jid
+            && let Some(media) = self.media.as_mut()
+        {
+            let peer_id = ssrc::format_e2e_srtp_participant_id(&device_jid.to_string());
+            let slot = ssrc::APP_DATA_SSRC_SLOT_WORD;
+            let app_ssrc = ssrc::derive_wasm_participant_ssrc(&self.call_id, &peer_id, slot);
+            let state = media.pipe.take_aux_recv_state(app_ssrc);
+            group
+                .registry
+                .install_app_data_recv_state(device_jid, state);
+        }
+
         self.group = Some(group);
         self.commit_group_allocate(now, relay_refresh, true)?;
         self.sync_group_epoch()?;
@@ -1858,23 +1954,70 @@ impl CallEngine {
     /// Queue a reaction on the authenticated RTC app-data stream. The captured sender repeats each
     /// transaction ten times at 50 ms intervals; receivers suppress duplicates per participant.
     pub fn send_group_reaction(&mut self, now: Millis, emoji: &str) -> Result<(), GroupMediaError> {
-        if !self.group_epoch_ready() {
-            return Err(GroupMediaError::Pipeline);
+        if self.group.is_some() {
+            if !self.group_epoch_ready() {
+                return Err(GroupMediaError::Pipeline);
+            }
+            let allocated = self.allocated;
+            let group = self.group.as_mut().ok_or(GroupMediaError::Pipeline)?;
+            let transaction = group.reaction_transaction.wrapping_add(1).max(1);
+            let payload = app_data::encode_reaction(transaction, emoji)
+                .map_err(|_| GroupMediaError::Pipeline)?;
+            group.reaction_transaction = transaction;
+            insert_pending_reaction(
+                &mut group.pending_reactions,
+                PendingReaction {
+                    payload,
+                    remaining: APP_DATA_RETRANSMIT_COUNT,
+                    next_at: now,
+                },
+            );
+            if allocated {
+                self.retransmit_group_reactions(now);
+            }
+            return Ok(());
         }
-        let group = self.group.as_mut().ok_or(GroupMediaError::Pipeline)?;
-        group.reaction_transaction = group.reaction_transaction.wrapping_add(1).max(1);
-        let payload = app_data::encode_reaction(group.reaction_transaction, emoji)
-            .map_err(|_| GroupMediaError::Pipeline)?;
-        let packet = group.app_data.protect_audio(&payload);
-        self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
-        if group.pending_reactions.len() == MAX_PENDING_REACTIONS {
-            group.pending_reactions.pop_front();
+
+        // Direct 1:1 call: reuse the PT 119 app-data protobuf and slot-6 SSRC
+        // derived from the direct E2E call key.
+        let m = self.media.as_mut().ok_or(GroupMediaError::Pipeline)?;
+        if m.app_data.is_none() {
+            let local_participant_id = ssrc::format_e2e_srtp_participant_id(&m.self_lid);
+            let app_data_ssrc = ssrc::derive_wasm_participant_ssrc(
+                &self.call_id,
+                &local_participant_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            );
+            let mut app_data = MediaPipeline::new(&MediaPipelineParams {
+                key_material: (&m.call_key).into(),
+                self_lid: &m.self_lid,
+                peer_lid: &m.recv_peer_lid,
+                ssrc: app_data_ssrc,
+                samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
+                warp_mi_tag_len: m.warp_mi_tag_len,
+            })
+            .ok_or(GroupMediaError::Pipeline)?;
+            if !app_data.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
+                return Err(GroupMediaError::Pipeline);
+            }
+            app_data.set_audio_mlow_profile(false);
+            m.app_data = Some(app_data);
         }
-        group.pending_reactions.push_back(PendingReaction {
-            payload,
-            remaining: APP_DATA_RETRANSMIT_COUNT - 1,
-            next_at: now + APP_DATA_RETRANSMIT_MS,
-        });
+        let transaction = m.reaction_transaction.wrapping_add(1).max(1);
+        let payload =
+            app_data::encode_reaction(transaction, emoji).map_err(|_| GroupMediaError::Pipeline)?;
+        m.reaction_transaction = transaction;
+        insert_pending_reaction(
+            &mut m.pending_reactions,
+            PendingReaction {
+                payload,
+                remaining: APP_DATA_RETRANSMIT_COUNT,
+                next_at: now,
+            },
+        );
+        if self.allocated {
+            self.retransmit_group_reactions(now);
+        }
         Ok(())
     }
 
@@ -1984,7 +2127,7 @@ impl CallEngine {
             .group
             .as_ref()
             .and_then(|group| group.registry.installed_epoch())
-            .map(|(transaction, epoch)| (transaction, epoch.to_vec()))
+            .map(|(transaction, epoch)| (transaction, epoch.clone()))
         else {
             return Ok(());
         };
@@ -2031,7 +2174,7 @@ impl CallEngine {
         group.app_data.commit_send_rekey(app_data_rekey);
         media.call_key.zeroize();
         media.call_key.clear();
-        media.call_key.extend_from_slice(&epoch);
+        media.call_key.extend_from_slice(epoch.as_slice());
         group.local_epoch_transaction = Some(transaction_id);
         group.direct_fallback_active = false;
         // The roster arrives before its authenticated epoch during normal startup. Installing that
@@ -2084,7 +2227,15 @@ impl CallEngine {
         }
         // The video recv keys derive from the same participant id and go stale together with the
         // audio ones; a video plane enabled after this rekey must also start from the new LID.
+        if m.recv_peer_lid != answering_peer_lid {
+            m.reaction_last_seen = 0;
+        }
         m.recv_peer_lid = answering_peer_lid.to_string();
+        if let Some(app_data) = m.app_data.as_mut()
+            && !app_data.rekey_recv(&m.call_key, answering_peer_lid)
+        {
+            return false;
+        }
         if let Some(v) = m.video.as_mut() {
             let rekeyed = v.pipe.rekey_recv(&m.call_key, answering_peer_lid);
             if rekeyed {
@@ -2723,13 +2874,18 @@ impl CallEngine {
             // is happening, so it cannot ride on a timer that inbound media drives.
             next = next.min(self.health.deadline());
         }
-        if let Some(deadline) = self
-            .group
-            .as_ref()
-            .and_then(|group| group.pending_reactions.front())
-            .map(|reaction| reaction.next_at)
-        {
-            next = next.min(deadline);
+        if self.allocated && self.group_epoch_ready() {
+            let deadline = match &self.group {
+                Some(group) => group.pending_reactions.front(),
+                None => self
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.pending_reactions.front()),
+            }
+            .map(|reaction| reaction.next_at);
+            if let Some(deadline) = deadline {
+                next = next.min(deadline);
+            }
         }
         Some(next)
     }
@@ -3050,6 +3206,42 @@ impl CallEngine {
     }
 
     fn retransmit_group_reactions(&mut self, now: Millis) {
+        if !self.allocated || !self.group_epoch_ready() {
+            return;
+        }
+        if self.group.is_none() {
+            loop {
+                let due = self
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.pending_reactions.front())
+                    .is_some_and(|reaction| now >= reaction.next_at);
+                if !due {
+                    break;
+                }
+                let Some(mut pending) = self
+                    .media
+                    .as_mut()
+                    .and_then(|m| m.pending_reactions.pop_front())
+                else {
+                    break;
+                };
+                let Some(m) = self.media.as_mut() else {
+                    break;
+                };
+                let Some(app_data) = m.app_data.as_mut() else {
+                    break;
+                };
+                let packet = app_data.protect_audio(&pending.payload);
+                self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
+                pending.remaining = pending.remaining.saturating_sub(1);
+                if pending.remaining != 0 {
+                    pending.next_at = now + APP_DATA_RETRANSMIT_MS;
+                    insert_pending_reaction(&mut m.pending_reactions, pending);
+                }
+            }
+            return;
+        }
         loop {
             let due = self
                 .group
@@ -3073,8 +3265,8 @@ impl CallEngine {
             self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
             pending.remaining = pending.remaining.saturating_sub(1);
             if pending.remaining != 0 {
-                pending.next_at = next_tick(pending.next_at, now, APP_DATA_RETRANSMIT_MS);
-                group.pending_reactions.push_back(pending);
+                pending.next_at = now + APP_DATA_RETRANSMIT_MS;
+                insert_pending_reaction(&mut group.pending_reactions, pending);
             }
         }
     }
@@ -3402,7 +3594,7 @@ impl CallEngine {
                 stun::MSG_BINDING_SUCCESS,
                 &tx12,
                 &[],
-                Some(&self.integrity_key),
+                Some(self.integrity_key.as_slice()),
                 true,
             );
             self.outbox.push_back(Output::Transmit(Bytes::from(resp)));
@@ -3458,6 +3650,7 @@ impl CallEngine {
                 }
                 self.maybe_publish_media_connected();
             }
+            self.retransmit_group_reactions(now);
             return;
         }
         // A complete allocate-error (a parsed ERROR-CODE) terminates the call; STUN-typed garbage
@@ -3614,10 +3807,17 @@ impl CallEngine {
         // and bury the one reason the counters can actually name. Video has already returned above.
         // A caller whose media arrives without a `<accept>` ever reaching the drive loop would
         // otherwise carry a disarmed watchdog for the whole call. Idempotent.
-        if self.group.is_none() {
+        let is_pure_app_data = wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA
+            && !audio_carrier
+            && !m
+                .active_format
+                .accepts_rtp_payload_type(RTP_PAYLOAD_TYPE_APP_DATA);
+        if self.group.is_none() && !is_pure_app_data {
             self.health.media_started(now);
         }
-        self.health.on_rtp(now);
+        if !is_pure_app_data {
+            self.health.on_rtp(now);
+        }
         // Gated on the ACTIVE format, which is what every step below decodes with. Read from the
         // negotiated one, an MLow call switched to standard Opus would keep admitting PT 121 --
         // MLow's redundancy type, which standard Opus does not have -- and hand the RED wrapper to
@@ -3629,11 +3829,14 @@ impl CallEngine {
             // A payload type outside the active profile is indistinguishable from a peer who
             // stopped talking unless it is counted: this discard is how a profile mismatch hides.
             // The type itself is kept as well, so a report names it rather than only counting it.
-            self.media_stats.rtp_payload_type_unexpected = self
-                .media_stats
-                .rtp_payload_type_unexpected
-                .saturating_add(1);
-            self.media_stats.last_unexpected_payload_type = wire_header.payload_type;
+            // Pure PT 119 app-data reactions are expected auxiliary traffic, not a format mismatch.
+            if !is_pure_app_data {
+                self.media_stats.rtp_payload_type_unexpected = self
+                    .media_stats
+                    .rtp_payload_type_unexpected
+                    .saturating_add(1);
+                self.media_stats.last_unexpected_payload_type = wire_header.payload_type;
+            }
             // Not necessarily noise. The peer's video FEC, retransmission and app-data streams land
             // here too, under the same keys, and in a video call they carry its audio piggybacked
             // just as its video does.
@@ -3651,6 +3854,34 @@ impl CallEngine {
                     piggybacked = split_whatsapp_audio_piggyback(pkt, &mut payload);
                     let valid_padding =
                         piggybacked.is_some() || super::rtp::strip_rtp_padding(pkt, &mut payload);
+                    // Direct 1:1 RTC app-data reaction (PT 119).
+                    if valid_padding
+                        && wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA
+                        && wire_header.ssrc
+                            == ssrc::derive_wasm_participant_ssrc(
+                                &self.call_id,
+                                &ssrc::format_e2e_srtp_participant_id(&m.recv_peer_lid),
+                                ssrc::APP_DATA_SSRC_SLOT_WORD,
+                            )
+                        && let Ok(reactions) = app_data::decode_reactions(&payload)
+                        && let Ok(peer_device) = m.recv_peer_lid.parse::<Jid>()
+                    {
+                        let peer_user = peer_device.to_non_ad();
+                        for reaction in reactions {
+                            if reaction.transaction_id <= m.reaction_last_seen {
+                                continue;
+                            }
+                            m.reaction_last_seen = reaction.transaction_id;
+                            let emoji = (!reaction.emoji.is_empty()).then_some(reaction.emoji);
+                            self.outbox.push_back(Output::Event(CallEvent::Reaction {
+                                participant: peer_user.clone(),
+                                device: peer_device.clone(),
+                                pid: None,
+                                removed: emoji.is_none(),
+                                emoji,
+                            }));
+                        }
+                    }
                     // The peer's video FEC: rebuild what its video lost. An accepted repair's own
                     // payload counts as received bytes on the media stream; whatever it rebuilds
                     // does not, so the loss it covers stays settled as lost in the report.
@@ -4801,13 +5032,13 @@ impl CallEngine {
     }
 }
 
-type GroupRelayAllocateMaterial = (Vec<u8>, [u8; 6], Vec<u8>);
+type GroupRelayAllocateMaterial = (RelayToken, [u8; 6], VoipIntegrityKey);
 
 struct GroupRelayRefresh {
     relay_addr: SocketAddr,
-    relay_token: Vec<u8>,
+    relay_token: RelayToken,
     endpoint_xor: [u8; 6],
-    integrity_key: Vec<u8>,
+    integrity_key: VoipIntegrityKey,
     warp_mi_tag_len: usize,
 }
 
@@ -4984,14 +5215,14 @@ mod encoded_tests {
             direction: CallDirection::Incoming,
             self_lid: SELF_LID.into(),
             peer_lid: PEER_LID.into(),
-            call_key: (0u8..32).collect(),
+            call_key: CallKey::from_vec((0u8..32).collect()),
             ssrc: 0x5741_0001,
             audio: AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS),
-            relay_token: vec![0xAB; 16],
-            auth_token: vec![0xCD; 8],
+            relay_token: RelayToken::from_vec(vec![0xAB; 16]),
+            auth_token: VoipAuthToken::from_vec(vec![0xCD; 8]),
             relay_ip: "203.0.113.7".into(),
             relay_port: 3478,
-            integrity_key: b"relay-key".to_vec(),
+            integrity_key: VoipIntegrityKey::from_vec(b"relay-key".to_vec()),
             warp_mi_tag_len: 4,
             enable_media: true,
             enable_video: false,
@@ -5141,8 +5372,7 @@ mod encoded_tests {
         .expect("group config");
         config.audio = AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS);
         config.enable_video = true;
-        let mut engine =
-            CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("group engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("group engine");
         engine
             .configure_group(GroupEngineConfig {
                 call_creator: update.call_creator.clone(),
@@ -5185,7 +5415,11 @@ mod encoded_tests {
     /// the built-in codec. The MLOW test module has richer group helpers, but they are gated on the
     /// very feature these tests exist to exercise the absence of.
     #[cfg(not(feature = "voip-mlow"))]
-    fn pcm_group_engine() -> (CallEngine, [u8; 32], MediaPipeline) {
+    fn pcm_group_engine() -> (
+        CallEngine,
+        crate::types::byte_roles::GroupEpochKey,
+        MediaPipeline,
+    ) {
         let relay = group_relay();
         let mut update = group_update();
         update.relay = Some(relay.clone());
@@ -5198,7 +5432,7 @@ mod encoded_tests {
         )
         .expect("group config");
         cfg.audio = AudioConfig::OPUS_PCM;
-        let mut engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+        let mut engine = CallEngine::new(cfg, TxIdSource::sequential())
             .expect("standard Opus PCM does not need the MLOW codec")
             .with_foreign_audio_codec_factory(Box::new(DecodeToConstantFactory(4321)));
         engine
@@ -5209,13 +5443,13 @@ mod encoded_tests {
                 direct_peer: None,
             })
             .expect("configure group");
-        let epoch = [0x42u8; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42u8; 32]);
         engine
-            .apply_group_raw_epoch(7, &epoch)
+            .apply_group_raw_epoch(7, epoch.as_slice())
             .expect("install epoch");
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         let peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
+            key_material: (&epoch).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("ENCODED-AUDIO-TEST", &peer_id, 0),
@@ -5267,7 +5501,7 @@ mod encoded_tests {
     #[test]
     fn initial_group_roster_requires_the_local_device() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         let mut update = group_update();
         update.participants.remove(0);
 
@@ -5306,7 +5540,7 @@ mod encoded_tests {
         .expect("group config");
         let mut config = config;
         config.audio = AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS);
-        let mut engine = CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("engine");
 
         engine
             .configure_group(GroupEngineConfig {
@@ -5354,10 +5588,10 @@ mod encoded_tests {
             "outbound media must use the admitted roster device identity"
         );
 
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
             engine
-                .apply_group_raw_epoch(update.transaction_id, &epoch)
+                .apply_group_raw_epoch(update.transaction_id, epoch.as_slice())
                 .expect("install group epoch"),
             GroupEpochApply::Installed
         );
@@ -5371,7 +5605,7 @@ mod encoded_tests {
             .expect("authenticated outbound audio");
         let peer = update.participants[1].devices[0].jid.clone();
         let mut receiver = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
+            key_material: (&epoch).into(),
             self_lid: &peer.to_string(),
             peer_lid: &local_pn.to_string(),
             ssrc: 1,
@@ -5389,7 +5623,7 @@ mod encoded_tests {
     #[test]
     fn configure_group_rejects_a_started_engine() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         engine.start(1, 1_700_000_000_000);
         let mut update = group_update();
         update.relay = Some(group_relay());
@@ -5515,12 +5749,12 @@ mod encoded_tests {
         )
         .expect("group config");
         assert_eq!(config.relay_port, 3480);
-        assert_eq!(config.relay_token, vec![0x48]);
+        assert_eq!(config.relay_token, RelayToken::from_vec(vec![0x48]));
         assert_eq!(
             group_relay_allocate_material(&relay)
                 .expect("allocate material")
                 .0,
-            vec![0x48]
+            RelayToken::from_vec(vec![0x48])
         );
     }
 
@@ -5550,7 +5784,7 @@ mod encoded_tests {
     #[test]
     fn direct_engine_promotes_when_group_roster_arrives() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         assert!(!engine.is_group());
 
         assert_eq!(
@@ -5571,7 +5805,7 @@ mod encoded_tests {
     #[test]
     fn live_direct_engine_rejects_group_promotion_that_changes_sender_ssrc() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         let original_participant_id = engine.self_participant_id.clone();
         let original_ssrc = engine
             .media
@@ -5605,8 +5839,7 @@ mod encoded_tests {
         let participant_id = ssrc::format_e2e_srtp_participant_id(&config.self_lid);
         config.ssrc = ssrc::derive_wasm_participant_ssrc(&config.call_id, &participant_id, 0);
         let original_ssrc = config.ssrc;
-        let mut engine =
-            CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("direct engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("direct engine");
         engine.start(1, 1_700_000_000_000);
         let _ = drain(&mut engine);
 
@@ -6033,7 +6266,7 @@ mod encoded_tests {
     #[test]
     fn invalid_initial_relay_does_not_commit_direct_promotion() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         let mut update = group_update();
         let mut relay = group_relay();
         relay.tokens.clear();
@@ -6195,16 +6428,16 @@ mod encoded_tests {
 
     #[test]
     fn requested_group_rekey_gates_inbound_media_from_the_retired_epoch() {
-        let old_epoch = [0x42; 32];
-        let new_epoch = [0x48; 32];
+        let old_epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
+        let new_epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x48; 32]);
         let update = group_update();
         let call_id = update.call_id.clone();
         let self_jid = update.participants[0].devices[0].jid.clone();
         let peer_jid = update.participants[1].devices[0].jid.clone();
         let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_jid.to_string());
-        let sender = |epoch: &[u8]| {
+        let sender = |epoch: &crate::types::byte_roles::GroupEpochKey| {
             let mut pipe = MediaPipeline::new(&MediaPipelineParams {
-                call_key: epoch,
+                key_material: epoch.into(),
                 self_lid: &peer_jid.to_string(),
                 peer_lid: &self_jid.to_string(),
                 ssrc: ssrc::derive_wasm_participant_ssrc(
@@ -6222,7 +6455,9 @@ mod encoded_tests {
         let mut old_sender = sender(&old_epoch);
         let mut engine = group_engine();
         assert_eq!(
-            engine.apply_group_raw_epoch(7, &old_epoch).unwrap(),
+            engine
+                .apply_group_raw_epoch(7, old_epoch.as_slice())
+                .unwrap(),
             GroupEpochApply::Installed
         );
 
@@ -6281,7 +6516,7 @@ mod encoded_tests {
         };
         assert_eq!(
             engine
-                .apply_group_raw_epoch(rekey.transaction_id, &new_epoch)
+                .apply_group_raw_epoch(rekey.transaction_id, new_epoch.as_slice())
                 .unwrap(),
             GroupEpochApply::Installed
         );
@@ -6301,8 +6536,8 @@ mod encoded_tests {
         use crate::voip::e2e_srtp::{derive_srtcp_keys_from_raw, protect_srtcp};
         use crate::voip::rtcp::RTCP_PT_RR;
 
-        let old_epoch = [0x42; 32];
-        let new_epoch = [0x48; 32];
+        let old_epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
+        let new_epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x48; 32]);
         let update = group_update();
         let call_id = update.call_id.clone();
         let peer_jid = update.participants[1].devices[0].jid.clone();
@@ -6314,11 +6549,13 @@ mod encoded_tests {
         );
         let mut engine = group_engine();
         assert_eq!(
-            engine.apply_group_raw_epoch(7, &old_epoch).unwrap(),
+            engine
+                .apply_group_raw_epoch(7, old_epoch.as_slice())
+                .unwrap(),
             GroupEpochApply::Installed
         );
         let local_ssrc = engine.media.as_ref().expect("group media").pipe.send_ssrc();
-        let protect = |epoch: &[u8], index| {
+        let protect = |epoch: &crate::types::byte_roles::GroupEpochKey, index| {
             let mut rr = vec![0x81, RTCP_PT_RR, 0, 7];
             rr.extend_from_slice(&peer_ssrc.to_be_bytes());
             rr.extend_from_slice(&local_ssrc.to_be_bytes());
@@ -6351,7 +6588,9 @@ mod encoded_tests {
         );
 
         assert_eq!(
-            engine.apply_group_raw_epoch(8, &new_epoch).unwrap(),
+            engine
+                .apply_group_raw_epoch(8, new_epoch.as_slice())
+                .unwrap(),
             GroupEpochApply::Installed
         );
         engine.handle_input(4, Input::RelayPacket(&protect(&new_epoch, 1)));
@@ -6366,7 +6605,7 @@ mod encoded_tests {
     #[test]
     fn roster_only_group_update_rebuilds_cached_relay_subscriptions() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         engine
             .apply_group_update(0, &group_update())
             .expect("promote to group");
@@ -6550,7 +6789,7 @@ mod encoded_tests {
         relay.transaction_id = Some(8);
         relay.endpoints[0].ipv4 = Some("203.0.113.8".to_string());
         relay.endpoints[0].port = Some(3481);
-        relay.tokens[0] = vec![0x48];
+        relay.tokens[0] = RelayToken::from_vec(vec![0x48]);
         assert_eq!(
             control.apply_update(older),
             crate::voip_control::group::GroupStateApply::Applied
@@ -6628,9 +6867,9 @@ mod encoded_tests {
         update.transaction_id = 8;
         let mut relay = group_relay();
         relay.transaction_id = Some(8);
-        relay.key = b"rotated-relay-key".to_vec();
-        relay.tokens[0] = vec![0x48];
-        relay.auth_tokens[0] = vec![0x58];
+        relay.key = VoipIntegrityKey::from_vec(b"rotated-relay-key".to_vec());
+        relay.tokens[0] = RelayToken::from_vec(vec![0x48]);
+        relay.auth_tokens[0] = VoipAuthToken::from_vec(vec![0x58]);
         update.relay = Some(relay);
         engine
             .apply_group_update(2_000, &update)
@@ -6834,9 +7073,9 @@ mod encoded_tests {
         update.transaction_id = 8;
         let mut relay = group_relay();
         relay.transaction_id = Some(8);
-        relay.key = b"rotated-relay-key".to_vec();
-        relay.tokens[0] = vec![0x48];
-        relay.auth_tokens[0] = vec![0x58];
+        relay.key = VoipIntegrityKey::from_vec(b"rotated-relay-key".to_vec());
+        relay.tokens[0] = RelayToken::from_vec(vec![0x48]);
+        relay.auth_tokens[0] = VoipAuthToken::from_vec(vec![0x58]);
         update.relay = Some(relay);
         engine
             .apply_group_update(2_000, &update)
@@ -6882,346 +7121,10 @@ mod encoded_tests {
         );
     }
 
-    #[test]
-    fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
-        let epoch = [0x42; 32];
-        let update = group_update();
-        let self_jid = update.participants[0].devices[0].jid.clone();
-        let peer_jid = update.participants[1].devices[0].jid.clone();
-        let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine
-            .configure_group(GroupEngineConfig {
-                call_creator: update.call_creator.clone(),
-                self_jid: self_jid.clone(),
-                initial_update: update,
-                direct_peer: None,
-            })
-            .unwrap();
-        engine.apply_group_raw_epoch(7, &epoch).unwrap();
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
+    #[path = "reaction_tests.rs"]
+    mod reaction_tests;
 
-        engine.send_group_reaction(10, "👍").unwrap();
-        let first = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::Transmit(packet) => Some(packet),
-                _ => None,
-            })
-            .expect("initial reaction packet");
-        let mut receiver = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
-            self_lid: &peer_jid.to_string(),
-            peer_lid: &self_jid.to_string(),
-            ssrc: 1,
-            samples_per_packet: 50,
-            warp_mi_tag_len: 4,
-        })
-        .unwrap();
-        let (header, payload) = receiver.unprotect_audio(&first).unwrap();
-        assert_eq!(header.payload_type, RTP_PAYLOAD_TYPE_APP_DATA);
-        assert_eq!(app_data::decode_reactions(&payload).unwrap()[0].emoji, "👍");
-        for retransmit in 1..APP_DATA_RETRANSMIT_COUNT {
-            engine.handle_input(
-                10 + u64::from(retransmit) * APP_DATA_RETRANSMIT_MS,
-                Input::Timeout,
-            );
-            assert_eq!(
-                drain(&mut engine)
-                    .iter()
-                    .filter(|output| matches!(output, Output::Transmit(_)))
-                    .count(),
-                1
-            );
-        }
-
-        let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_jid.to_string());
-        let mut sender = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
-            self_lid: &peer_jid.to_string(),
-            peer_lid: &self_jid.to_string(),
-            ssrc: ssrc::derive_wasm_participant_ssrc(
-                "ENCODED-AUDIO-TEST",
-                &peer_id,
-                ssrc::APP_DATA_SSRC_SLOT_WORD,
-            ),
-            samples_per_packet: 50,
-            warp_mi_tag_len: 4,
-        })
-        .unwrap();
-        assert!(sender.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA));
-        sender.set_audio_mlow_profile(false);
-        let inbound = sender.protect_audio(&app_data::encode_reaction(9, "👏").unwrap());
-        engine.handle_input(500, Input::RelayPacket(&inbound));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                emoji,
-                removed: false,
-                ..
-            }) if *participant == peer_jid.to_non_ad() && emoji.as_deref() == Some("👏")
-        )));
-        engine.handle_input(501, Input::RelayPacket(&inbound));
-        assert!(
-            !drain(&mut engine)
-                .iter()
-                .any(|output| matches!(output, Output::Event(CallEvent::Reaction { .. })))
-        );
-        let removal = sender.protect_audio(&app_data::encode_reaction(10, "").unwrap());
-        engine.handle_input(502, Input::RelayPacket(&removal));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                emoji: None,
-                removed: true,
-                ..
-            }) if *participant == peer_jid.to_non_ad()
-        )));
-
-        let mut migrated = group_update();
-        migrated.transaction_id = 8;
-
-        migrated.participants[1].devices[0].pid = Some(9);
-        engine
-            .apply_group_update(1, &migrated)
-            .expect("replace the participant media session");
-        let restarted = sender.protect_audio(&app_data::encode_reaction(1, "🔄").unwrap());
-        engine.handle_input(503, Input::RelayPacket(&restarted));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                pid: Some(9),
-                emoji,
-                removed: false,
-                ..
-            }) if *participant == peer_jid.to_non_ad() && emoji.as_deref() == Some("🔄")
-        )));
-
-        let mut departed = group_update();
-        departed.transaction_id = 9;
-        departed.participants.truncate(1);
-        engine
-            .apply_group_update(2, &departed)
-            .expect("remove participant");
-        let mut rejoined = group_update();
-        rejoined.transaction_id = 10;
-        engine
-            .apply_group_update(3, &rejoined)
-            .expect("rejoin participant");
-        let restarted = sender.protect_audio(&app_data::encode_reaction(1, "✅").unwrap());
-        engine.handle_input(504, Input::RelayPacket(&restarted));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                emoji,
-                removed: false,
-                ..
-            }) if *participant == peer_jid.to_non_ad() && emoji.as_deref() == Some("✅")
-        )));
-    }
-
-    #[test]
-    fn pending_group_reaction_retransmissions_are_bounded() {
-        let epoch = [0x42; 32];
-        let update = group_update();
-        let self_jid = update.participants[0].devices[0].jid.clone();
-        let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine
-            .configure_group(GroupEngineConfig {
-                call_creator: update.call_creator.clone(),
-                self_jid,
-                initial_update: update,
-                direct_peer: None,
-            })
-            .unwrap();
-        engine.apply_group_raw_epoch(7, &epoch).unwrap();
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-
-        for index in 0..=MAX_PENDING_REACTIONS {
-            engine
-                .send_group_reaction(10, &format!("reaction-{index}"))
-                .unwrap();
-            let _ = drain(&mut engine);
-        }
-
-        let pending = &engine.group.as_ref().unwrap().pending_reactions;
-        assert_eq!(pending.len(), MAX_PENDING_REACTIONS);
-        assert_eq!(
-            app_data::decode_reactions(&pending.front().unwrap().payload).unwrap()[0]
-                .transaction_id,
-            2,
-            "the newest bounded retry window must supersede the oldest pending reaction"
-        );
-    }
-
-    #[test]
-    fn group_rekey_discards_reaction_retries_protected_with_the_old_epoch() {
-        let epoch = [0x42; 32];
-        let update = group_update();
-        let self_jid = update.participants[0].devices[0].jid.clone();
-        let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine
-            .configure_group(GroupEngineConfig {
-                call_creator: update.call_creator.clone(),
-                self_jid,
-                initial_update: update,
-                direct_peer: None,
-            })
-            .unwrap();
-        engine.apply_group_raw_epoch(7, &epoch).unwrap();
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-        engine.send_group_reaction(10, "👍").unwrap();
-        let _ = drain(&mut engine);
-
-        let mut rekey = group_update();
-        rekey.transaction_id = 8;
-        rekey.rekey_requested = true;
-        assert_eq!(
-            engine.apply_group_update(20, &rekey).unwrap(),
-            GroupRosterApply::Applied
-        );
-        assert!(
-            engine
-                .group
-                .as_ref()
-                .is_some_and(|group| group.pending_reactions.is_empty()),
-            "retries protected with the old app-data key must not cross the epoch boundary"
-        );
-        let _ = drain(&mut engine);
-
-        engine.handle_input(10 + APP_DATA_RETRANSMIT_MS, Input::Timeout);
-        assert!(
-            drain(&mut engine)
-                .iter()
-                .all(|output| !matches!(output, Output::Transmit(_))),
-            "the due old-epoch retry must not be transmitted while rekey is pending"
-        );
-    }
-
-    #[test]
-    fn encoded_opus_round_trips_without_a_core_codec() {
-        let cfg = config();
-        let mut engine =
-            CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-
-        let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
-            self_lid: PEER_LID,
-            peer_lid: SELF_LID,
-            ssrc: cfg.ssrc,
-            samples_per_packet: AudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
-            warp_mi_tag_len: cfg.warp_mi_tag_len,
-        })
-        .expect("peer pipeline");
-        assert!(peer.set_audio_payload_type(AudioFormat::OPUS_16KHZ_60MS.rtp_payload_type));
-
-        let outbound = [0x08, 0x11, 0x22, 0x33];
-        engine.handle_input(1, Input::EncodedAudio(&outbound));
-        let protected = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::Transmit(packet) => Some(packet),
-                _ => None,
-            })
-            .expect("protected audio");
-        let (header, recovered) = peer
-            .unprotect_audio(&protected)
-            .expect("peer decrypts outbound audio");
-        assert_eq!(header.payload_type, 120);
-        assert!(!header.marker);
-        assert_eq!(recovered, outbound);
-
-        let inbound = [0x08, 0x44, 0x55, 0x66];
-        let protected = peer.protect_audio(&inbound);
-        engine.handle_input(2, Input::RelayPacket(&protected));
-        let frame = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::EncodedAudio(frame) => Some(frame),
-                _ => None,
-            })
-            .expect("encoded output");
-        assert_eq!(frame.data.as_ref(), inbound);
-        assert_eq!(frame.payload_type, 120);
-        assert_eq!(frame.codec, AudioCodec::Opus);
-        assert_eq!(frame.format, AudioFormat::OPUS_16KHZ_60MS);
-    }
-
-    // A source fixed to the escape keeps sending escape bytes after the call downgrades off it --
-    // it is immutable by contract. Compared on the codec alone both formats read `Opus`, so the
-    // guard passed and rewritten TOCs went to a peer that registered RFC Opus: the outbound half of
-    // #1105, from a fix meant to cure it. The engine restores the byte the escape rewrote.
-    #[test]
-    fn an_encoded_escape_source_is_translated_after_a_downgrade_to_native_opus() {
-        let mut cfg = config();
-        cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_MLOW_16KHZ_60MS);
-        let mut engine =
-            CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-
-        let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
-            self_lid: PEER_LID,
-            peer_lid: SELF_LID,
-            ssrc: cfg.ssrc,
-            samples_per_packet: AudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
-            warp_mi_tag_len: cfg.warp_mi_tag_len,
-        })
-        .expect("peer pipeline");
-        assert!(peer.set_audio_payload_type(AudioFormat::OPUS_16KHZ_60MS.rtp_payload_type));
-
-        // The same packet in both spellings: TOC 0xDD is what the escape puts on the wire for the
-        // RFC code-3 packet 0xEB, and only the first byte differs.
-        let escaped = [0xDDu8, 0x03, 0x11, 0x22, 0x33];
-        let mut rfc = escaped;
-        depacketize_opus_from_mlow(&mut rfc).expect("the escape is translatable");
-        assert_ne!(rfc[0], escaped[0]);
-
-        engine
-            .switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
-            .expect("the peer cleared the capability");
-        assert_eq!(engine.active_audio_codec(), Some(AudioCodec::Opus));
-
-        engine.handle_input(2, Input::EncodedAudio(&escaped));
-        let protected: Vec<_> = drain(&mut engine)
-            .into_iter()
-            .filter_map(|output| match output {
-                Output::Transmit(packet) => Some(packet),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(protected.len(), 1, "the frame still goes out");
-        let (_, payload) = peer
-            .unprotect_audio(&protected[0])
-            .expect("peer decrypts outbound audio");
-        assert_eq!(
-            payload, rfc,
-            "and carries the RFC TOC the peer's decoder expects"
-        );
-        assert_eq!(engine.media_stats().outbound_frames_without_encoder, 0);
-
-        // The escape's SID token has no RFC spelling. Dropped rather than sent as garbage, and
-        // counted so a source stuck in DTX is visible.
-        engine.handle_input(3, Input::EncodedAudio(&[0x90]));
-        assert!(
-            drain(&mut engine)
-                .iter()
-                .all(|output| !matches!(output, Output::Transmit(_)))
-        );
-        assert_eq!(engine.media_stats().outbound_frames_without_encoder, 1);
-    }
+    mod opus_tests;
 
     /// A decoder that fills every packet with one recognisable sample value, so a test can follow
     /// decoded audio all the way to playout without pulling libopus into `wacore`.
@@ -7291,7 +7194,7 @@ mod encoded_tests {
     fn standard_opus_pcm_works_without_the_built_in_codec() {
         let mut cfg = config();
         cfg.audio = AudioConfig::OPUS_PCM;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
             .expect("standard Opus PCM does not need the MLOW codec")
             .with_foreign_audio_codec(Box::new(EncodeOnlyCodec));
         eng.start(0, 0);
@@ -7319,7 +7222,7 @@ mod encoded_tests {
     fn decoded_opus_reaches_playout_without_the_built_in_codec() {
         let mut cfg = config();
         cfg.audio = AudioConfig::OPUS_PCM;
-        let mut eng = CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(cfg.clone(), TxIdSource::sequential())
             .expect("standard Opus PCM does not need the MLOW codec")
             .with_foreign_audio_codec(Box::new(DecodeToConstant(4321)));
         eng.start(0, 0);
@@ -7329,7 +7232,7 @@ mod encoded_tests {
         let _ = drain(&mut eng);
 
         let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: cfg.ssrc,
@@ -7364,8 +7267,7 @@ mod encoded_tests {
     fn opus_mlow_escape_uses_pt120_and_rejects_ambiguous_toc() {
         let mut cfg = config();
         cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_MLOW_16KHZ_60MS);
-        let mut engine =
-            CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
+        let mut engine = CallEngine::new(cfg.clone(), TxIdSource::sequential()).expect("engine");
         engine.start(0, 1_700_000_000_000);
         let _ = drain(&mut engine);
 
@@ -7377,7 +7279,7 @@ mod encoded_tests {
         );
 
         let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: cfg.ssrc,
@@ -7446,14 +7348,14 @@ mod tests {
             direction: CallDirection::Incoming,
             self_lid: SELF_LID.into(),
             peer_lid: PEER_LID.into(),
-            call_key: (0u8..32).collect(),
+            call_key: CallKey::from_vec((0u8..32).collect()),
             ssrc: SSRC,
             audio: AudioConfig::MLOW_PCM,
-            relay_token: vec![0xAB; 16],
-            auth_token: vec![0xCD; 8],
+            relay_token: RelayToken::from_vec(vec![0xAB; 16]),
+            auth_token: VoipAuthToken::from_vec(vec![0xCD; 8]),
             relay_ip: "203.0.113.7".into(),
             relay_port: 3478,
-            integrity_key: b"relay-key".to_vec(),
+            integrity_key: VoipIntegrityKey::from_vec(b"relay-key".to_vec()),
             warp_mi_tag_len: 4,
             enable_media,
             enable_video: false,
@@ -7494,7 +7396,7 @@ mod tests {
     }
 
     fn engine(enable_media: bool) -> CallEngine {
-        CallEngine::new(config(enable_media), Box::new(SequentialTxIds::new())).unwrap()
+        CallEngine::new(config(enable_media), TxIdSource::sequential()).unwrap()
     }
 
     fn group_update(media: &str) -> GroupCallUpdate {
@@ -7546,11 +7448,10 @@ mod tests {
         }
     }
 
-    fn group_engine(video: bool) -> (CallEngine, [u8; 32]) {
+    fn group_engine(video: bool) -> (CallEngine, crate::types::byte_roles::GroupEpochKey) {
         let mut cfg = config(true);
         cfg.enable_video = video;
-        let mut engine =
-            CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("group engine");
+        let mut engine = CallEngine::new(cfg, TxIdSource::sequential()).expect("group engine");
         let update = group_update(if video { "video" } else { "audio" });
         engine
             .configure_group(GroupEngineConfig {
@@ -7560,20 +7461,20 @@ mod tests {
                 direct_peer: None,
             })
             .expect("configure group");
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
             engine
-                .apply_group_raw_epoch(7, &epoch)
+                .apply_group_raw_epoch(7, epoch.as_slice())
                 .expect("install epoch"),
             GroupEpochApply::Installed
         );
         (engine, epoch)
     }
 
-    fn group_peer_audio(epoch: &[u8]) -> MediaPipeline {
+    fn group_peer_audio(epoch: &crate::types::byte_roles::GroupEpochKey) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         MediaPipeline::new(&MediaPipelineParams {
-            call_key: epoch,
+            key_material: epoch.into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("CID", &peer_id, 0),
@@ -7583,11 +7484,11 @@ mod tests {
         .expect("peer audio pipeline")
     }
 
-    fn group_peer_video(epoch: &[u8]) -> VideoPipeline {
+    fn group_peer_video(epoch: &crate::types::byte_roles::GroupEpochKey) -> VideoPipeline {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         VideoPipeline::new(&VideoPipelineParams {
-            call_key: epoch,
+            key_material: epoch.into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc("CID", &peer_id),
@@ -7599,10 +7500,13 @@ mod tests {
 
     const OTHER_PEER_LID: &str = "333333333333333:1@lid";
 
-    fn group_peer_audio_for(epoch: &[u8], lid: &str) -> MediaPipeline {
+    fn group_peer_audio_for(
+        epoch: &crate::types::byte_roles::GroupEpochKey,
+        lid: &str,
+    ) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(lid);
         MediaPipeline::new(&MediaPipelineParams {
-            call_key: epoch,
+            key_material: epoch.into(),
             self_lid: lid,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("CID", &peer_id, 0),
@@ -7612,10 +7516,10 @@ mod tests {
         .expect("peer audio pipeline")
     }
 
-    fn direct_peer_audio(call_key: &[u8]) -> MediaPipeline {
+    fn direct_peer_audio(call_key: &CallKey) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         MediaPipeline::new(&MediaPipelineParams {
-            call_key,
+            key_material: call_key.into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("CID", &peer_id, 0),
@@ -7625,11 +7529,14 @@ mod tests {
         .expect("direct peer audio pipeline")
     }
 
-    fn group_peer_video_for(epoch: &[u8], lid: &str) -> VideoPipeline {
+    fn group_peer_video_for(
+        epoch: &crate::types::byte_roles::GroupEpochKey,
+        lid: &str,
+    ) -> VideoPipeline {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let peer_id = ssrc::format_e2e_srtp_participant_id(lid);
         VideoPipeline::new(&VideoPipelineParams {
-            call_key: epoch,
+            key_material: epoch.into(),
             self_lid: lid,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc("CID", &peer_id),
@@ -7656,9 +7563,9 @@ mod tests {
     fn for_incoming_builds_config_from_relay() {
         use crate::voip::relay_parse::{RelayAddress, RelayData, RelayEndpoint};
         let relay = RelayData {
-            relay_key_ascii: Some(b"relay-key".to_vec()),
+            relay_key_ascii: Some(VoipIntegrityKey::from_vec(b"relay-key".to_vec())),
             warp_mi_tag_len: Some(4),
-            relay_tokens: vec![vec![0xAB; 16]],
+            relay_tokens: vec![RelayToken::from_vec(vec![0xAB; 16])],
             endpoints: vec![RelayEndpoint {
                 relay_id: 1,
                 relay_name: "gru1c02".into(),
@@ -7674,12 +7581,18 @@ mod tests {
             }],
             ..Default::default()
         };
-        let cfg = CallConfig::for_incoming("CID", SELF_LID, PEER_LID, (0u8..32).collect(), &relay)
-            .expect("config builds from a complete relay");
+        let cfg = CallConfig::for_incoming(
+            "CID",
+            SELF_LID,
+            PEER_LID,
+            CallKey::from_vec((0u8..32).collect()),
+            &relay,
+        )
+        .expect("config builds from a complete relay");
         assert_eq!(cfg.relay_ip, "203.0.113.7");
         assert_eq!(cfg.relay_port, 3478);
-        assert_eq!(cfg.relay_token, vec![0xAB; 16]);
-        assert_eq!(cfg.integrity_key, b"relay-key");
+        assert_eq!(cfg.relay_token, RelayToken::from_vec(vec![0xAB; 16]));
+        assert_eq!(cfg.integrity_key.as_slice(), b"relay-key");
         assert_eq!(cfg.direction, CallDirection::Incoming);
         assert!(cfg.enable_media && cfg.enable_sframe);
         // SSRC is the deterministic E2E derivation over our self LID.
@@ -7695,21 +7608,39 @@ mod tests {
         let mut no_key = relay.clone();
         no_key.relay_key_ascii = None;
         assert!(matches!(
-            CallConfig::for_incoming("CID", SELF_LID, PEER_LID, (0u8..32).collect(), &no_key),
+            CallConfig::for_incoming(
+                "CID",
+                SELF_LID,
+                PEER_LID,
+                CallKey::from_vec((0u8..32).collect()),
+                &no_key
+            ),
             Err(SetupError::NoIntegrityKey)
         ));
         // No endpoints -> NoRelayEndpoint.
         let mut no_ep = relay.clone();
         no_ep.endpoints.clear();
         assert!(matches!(
-            CallConfig::for_incoming("CID", SELF_LID, PEER_LID, (0u8..32).collect(), &no_ep),
+            CallConfig::for_incoming(
+                "CID",
+                SELF_LID,
+                PEER_LID,
+                CallKey::from_vec((0u8..32).collect()),
+                &no_ep
+            ),
             Err(SetupError::NoRelayEndpoint)
         ));
         // A padded-empty token slot (sparse token block) is a missing token, not a zero-length one.
         let mut empty_token = relay.clone();
-        empty_token.relay_tokens = vec![Vec::new()];
+        empty_token.relay_tokens = vec![RelayToken::from_vec(Vec::new())];
         assert!(matches!(
-            CallConfig::for_incoming("CID", SELF_LID, PEER_LID, (0u8..32).collect(), &empty_token),
+            CallConfig::for_incoming(
+                "CID",
+                SELF_LID,
+                PEER_LID,
+                CallKey::from_vec((0u8..32).collect()),
+                &empty_token
+            ),
             Err(SetupError::NoRelayToken(0))
         ));
     }
@@ -7720,9 +7651,9 @@ mod tests {
     fn for_outgoing_builds_config_from_relay() {
         use crate::voip::relay_parse::{RelayAddress, RelayData, RelayEndpoint};
         let relay = RelayData {
-            relay_key_ascii: Some(b"relay-key".to_vec()),
+            relay_key_ascii: Some(VoipIntegrityKey::from_vec(b"relay-key".to_vec())),
             warp_mi_tag_len: Some(4),
-            relay_tokens: vec![vec![0xAB; 16]],
+            relay_tokens: vec![RelayToken::from_vec(vec![0xAB; 16])],
             endpoints: vec![RelayEndpoint {
                 relay_id: 1,
                 relay_name: "gru1c02".into(),
@@ -7738,14 +7669,20 @@ mod tests {
             }],
             ..Default::default()
         };
-        let cfg = CallConfig::for_outgoing("CID", SELF_LID, PEER_LID, (0u8..32).collect(), &relay)
-            .expect("config builds from a complete relay");
+        let cfg = CallConfig::for_outgoing(
+            "CID",
+            SELF_LID,
+            PEER_LID,
+            CallKey::from_vec((0u8..32).collect()),
+            &relay,
+        )
+        .expect("config builds from a complete relay");
         assert_eq!(cfg.direction, CallDirection::Outgoing);
         assert_eq!(cfg.relay_ip, "203.0.113.7");
         assert_eq!(cfg.relay_port, 3478);
-        assert_eq!(cfg.relay_token, vec![0xAB; 16]);
-        assert_eq!(cfg.integrity_key, b"relay-key");
-        assert_eq!(cfg.call_key, (0u8..32).collect::<Vec<u8>>());
+        assert_eq!(cfg.relay_token, RelayToken::from_vec(vec![0xAB; 16]));
+        assert_eq!(cfg.integrity_key.as_slice(), b"relay-key");
+        assert_eq!(cfg.call_key, CallKey::from_vec((0u8..32).collect()));
         assert!(cfg.enable_media && cfg.enable_sframe);
         assert_eq!(
             cfg.ssrc,
@@ -7759,7 +7696,13 @@ mod tests {
         let mut no_key = relay.clone();
         no_key.relay_key_ascii = None;
         assert!(matches!(
-            CallConfig::for_outgoing("CID", SELF_LID, PEER_LID, (0u8..32).collect(), &no_key),
+            CallConfig::for_outgoing(
+                "CID",
+                SELF_LID,
+                PEER_LID,
+                CallKey::from_vec((0u8..32).collect()),
+                &no_key
+            ),
             Err(SetupError::NoIntegrityKey)
         ));
     }
@@ -8030,7 +7973,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.relay_ip = "not-an-ip".into();
         assert!(matches!(
-            CallEngine::new(cfg, Box::new(SequentialTxIds::new())),
+            CallEngine::new(cfg, TxIdSource::sequential()),
             Err(EngineError::BadEndpoint)
         ));
     }
@@ -8038,9 +7981,9 @@ mod tests {
     #[test]
     fn short_call_key_rejected() {
         let mut cfg = config(true);
-        cfg.call_key = vec![0u8; 16];
+        cfg.call_key = CallKey::from_vec(vec![0u8; 16]);
         assert!(matches!(
-            CallEngine::new(cfg, Box::new(SequentialTxIds::new())),
+            CallEngine::new(cfg, TxIdSource::sequential()),
             Err(EngineError::BadCallKey)
         ));
     }
@@ -8187,7 +8130,7 @@ mod tests {
         for accept_first in [false, true] {
             let mut cfg = config(true);
             cfg.direction = CallDirection::Outgoing;
-            let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
             eng.start(0, 0);
             let _ = drain(&mut eng);
             if accept_first {
@@ -8226,7 +8169,7 @@ mod tests {
         for answer_first in [false, true] {
             let mut cfg = config(true);
             cfg.direction = CallDirection::Outgoing;
-            let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
             eng.start(0, 0);
             let _ = drain(&mut eng);
             let success = allocate_success(&eng);
@@ -8251,7 +8194,7 @@ mod tests {
     fn answered_without_a_successful_rekey_never_announces_readiness() {
         let mut cfg = config(true);
         cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.peer_answered(1);
@@ -8278,7 +8221,7 @@ mod tests {
     fn failed_receive_rekey_never_connects_an_outgoing_call() {
         let mut cfg = config(true);
         cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -8323,9 +8266,9 @@ mod tests {
         let _ = drain(&mut eng);
         // OS mute delivers exact-zero frames; each must still transmit a DTX comfort-noise frame so
         // the peer's media-liveness timer stays fed (a gap makes the peer re-negotiate the transport).
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8375,9 +8318,9 @@ mod tests {
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8417,10 +8360,10 @@ mod tests {
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let answering = "222222222222222:2@lid"; // a companion, NOT the dialed base device
         let mut answerer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: answering,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8483,9 +8426,9 @@ mod tests {
         let mut eng = engine(true);
         eng.start(0, 0);
         let _ = drain(&mut eng);
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8512,9 +8455,9 @@ mod tests {
 
     /// A peer pipeline keyed the mirror of `engine(true)`, so its packets authenticate here.
     fn peer_pipeline() -> MediaPipeline {
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8549,7 +8492,7 @@ mod tests {
     fn a_peer_that_does_not_sframe_wrap_is_not_an_authentication_failure() {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -8966,7 +8909,7 @@ mod tests {
     fn a_ringing_outgoing_call_is_not_a_stalled_reception() {
         let mut cfg = config(true);
         cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9008,7 +8951,7 @@ mod tests {
     // lost reception, and the alarm arrives before `RelayAllocated` does.
     #[test]
     fn an_accept_before_allocation_does_not_start_the_stall_clock() {
-        let mut eng = CallEngine::new(config(true), Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(config(true), TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         assert!(!eng.is_allocated(), "the relay has not answered yet");
@@ -9155,7 +9098,7 @@ mod tests {
     fn a_switch_that_would_change_the_rtp_timing_is_refused() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_RFC7587_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         assert_eq!(
@@ -9170,7 +9113,7 @@ mod tests {
     fn after_switching_to_opus_inbound_packets_are_classified_as_opus() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
@@ -9203,7 +9146,7 @@ mod tests {
     fn a_fixed_encoded_source_stops_sending_rather_than_mislabelling_its_bytes() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
@@ -9256,7 +9199,7 @@ mod tests {
     fn a_redundancy_payload_type_is_refused_after_switching_away_from_mlow() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let mut peer_tx = peer_pipeline();
@@ -9299,7 +9242,7 @@ mod tests {
     fn the_frame_that_triggers_the_content_switch_is_labelled_with_its_own_format() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9345,7 +9288,7 @@ mod tests {
     fn an_encoded_call_labels_native_celt_natively_before_the_verdict() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9382,7 +9325,7 @@ mod tests {
     // so the queue holds the corroboration window of real speech and purging loses all of it.
     #[test]
     fn the_corroboration_window_of_decoded_celt_survives_the_switch() {
-        let mut eng = CallEngine::new(config(true), Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(config(true), TxIdSource::sequential())
             .unwrap()
             .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
         eng.start(0, 0);
@@ -9428,7 +9371,7 @@ mod tests {
     // that branch returns, and its verdict applied there too.
     #[test]
     fn native_celt_on_the_pcm_path_moves_the_call_so_the_outbound_half_follows() {
-        let mut eng = CallEngine::new(config(true), Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(config(true), TxIdSource::sequential())
             .unwrap()
             .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
         eng.start(0, 0);
@@ -9470,7 +9413,7 @@ mod tests {
     fn an_encoded_call_probes_the_content_and_relabels_what_it_delivers() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9513,12 +9456,12 @@ mod tests {
     fn negotiated_opus_payload_routes_to_encoded_output() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -9553,9 +9496,9 @@ mod tests {
         let mut eng = engine(true);
         eng.start(0, 0);
         let _ = drain(&mut eng);
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -9733,7 +9676,7 @@ mod tests {
     fn an_encoded_group_call_probes_each_participant_and_relabels_what_it_delivers() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -9742,9 +9685,10 @@ mod tests {
             direct_peer: None,
         })
         .expect("configure group");
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
-            eng.apply_group_raw_epoch(7, &epoch).expect("install epoch"),
+            eng.apply_group_raw_epoch(7, epoch.as_slice())
+                .expect("install epoch"),
             GroupEpochApply::Installed
         );
         eng.start(0, 1_700_000_000_000);
@@ -9896,7 +9840,7 @@ mod tests {
     fn a_group_participant_latched_by_native_celt_keeps_its_grammar_through_silk() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -9905,9 +9849,10 @@ mod tests {
             direct_peer: None,
         })
         .expect("configure group");
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
-            eng.apply_group_raw_epoch(7, &epoch).expect("install epoch"),
+            eng.apply_group_raw_epoch(7, epoch.as_slice())
+                .expect("install epoch"),
             GroupEpochApply::Installed
         );
         eng.start(0, 1_700_000_000_000);
@@ -9954,7 +9899,7 @@ mod tests {
     fn native_celt_from_an_unpromoted_participant_is_not_read_as_an_escape() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -9963,9 +9908,10 @@ mod tests {
             direct_peer: None,
         })
         .expect("configure group");
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
-            eng.apply_group_raw_epoch(7, &epoch).expect("install epoch"),
+            eng.apply_group_raw_epoch(7, epoch.as_slice())
+                .expect("install epoch"),
             GroupEpochApply::Installed
         );
         eng.start(0, 1_700_000_000_000);
@@ -10021,7 +9967,7 @@ mod tests {
     fn a_promoted_participant_sending_native_celt_is_not_read_as_an_escape() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -10030,9 +9976,10 @@ mod tests {
             direct_peer: None,
         })
         .expect("configure group");
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
-            eng.apply_group_raw_epoch(7, &epoch).expect("install epoch"),
+            eng.apply_group_raw_epoch(7, epoch.as_slice())
+                .expect("install epoch"),
             GroupEpochApply::Installed
         );
         eng.start(0, 1_700_000_000_000);
@@ -10128,7 +10075,7 @@ mod tests {
     fn a_valid_group_escape_is_never_promoted_to_native_opus() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -10137,9 +10084,10 @@ mod tests {
             direct_peer: None,
         })
         .expect("configure group");
-        let epoch = [0x42; 32];
+        let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
         assert_eq!(
-            eng.apply_group_raw_epoch(7, &epoch).expect("install epoch"),
+            eng.apply_group_raw_epoch(7, epoch.as_slice())
+                .expect("install epoch"),
             GroupEpochApply::Installed
         );
         eng.start(0, 1_700_000_000_000);
@@ -10395,13 +10343,11 @@ mod tests {
 
     fn group_rtcp_plain(
         eng: &CallEngine,
-        epoch: &[u8],
+        epoch: crate::voip::e2e_srtp::SrtpKeyMaterial<'_>,
         outputs: &[Output],
         local_ssrc: u32,
     ) -> Option<Vec<u8>> {
-        use crate::voip::e2e_srtp::derive_srtcp_keys_from_raw;
-
-        let key = derive_srtcp_keys_from_raw(epoch, &eng.self_participant_id).unwrap();
+        let key = epoch.derive_srtcp_keys(&eng.self_participant_id).unwrap();
         let packet = outputs.iter().find_map(|output| match output {
             Output::Transmit(packet) if parse_rtcp_sender_ssrc(packet) == Some(local_ssrc) => {
                 Some(packet.clone())
@@ -10415,7 +10361,12 @@ mod tests {
         )
     }
 
-    fn group_allocated_engine() -> (CallEngine, [u8; 32], u32, u32) {
+    fn group_allocated_engine() -> (
+        CallEngine,
+        crate::types::byte_roles::GroupEpochKey,
+        u32,
+        u32,
+    ) {
         let (mut eng, epoch) = group_engine(true);
         eng.start(0, 0);
         let _ = drain(&mut eng);
@@ -10435,7 +10386,12 @@ mod tests {
         (eng, epoch, local_audio_ssrc, local_video_ssrc)
     }
 
-    fn group_allocated_engine_with_other() -> (CallEngine, [u8; 32], u32, u32) {
+    fn group_allocated_engine_with_other() -> (
+        CallEngine,
+        crate::types::byte_roles::GroupEpochKey,
+        u32,
+        u32,
+    ) {
         let (mut eng, epoch, local_audio_ssrc, local_video_ssrc) = group_allocated_engine();
         eng.apply_group_update(2, &group_update_with_other(8))
             .unwrap();
@@ -10479,8 +10435,8 @@ mod tests {
 
         let peer_audio_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         let other_audio_id = ssrc::format_e2e_srtp_participant_id(OTHER_PEER_LID);
-        let audio_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        let audio_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_audio_ssrc)
+            .expect("audio report");
         assert_eq!(audio_plain[0], 0x82, "audio profile off, two multi blocks");
         assert_eq!(
             audio_plain[1], RTCP_PT_RR,
@@ -10519,8 +10475,8 @@ mod tests {
             );
         }
 
-        let video_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        let video_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_video_ssrc)
+            .expect("video report");
         assert_eq!(
             video_plain[0], 0x92,
             "video profile bit beside a count of two"
@@ -10571,8 +10527,8 @@ mod tests {
 
         eng.handle_input(1 + RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
-        let audio_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        let audio_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_audio_ssrc)
+            .expect("audio report");
         assert_eq!(
             audio_plain[0], 0x81,
             "audio profile off beside a count of one in the multi form"
@@ -10590,8 +10546,8 @@ mod tests {
             &0u32.to_be_bytes(),
             "no session BWE estimator supplies a value"
         );
-        let video_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        let video_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_video_ssrc)
+            .expect("video report");
         assert_eq!(video_plain[0], 0x91);
         assert_eq!(
             video_plain.len(),
@@ -10612,8 +10568,8 @@ mod tests {
         eng.apply_group_update(1_600, &without_other).unwrap();
         eng.handle_input(1 + 2 * RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
-        let audio_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        let audio_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_audio_ssrc)
+            .expect("audio report");
         assert_eq!(
             audio_plain.len(),
             8 + 48 + 32,
@@ -10622,8 +10578,8 @@ mod tests {
         let audio = summarize_rtcp(&audio_plain).unwrap();
         assert_eq!(audio.report_blocks.len(), 1);
         assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
-        let video_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        let video_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_video_ssrc)
+            .expect("video report");
         assert_eq!(
             video_plain.len(),
             8 + 48 + 32,
@@ -10643,11 +10599,11 @@ mod tests {
         eng.handle_input(1 + 3 * RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
         assert!(
-            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).is_none(),
+            group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_video_ssrc).is_none(),
             "a disabled camera emits no video report"
         );
         assert!(
-            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).is_some(),
+            group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_audio_ssrc).is_some(),
             "audio reports continue with the camera off"
         );
     }
@@ -10659,7 +10615,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.enable_video = true;
         let call_key = cfg.call_key.clone();
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -10689,8 +10645,8 @@ mod tests {
 
         eng.handle_input(1 + RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
-        let audio_plain =
-            group_rtcp_plain(&eng, &call_key, &outputs, local_audio_ssrc).expect("audio report");
+        let audio_plain = group_rtcp_plain(&eng, (&call_key).into(), &outputs, local_audio_ssrc)
+            .expect("audio report");
         assert_eq!(
             audio_plain.len(),
             8 + 48 + 32,
@@ -10699,8 +10655,8 @@ mod tests {
         let audio = summarize_rtcp(&audio_plain).unwrap();
         assert_eq!(audio.report_blocks.len(), 1);
         assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
-        let video_plain =
-            group_rtcp_plain(&eng, &call_key, &outputs, local_video_ssrc).expect("video report");
+        let video_plain = group_rtcp_plain(&eng, (&call_key).into(), &outputs, local_video_ssrc)
+            .expect("video report");
         assert_eq!(
             video_plain.len(),
             8 + 48 + 32,
@@ -10737,8 +10693,8 @@ mod tests {
 
         eng.handle_input(1 + RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
-        let audio_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        let audio_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_audio_ssrc)
+            .expect("audio report");
         assert_eq!(
             audio_plain.len(),
             8 + 48 + 32,
@@ -10747,8 +10703,8 @@ mod tests {
         let audio = summarize_rtcp(&audio_plain).unwrap();
         assert_eq!(audio.report_blocks.len(), 1);
         assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
-        let video_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        let video_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_video_ssrc)
+            .expect("video report");
         assert_eq!(
             video_plain.len(),
             8 + 48 + 32,
@@ -10787,8 +10743,8 @@ mod tests {
 
         eng.handle_input(1 + RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
-        let audio_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        let audio_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_audio_ssrc)
+            .expect("audio report");
         assert_eq!(audio_plain[0], 0x81);
         assert_eq!(
             audio_plain.len(),
@@ -10798,8 +10754,8 @@ mod tests {
         let audio = summarize_rtcp(&audio_plain).unwrap();
         assert_eq!(audio.report_blocks.len(), 1);
         assert_eq!(audio.report_blocks[0].profile_extension.len(), 8);
-        let video_plain =
-            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        let video_plain = group_rtcp_plain(&eng, (&epoch).into(), &outputs, local_video_ssrc)
+            .expect("video report");
         assert_eq!(
             video_plain.len(),
             8 + 48 + 32,
@@ -10893,7 +10849,7 @@ mod tests {
             let packet = if has_frame_info {
                 packet
             } else {
-                without_video_frame_info(&packet, &epoch)
+                without_video_frame_info(&packet, (&epoch).into())
             };
             eng.handle_input(1, Input::RelayPacket(&packet));
             let (outputs, _) = drain(&mut eng);
@@ -10911,7 +10867,11 @@ mod tests {
         }
     }
 
-    fn group_with_video_source() -> (CallEngine, [u8; 32], VideoPipeline) {
+    fn group_with_video_source() -> (
+        CallEngine,
+        crate::types::byte_roles::GroupEpochKey,
+        VideoPipeline,
+    ) {
         let (mut eng, epoch) = group_engine(true);
         eng.start(0, 0);
         let _ = drain(&mut eng);
@@ -10923,7 +10883,10 @@ mod tests {
         (eng, epoch, peer)
     }
 
-    fn group_plis(eng: &mut CallEngine, epoch: &[u8]) -> Vec<Vec<u8>> {
+    fn group_plis(
+        eng: &mut CallEngine,
+        epoch: &crate::types::byte_roles::GroupEpochKey,
+    ) -> Vec<Vec<u8>> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys_from_raw, unprotect_srtcp};
         let local = eng
             .media
@@ -11054,7 +11017,7 @@ mod tests {
             let other_id = ssrc::format_e2e_srtp_participant_id(OTHER);
             let other_ssrc = ssrc::derive_video_participant_ssrc("CID", &other_id);
             let mut other = VideoPipeline::new(&VideoPipelineParams {
-                call_key: &epoch,
+                key_material: (&epoch).into(),
                 self_lid: OTHER,
                 peer_lid: SELF_LID,
                 ssrc: other_ssrc,
@@ -11221,9 +11184,9 @@ mod tests {
         let mut eng = engine(true);
         eng.start(0, 0);
         let _ = drain(&mut eng);
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -11258,12 +11221,12 @@ mod tests {
     fn sframe_wrapped_inbound_decrypts_and_plays() {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -11308,16 +11271,16 @@ mod tests {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
         eng.handle_input(0, Input::RelayPacket(&success));
         let _ = drain(&mut eng);
 
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -11389,7 +11352,7 @@ mod tests {
         // A decoder is installed so the ciphertext that happens to classify as Opus cannot raise
         // `NoDecoderForNegotiatedCodec`, which outranks every other reason and would answer a
         // different question than this test asks.
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
             .unwrap()
             .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
         eng.start(0, 0);
@@ -11467,14 +11430,14 @@ mod tests {
     fn a_failed_tag_counts_only_once_the_peer_is_known_to_wrap() {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
         eng.handle_input(0, Input::RelayPacket(&success));
         let _ = drain(&mut eng);
 
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_tx = peer_pipeline();
         // Ends in `00 00 03`: a 3-byte header whose two varints parse, so this unwrapped frame is
         // read as SFrame-framed and its (absent) tag cannot authenticate.
@@ -11554,7 +11517,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
@@ -11645,7 +11608,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.peer_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -11653,7 +11616,7 @@ mod tests {
         let _ = drain(&mut eng);
 
         let mut peer_audio = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: peer_audio_ssrc,
@@ -11784,7 +11747,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         )[0];
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -11803,7 +11766,7 @@ mod tests {
     /// The one PLI the engine has just queued, decrypted.
     fn last_peer_keyframe_request(
         eng: &mut CallEngine,
-        call_key: &[u8],
+        call_key: &CallKey,
         local_ssrc: u32,
     ) -> Vec<u8> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
@@ -11831,7 +11794,7 @@ mod tests {
     /// stream cannot be counted as a request.
     fn peer_keyframe_requests(
         eng: &mut CallEngine,
-        call_key: &[u8],
+        call_key: &CallKey,
         local_ssrc: u32,
     ) -> Vec<Vec<u8>> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
@@ -11870,7 +11833,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.peer_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -12452,7 +12415,7 @@ mod tests {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
 
         const UNIX_START_MS: u64 = 1_700_000_000_250;
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut eng = engine(true);
         eng.start(100, UNIX_START_MS);
         let _ = drain(&mut eng);
@@ -12518,7 +12481,7 @@ mod tests {
         let peer_keys = derive_srtcp_keys(&call_key, PEER_LID).unwrap();
         let protected = protect_srtcp(&peer_keys, peer_ssrc, 0, &rr);
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -12622,7 +12585,7 @@ mod tests {
                 .collect()
         };
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -12706,7 +12669,7 @@ mod tests {
                 .partition(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
         };
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -12865,7 +12828,7 @@ mod tests {
         let peer_keys = derive_srtcp_keys(&call_key, PEER_LID).unwrap();
         let protected = protect_srtcp(&peer_keys, peer_ssrc, 3, &malformed);
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.handle_input(1, Input::RelayPacket(&protected));
@@ -12948,7 +12911,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -13164,9 +13127,9 @@ mod tests {
     /// peer renumbering mid-call.
     fn peer_video_pipe_with_ssrc(ssrc: u32) -> VideoPipeline {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         VideoPipeline::new(&VideoPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc,
@@ -13211,7 +13174,7 @@ mod tests {
     fn video_queued_before_the_relay_allocates_is_dropped_for_a_fresh_keyframe() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.handle_input(1, Input::VideoFrame(&video_au(3000)));
@@ -13241,7 +13204,7 @@ mod tests {
     fn allocation_rearms_the_keyframe_request_without_prior_video() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -13267,7 +13230,7 @@ mod tests {
     fn video_from_start_transmits_pt97_packets() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         assert!(eng.is_video_enabled());
         eng.start(0, 0);
         let _ = drain(&mut eng);
@@ -13301,7 +13264,7 @@ mod tests {
     fn source_role_change_rearms_the_outbound_keyframe_gate() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -13531,7 +13494,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -13661,7 +13624,7 @@ mod tests {
         let plain_payloads: Vec<u32> = {
             use crate::voip::session::{VideoPipeline, VideoPipelineParams};
             let mut rx = VideoPipeline::new(&VideoPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: peer_video_ssrc(),
@@ -13686,7 +13649,7 @@ mod tests {
         let repair_payload: u32 = {
             use crate::voip::session::{MediaPipeline, MediaPipelineParams};
             let mut rx = MediaPipeline::new(&MediaPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: SSRC,
@@ -14000,7 +13963,7 @@ mod tests {
         let plain_payloads: Vec<u32> = {
             use crate::voip::session::{VideoPipeline, VideoPipelineParams};
             let mut rx = VideoPipeline::new(&VideoPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: peer_video_ssrc(),
@@ -14025,7 +13988,7 @@ mod tests {
         let repair_payload: u32 = {
             use crate::voip::session::{MediaPipeline, MediaPipelineParams};
             let mut rx = MediaPipeline::new(&MediaPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: SSRC,
@@ -14181,7 +14144,7 @@ mod tests {
     fn a_video_plane_that_starts_ungated_asks_for_its_first_keyframe() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         assert!(
             drain(&mut eng)
                 .0
@@ -14291,7 +14254,24 @@ mod tests {
         );
     }
 
-    fn without_video_frame_info(packet: &[u8], call_key: &[u8]) -> Vec<u8> {
+    enum OwnedKeyMaterial {
+        Call(CallKey),
+        Group(crate::types::byte_roles::GroupEpochKey),
+    }
+
+    impl OwnedKeyMaterial {
+        fn as_material(&self) -> crate::voip::e2e_srtp::SrtpKeyMaterial<'_> {
+            match self {
+                Self::Call(key) => key.into(),
+                Self::Group(key) => key.into(),
+            }
+        }
+    }
+
+    fn without_video_frame_info(
+        packet: &[u8],
+        key_material: crate::voip::e2e_srtp::SrtpKeyMaterial<'_>,
+    ) -> Vec<u8> {
         use crate::voip::{e2e_srtp, rtp};
         let mut header = parse_rtp_header(packet).unwrap();
         let payload_start = rtp::rtp_header_byte_length(packet).unwrap();
@@ -14299,10 +14279,15 @@ mod tests {
         let mut result = Vec::new();
         rtp::encode_rtp_header_into(&header, &mut result);
         result.extend_from_slice(&packet[payload_start..packet.len() - WARP_MI_TAG_LEN]);
-        let keys =
-            e2e_srtp::derive_e2e_keys(call_key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
-                .unwrap();
-        e2e_srtp::append_warp_mi_tag_in_place(&keys.auth_key, &mut result, 0, WARP_MI_TAG_LEN);
+        let keys = key_material
+            .derive_e2e_keys(&ssrc::format_e2e_srtp_participant_id(PEER_LID))
+            .unwrap();
+        e2e_srtp::append_warp_mi_tag_in_place(
+            keys.auth_key.as_bytes(),
+            &mut result,
+            0,
+            WARP_MI_TAG_LEN,
+        );
         result
     }
 
@@ -14312,7 +14297,7 @@ mod tests {
         assert!(eng.enable_video());
         eng.set_peer_video_orientation(3);
         let mut peer = peer_video_pipe();
-        let key: Vec<u8> = (0..32).collect();
+        let key = OwnedKeyMaterial::Call(CallKey::from_vec((0..32).collect()));
         // The signaling value stands in only until the stream carries frame metadata; after that
         // a picture without it keeps the last rotation the stream carried.
         // Signaling's 3 is frame rotation 1: the two count turns in opposite directions.
@@ -14321,7 +14306,7 @@ mod tests {
             let packet = if has_frame_info {
                 packet
             } else {
-                without_video_frame_info(&packet, &key)
+                without_video_frame_info(&packet, key.as_material())
             };
             eng.handle_input(1, Input::RelayPacket(&packet));
             let frames: Vec<_> = drain(&mut eng)
@@ -14345,7 +14330,7 @@ mod tests {
         for group in [true, false] {
             let (mut eng, key, mut peer) = if group {
                 let (eng, epoch, peer) = group_with_video_source();
-                (eng, epoch.to_vec(), peer)
+                (eng, OwnedKeyMaterial::Group(epoch), peer)
             } else {
                 let mut eng = engine(true);
                 assert!(eng.enable_video());
@@ -14353,7 +14338,11 @@ mod tests {
                 let packet = peer.protect_video(&video_au(100)).pop().unwrap();
                 eng.handle_input(1, Input::RelayPacket(&packet));
                 let _ = drain(&mut eng);
-                (eng, (0..32).collect(), peer)
+                (
+                    eng,
+                    OwnedKeyMaterial::Call(CallKey::from_vec((0..32).collect())),
+                    peer,
+                )
             };
             if group {
                 eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
@@ -14361,7 +14350,7 @@ mod tests {
                 eng.set_peer_video_orientation(1);
             }
             let packet = peer.protect_video(&video_au(100)).pop().unwrap();
-            let packet = without_video_frame_info(&packet, &key);
+            let packet = without_video_frame_info(&packet, key.as_material());
             eng.handle_input(2, Input::RelayPacket(&packet));
             let frames: Vec<_> = drain(&mut eng)
                 .0
@@ -14382,7 +14371,7 @@ mod tests {
                 eng.set_peer_video_orientation(1);
             }
             let packet = peer.protect_video(&video_au(100)).pop().unwrap();
-            let packet = without_video_frame_info(&packet, &key);
+            let packet = without_video_frame_info(&packet, key.as_material());
             eng.handle_input(4, Input::RelayPacket(&packet));
             let frames: Vec<_> = drain(&mut eng)
                 .0
@@ -14402,11 +14391,19 @@ mod tests {
         for (group, explicit) in [(false, false), (false, true), (true, false), (true, true)] {
             let (mut eng, key, mut peer) = if group {
                 let (eng, epoch) = group_engine(true);
-                (eng, epoch.to_vec(), group_peer_video(&epoch))
+                (
+                    eng,
+                    OwnedKeyMaterial::Group(epoch.clone()),
+                    group_peer_video(&epoch),
+                )
             } else {
                 let mut eng = engine(true);
                 assert!(eng.enable_video());
-                (eng, (0..32).collect(), peer_video_pipe())
+                (
+                    eng,
+                    OwnedKeyMaterial::Call(CallKey::from_vec((0..32).collect())),
+                    peer_video_pipe(),
+                )
             };
             let previous = peer.protect_video(&video_au(100)).pop().unwrap();
             eng.handle_input(0, Input::RelayPacket(&previous));
@@ -14416,7 +14413,7 @@ mod tests {
             let first = if explicit {
                 packets[0].clone()
             } else {
-                without_video_frame_info(&packets[0], &key)
+                without_video_frame_info(&packets[0], key.as_material())
             };
             eng.handle_input(1, Input::RelayPacket(&first));
             assert!(
@@ -14432,7 +14429,7 @@ mod tests {
             }
             let mut frames = Vec::new();
             for packet in &packets[1..] {
-                let packet = without_video_frame_info(packet, &key);
+                let packet = without_video_frame_info(packet, key.as_material());
                 eng.handle_input(2, Input::RelayPacket(&packet));
                 frames.extend(
                     drain(&mut eng)
@@ -14451,7 +14448,7 @@ mod tests {
                 "group={group}, explicit={explicit}"
             );
             let next = peer.protect_video(&video_au(100)).pop().unwrap();
-            let next = without_video_frame_info(&next, &key);
+            let next = without_video_frame_info(&next, key.as_material());
             eng.handle_input(3, Input::RelayPacket(&next));
             let frames: Vec<_> = drain(&mut eng)
                 .0
@@ -14471,15 +14468,23 @@ mod tests {
         for group in [false, true] {
             let (mut eng, key, mut peer) = if group {
                 let (eng, epoch) = group_engine(true);
-                (eng, epoch.to_vec(), group_peer_video(&epoch))
+                (
+                    eng,
+                    OwnedKeyMaterial::Group(epoch.clone()),
+                    group_peer_video(&epoch),
+                )
             } else {
                 let mut eng = engine(true);
                 assert!(eng.enable_video());
-                (eng, (0..32).collect(), peer_video_pipe())
+                (
+                    eng,
+                    OwnedKeyMaterial::Call(CallKey::from_vec((0..32).collect())),
+                    peer_video_pipe(),
+                )
             };
             let packets = peer.protect_video(&video_au(3000));
             assert!(packets.len() > 2);
-            let first = without_video_frame_info(&packets[0], &key);
+            let first = without_video_frame_info(&packets[0], key.as_material());
             eng.handle_input(1, Input::RelayPacket(&first));
             let _ = drain(&mut eng);
             if group {
@@ -14492,7 +14497,7 @@ mod tests {
                 let packet = if i == 1 {
                     packet.clone()
                 } else {
-                    without_video_frame_info(packet, &key)
+                    without_video_frame_info(packet, key.as_material())
                 };
                 eng.handle_input(2, Input::RelayPacket(&packet));
                 frames.extend(drain(&mut eng).0.into_iter().filter_map(|o| match o {
@@ -14503,7 +14508,7 @@ mod tests {
             assert_eq!(frames.len(), 1, "group={group}");
             assert_eq!(frames[0].orientation, 0, "group={group}");
             let next = peer.protect_video(&video_au(100)).pop().unwrap();
-            let next = without_video_frame_info(&next, &key);
+            let next = without_video_frame_info(&next, key.as_material());
             eng.handle_input(3, Input::RelayPacket(&next));
             let frames: Vec<_> = drain(&mut eng)
                 .0
@@ -14525,7 +14530,7 @@ mod tests {
         assert!(eng.enable_video());
         eng.set_peer_video_orientation(1);
         let mut peer = peer_video_pipe();
-        let key: Vec<u8> = (0..32).collect();
+        let key = CallKey::from_vec((0..32).collect());
         let keys = e2e_srtp::derive_e2e_keys(&key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
             .unwrap();
         let au = video_au(100);
@@ -14538,7 +14543,7 @@ mod tests {
             let mut rewritten = rtp::encode_rtp_header(&header);
             rewritten.extend_from_slice(&packet[start..packet.len() - WARP_MI_TAG_LEN]);
             e2e_srtp::append_warp_mi_tag_in_place(
-                &keys.auth_key,
+                keys.auth_key.as_bytes(),
                 &mut rewritten,
                 0,
                 WARP_MI_TAG_LEN,
@@ -14610,9 +14615,9 @@ mod tests {
             "PT-97 with video off must be silently dropped"
         );
         // Audio still decodes (demux must not eat Opus packets).
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut peer_audio = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -14639,10 +14644,10 @@ mod tests {
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let answering = "222222222222222:2@lid";
         let mut answerer = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: answering,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -14687,9 +14692,9 @@ mod tests {
         assert!(eng.rekey_recv(answering));
         assert!(eng.enable_video(), "upgrade after rekey");
 
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let mut answerer = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: answering,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -14966,7 +14971,7 @@ mod tests {
         use crate::voip::e2e_srtp::{crypt_payload_in_place, derive_e2e_keys};
         use crate::voip::rtp::VIDEO_MEDIA_FRAME_INFO_IDR;
         use crate::voip::warp::append_warp_mi_tag_in_place;
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let keys = derive_e2e_keys(&call_key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
             .expect("peer keys");
         let [high, low] = u16::try_from(media.len())
@@ -14995,7 +15000,7 @@ mod tests {
         packet.extend_from_slice(media);
         packet.extend_from_slice(audio);
         crypt_payload_in_place(&keys, ssrc, seq, 0, &mut packet[start..]);
-        append_warp_mi_tag_in_place(&keys.auth_key, &mut packet, 0, WARP_MI_TAG_LEN);
+        append_warp_mi_tag_in_place(keys.auth_key.as_bytes(), &mut packet, 0, WARP_MI_TAG_LEN);
         packet
     }
 
@@ -15008,7 +15013,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.direction = direction;
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -15072,7 +15077,7 @@ mod tests {
                 )
             })
             .collect();
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let keys =
             derive_e2e_keys(&call_key, &ssrc::format_e2e_srtp_participant_id(PEER_LID)).unwrap();
         let plaintexts: Vec<_> = carriers
@@ -15374,7 +15379,7 @@ mod tests {
     /// `packet`, which [`peer_packet_carrying_audio`] protected at rollover counter 0, protected at
     /// counter 1 instead: the same packet a sequence-number wrap later.
     fn carrier_at_roc_one(mut packet: Vec<u8>, seq: u16) -> Vec<u8> {
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let keys = crate::voip::e2e_srtp::derive_e2e_keys(
             &call_key,
             &ssrc::format_e2e_srtp_participant_id(PEER_LID),
@@ -15397,7 +15402,7 @@ mod tests {
             &mut packet[start..],
         );
         crate::voip::warp::append_warp_mi_tag_in_place(
-            &keys.auth_key,
+            keys.auth_key.as_bytes(),
             &mut packet,
             1,
             WARP_MI_TAG_LEN,
@@ -15408,7 +15413,7 @@ mod tests {
     /// The peer's standalone audio packet `seq`, protected at rollover counter `roc` on the audio
     /// stream whose packets it also carries inside its video.
     fn peer_audio_at_roc(seq: u16, roc: u32, payload: &[u8]) -> Vec<u8> {
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let keys = crate::voip::e2e_srtp::derive_e2e_keys(
             &call_key,
             &ssrc::format_e2e_srtp_participant_id(PEER_LID),
@@ -15428,7 +15433,7 @@ mod tests {
             &mut packet[start..],
         );
         crate::voip::warp::append_warp_mi_tag_in_place(
-            &keys.auth_key,
+            keys.auth_key.as_bytes(),
             &mut packet,
             roc,
             WARP_MI_TAG_LEN,

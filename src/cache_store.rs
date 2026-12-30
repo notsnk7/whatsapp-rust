@@ -1,9 +1,7 @@
-//! Typed cache wrapper that dispatches to either the in-process
-//! cache or a custom [`CacheStore`] backend (e.g., Redis).
-//!
-//! The internal typed wrapper presents the same interface regardless of the backing store.
-//! Keys are serialised via [`Display`]; values are serialised with `serde_json`
-//! only on the custom-store path — the in-process path has zero extra overhead.
+//! Typed cache for local storage and custom [`CacheStore`] backends.
+//! Only host stores need [`Display`] keys and JSON values.
+
+pub(crate) mod ordered;
 
 use std::borrow::Borrow;
 use std::fmt::Display;
@@ -267,7 +265,67 @@ fn decode_cached_value<V: DeserializeOwned>(namespace: &str, key: &str, bytes: &
         .ok()
 }
 
-// ── Internal storage variant ──────────────────────────────────────────────────
+#[cold]
+fn warn_host_failure(namespace: &str, key: &str, operation: &str) {
+    log::warn!(
+        "TypedCache[{namespace}]: {operation} failed for {}",
+        wacore_binary::jid::ObservedJid::from(key)
+    );
+}
+
+// Once the key and value are encoded, every cache shares the same host I/O.
+#[inline(never)]
+async fn read_host(
+    store: &Arc<dyn CacheStore>,
+    namespace: &'static str,
+    key: &str,
+) -> CacheResult<Option<Vec<u8>>> {
+    if suppressed_is_suppressed(store, namespace, key) {
+        return Err(CacheError::new(std::io::Error::other(
+            "cache entry is suppressed",
+        )));
+    }
+    store
+        .get(namespace, key)
+        .await
+        .inspect_err(|_| warn_host_failure(namespace, key, "get"))
+}
+
+#[inline(never)]
+async fn write_host(
+    store: &Arc<dyn CacheStore>,
+    namespace: &'static str,
+    key: String,
+    value: serde_json::Result<Vec<u8>>,
+    ttl: Option<Duration>,
+    watermark: u64,
+) -> CacheResult<()> {
+    let bytes = value.map_err(|error| {
+        warn_host_failure(namespace, &key, "serialise");
+        CacheError::new(error)
+    })?;
+    store
+        .set(namespace, &key, &bytes, ttl)
+        .await
+        .inspect_err(|_| warn_host_failure(namespace, &key, "set"))?;
+    suppressed_clear(store, namespace, Some(&key), watermark);
+    Ok(())
+}
+
+#[inline(never)]
+async fn delete_host(
+    store: &Arc<dyn CacheStore>,
+    namespace: &'static str,
+    key: String,
+    watermark: u64,
+) -> CacheResult<()> {
+    store
+        .delete(namespace, &key)
+        .await
+        .inspect_err(|_| warn_host_failure(namespace, &key, "delete"))?;
+    suppressed_clear(store, namespace, Some(&key), watermark);
+    Ok(())
+}
 
 enum Inner<K, V> {
     Local(Cache<K, V>),
@@ -278,8 +336,6 @@ enum Inner<K, V> {
         _marker: PhantomData<fn(K, V)>,
     },
 }
-
-// ── TypedCache ─────────────────────────────────────────────────────────────────
 
 /// A cache over `K → V` backed by either the in-process cache or any [`CacheStore`].
 ///
@@ -295,8 +351,7 @@ where
     K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    #[cfg(test)]
-    pub(crate) fn local_for_tests(&self) -> Option<&Cache<K, V>> {
+    pub(crate) fn as_local(&self) -> Option<&Cache<K, V>> {
         match &self.inner {
             Inner::Local(cache) => Some(cache),
             Inner::Custom { .. } => None,
@@ -393,19 +448,33 @@ where
                 store, namespace, ..
             } => {
                 let key_str = key.to_string();
-                if suppressed_is_suppressed(store, namespace, &key_str) {
-                    return None;
-                }
-                match store.get(namespace, &key_str).await {
-                    Ok(Some(bytes)) => decode_cached_value(namespace, &key_str, &bytes),
-                    Ok(None) => None,
-                    Err(_) => {
-                        log::warn!(
-                            "TypedCache[{namespace}]: get failed for {}",
-                            wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                        );
-                        None
-                    }
+                let bytes = read_host(store, namespace, &key_str).await.ok()??;
+                decode_cached_value(namespace, &key_str, &bytes)
+            }
+        }
+    }
+
+    /// Checked lookup in one store read: confirmed absence is `Ok(None)`,
+    /// while a failed read, suppressed bytes, or undecodable bytes are an
+    /// error, so callers never mistake an unknown entry for a miss.
+    pub(crate) async fn get_checked<Q>(&self, key: &Q) -> CacheResult<Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: std::hash::Hash + Eq + Display + ?Sized,
+    {
+        match &self.inner {
+            Inner::Local(cache) => Ok(cache.get(key).await),
+            Inner::Custom {
+                store, namespace, ..
+            } => {
+                let key_str = key.to_string();
+                match read_host(store, namespace, &key_str).await? {
+                    Some(bytes) => decode_cached_value(namespace, &key_str, &bytes)
+                        .map(Some)
+                        .ok_or_else(|| {
+                            CacheError::new(std::io::Error::other("cache entry failed to decode"))
+                        }),
+                    None => Ok(None),
                 }
             }
         }
@@ -429,6 +498,7 @@ where
     /// Insert or update a value (takes ownership of key and value).
     /// Best-effort: failures are logged inside
     /// [`try_insert`](Self::try_insert) and discarded.
+    #[cfg(any(test, feature = "bench-harness"))]
     pub async fn insert(&self, key: K, value: V) {
         let _ = self.try_insert(key, value).await;
     }
@@ -462,27 +532,15 @@ where
                 ttl,
                 ..
             } => {
-                let key_str = key.to_string();
-                match serde_json::to_vec(&value) {
-                    Ok(bytes) => {
-                        if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
-                            log::warn!(
-                                "TypedCache[{namespace}]: set failed for {}",
-                                wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                            );
-                            return Err(e);
-                        }
-                        suppressed_clear(store, namespace, Some(&key_str), watermark);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "TypedCache[{namespace}]: serialise failed for {}",
-                            wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                        );
-                        Err(CacheError::new(e))
-                    }
-                }
+                write_host(
+                    store,
+                    namespace,
+                    key.to_string(),
+                    serde_json::to_vec(&value),
+                    *ttl,
+                    watermark,
+                )
+                .await
             }
         }
     }
@@ -521,17 +579,7 @@ where
             Inner::Local(cache) => cache.invalidate(key).await,
             Inner::Custom {
                 store, namespace, ..
-            } => {
-                let key_str = key.to_string();
-                if let Err(error) = store.delete(namespace, &key_str).await {
-                    log::warn!(
-                        "TypedCache[{namespace}]: delete failed for {}",
-                        wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                    );
-                    return Err(error);
-                }
-                suppressed_clear(store, namespace, Some(&key_str), watermark);
-            }
+            } => delete_host(store, namespace, key.to_string(), watermark).await?,
         }
         Ok(())
     }
@@ -579,17 +627,6 @@ where
         }
     }
 
-    /// Entry count plus table bytes only (see
-    /// [`PortableCache::structural_stats`]). Custom stores report zero.
-    ///
-    /// [`PortableCache::structural_stats`]: crate::portable_cache::PortableCache::structural_stats
-    pub async fn structural_stats(&self) -> wacore::stats::CollectionStats {
-        match &self.inner {
-            Inner::Local(cache) => cache.structural_stats().await,
-            Inner::Custom { .. } => wacore::stats::CollectionStats::default(),
-        }
-    }
-
     /// Approximate entry count (sync). Returns `0` for custom backends.
     pub fn entry_count(&self) -> u64 {
         match &self.inner {
@@ -600,6 +637,11 @@ where
 }
 
 impl<K, V> TypedCache<K, V> {
+    pub(crate) fn is_key_suppressed(&self, key: &str) -> bool {
+        matches!(&self.inner, Inner::Custom { store, namespace, .. }
+            if suppressed_is_suppressed(store, namespace, key))
+    }
+
     /// Mark a custom-store key suppressed: reads miss until a
     /// confirmed set or delete for the key lands. No-op for the
     /// in-process backend, whose operations cannot fail this way.

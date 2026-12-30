@@ -21,8 +21,8 @@ use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::{schemas, schemas_unlisted};
 use wacore::types::events::{
-    Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange, LabelSublistUpdate,
-    MessageLabelAssociationUpdate,
+    AppStateSyncOrigin, Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange,
+    LabelSublistUpdate, MessageLabelAssociationUpdate,
 };
 use wacore::types::labels::{ChatLabel, ChatLabelsView};
 use wacore_binary::Jid;
@@ -34,23 +34,23 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_label_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_label_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
+    dispatch_label_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_label_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     if m.index
         .first()
         .is_some_and(|kind| kind == schemas::LABEL_SUBLIST.name)
     {
-        return dispatch_sublist_mutation(event_bus, m, event_full_sync);
+        return dispatch_sublist_mutation(event_bus, m, sync_origin);
     }
     if m.operation != wa::syncd_mutation::SyncdOperation::Set || m.index.is_empty() {
         return AppStateDispatchOutcome::Unclaimed;
@@ -75,8 +75,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
 
     match kind {
         "label_edit" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_edit_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_edit_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::LabelEditUpdate(
                     LabelEditUpdate::builder()
@@ -84,7 +84,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 ));
                 AppStateDispatchOutcome::Event("LabelEditUpdate")
@@ -103,8 +103,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                 log::warn!("Skipping label_message mutation: missing or empty message id in index");
                 return AppStateDispatchOutcome::Skipped("missing-message-id");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_association_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_association_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::MessageLabelAssociationUpdate(
                     MessageLabelAssociationUpdate::builder()
@@ -114,7 +114,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 ));
                 AppStateDispatchOutcome::Event("MessageLabelAssociationUpdate")
@@ -126,8 +126,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
             let Some(chat_jid) = parse_association_chat_jid(kind, &m.index) else {
                 return AppStateDispatchOutcome::Skipped("bad-chat-jid");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_association_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_association_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::LabelAssociationUpdate(
                     LabelAssociationUpdate::builder()
@@ -136,7 +136,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 ));
                 AppStateDispatchOutcome::Event("LabelAssociationUpdate")
@@ -151,7 +151,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
 fn dispatch_sublist_mutation(
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     // WAWebLabelSublistSync keys an upsert/removal by predefinedId + chatJid.
     // Use the signed integer namespace of LabelEditAction.predefinedId, not
@@ -190,7 +190,7 @@ fn dispatch_sublist_mutation(
             .chat_jid(chat_jid)
             .change(change)
             .maybe_action_timestamp(action_timestamp)
-            .from_full_sync(event_full_sync)
+            .sync_origin(sync_origin)
             .build(),
     ));
     AppStateDispatchOutcome::Event("LabelSublistUpdate")
@@ -907,7 +907,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_label_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome =
+            dispatch_label_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -951,7 +952,11 @@ mod tests {
                     ] {
                         mutation.operation = operation;
                         assert_eq!(
-                            dispatch_label_mutation_outcome(&bus, &mut mutation, full_sync),
+                            dispatch_label_mutation_outcome(
+                                &bus,
+                                &mutation,
+                                AppStateSyncOrigin::from_full_sync(full_sync)
+                            ),
                             AppStateDispatchOutcome::Event("LabelSublistUpdate")
                         );
                     }
@@ -967,7 +972,7 @@ mod tests {
                             update.action_timestamp,
                             raw_timestamp.and_then(wacore::time::from_millis)
                         );
-                        assert_eq!(update.from_full_sync, full_sync);
+                        assert_eq!(update.sync_origin.is_full_sync(), full_sync);
                         assert_eq!(
                             update.change,
                             if index == 0 {
@@ -1127,8 +1132,11 @@ mod tests {
                     let rec = Arc::new(Recorder::default());
                     bus.subscribe_handler(rec.clone()).detach();
                     let before = wacore::time::now_utc();
-                    let outcome =
-                        dispatch_label_mutation_outcome(&bus, &mut mutation, from_full_sync);
+                    let outcome = dispatch_label_mutation_outcome(
+                        &bus,
+                        &mutation,
+                        AppStateSyncOrigin::from_full_sync(from_full_sync),
+                    );
                     let after = wacore::time::now_utc();
                     let events = rec.events.lock().unwrap();
                     assert_eq!(events.len(), 1, "{kind} {raw:?}");
@@ -1136,19 +1144,19 @@ mod tests {
                         Event::LabelEditUpdate(u) => (
                             "LabelEditUpdate",
                             u.timestamp,
-                            u.from_full_sync,
+                            u.sync_origin.is_full_sync(),
                             serde_json::to_value(u).unwrap(),
                         ),
                         Event::LabelAssociationUpdate(u) => (
                             "LabelAssociationUpdate",
                             u.timestamp,
-                            u.from_full_sync,
+                            u.sync_origin.is_full_sync(),
                             serde_json::to_value(u).unwrap(),
                         ),
                         Event::MessageLabelAssociationUpdate(u) => (
                             "MessageLabelAssociationUpdate",
                             u.timestamp,
-                            u.from_full_sync,
+                            u.sync_origin.is_full_sync(),
                             serde_json::to_value(u).unwrap(),
                         ),
                         other => panic!("unexpected event: {other:?}"),
@@ -1463,8 +1471,11 @@ mod tests {
 
     async fn setup_app_state_keys(
         client: &Client,
-    ) -> (Vec<u8>, wacore::appstate::keys::ExpandedAppStateKeys) {
-        let key_id = b"label-test-key".to_vec();
+    ) -> (
+        crate::AppStateKeyId,
+        wacore::appstate::keys::ExpandedAppStateKeys,
+    ) {
+        let key_id = crate::AppStateKeyId::from_vec(b"label-test-key".to_vec());
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         client
@@ -1473,7 +1484,7 @@ mod tests {
             .set_sync_key(
                 &key_id,
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: master.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1492,14 +1503,20 @@ mod tests {
         use wacore::appstate::hash::{generate_content_mac, generate_index_mac};
         use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
 
-        let index_mac = generate_index_mac(index_json.as_bytes(), &keys.index);
+        let index_mac = generate_index_mac(index_json.as_bytes(), keys.index.as_bytes());
         let plaintext = waproto::codec::sync_action_data_to_vec(index_json.as_bytes(), &value, 3);
         let iv = vec![0u8; 16];
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(&plaintext, &keys.value_encryption, &iv, &mut ciphertext).unwrap();
+        aes_256_cbc_encrypt_into(
+            &plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .unwrap();
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id, &keys.value_mac);
+        let value_mac = generate_content_mac(op, &value_with_iv, key_id, keys.value_mac.as_bytes());
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -1553,7 +1570,7 @@ mod tests {
             let vmac = val[val.len() - 32..].to_vec();
             prev_macs.insert(idx, vmac);
         }
-        let snap_mac = state.generate_snapshot_mac("regular", &keys.snapshot_mac);
+        let snap_mac = state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes());
         let mut patch = wa::SyncdPatch::default();
         patch.version = waproto::protobuf::MessageField::some({
             let mut v = wa::SyncdVersion::default();
@@ -1570,7 +1587,7 @@ mod tests {
         patch.patch_mac = Some(generate_patch_mac(
             &patch,
             "regular",
-            &keys.patch_mac,
+            keys.patch_mac.as_bytes(),
             version,
         ));
         patch
@@ -1599,7 +1616,7 @@ mod tests {
                 r#"["label_edit","5"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let label_unread = {
@@ -1616,7 +1633,7 @@ mod tests {
                 r#"["label_edit","1"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let add_chat = {
@@ -1632,7 +1649,7 @@ mod tests {
                 r#"["label_jid","5","12025550111@s.whatsapp.net"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let add_unread_assoc = {
@@ -1647,7 +1664,7 @@ mod tests {
                 r#"["label_jid","1","12025550111@s.whatsapp.net"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
 
@@ -1686,10 +1703,11 @@ mod tests {
                 .iter()
                 .map(|m| m.record.as_option().unwrap().clone())
                 .collect();
-            proto.mac = Some(sim_state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.mac =
+                Some(sim_state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut kid = wa::KeyId::default();
-                kid.id = Some(key_id.clone());
+                kid.id = Some(key_id.as_slice().to_vec());
                 kid
             });
             proto
@@ -1705,7 +1723,7 @@ mod tests {
                 snapshot_ref: None,
                 error: None,
             },
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .await
         .unwrap();
@@ -1735,7 +1753,7 @@ mod tests {
                 r#"["label_edit","5"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let remove_chat = {
@@ -1750,7 +1768,7 @@ mod tests {
                 r#"["label_jid","5","12025550111@s.whatsapp.net"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let patch_v2 = build_patch(
@@ -1759,7 +1777,7 @@ mod tests {
             &mut sim_state,
             &mut snap_macs,
             &keys,
-            &key_id,
+            key_id.as_slice(),
         );
         proc.process_patch_list(
             wacore::appstate::patch_decode::PatchList {
@@ -1770,7 +1788,7 @@ mod tests {
                 snapshot_ref: None,
                 error: None,
             },
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .await
         .unwrap();
@@ -1785,7 +1803,7 @@ mod tests {
                 snapshot_ref: None,
                 error: None,
             },
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .await
         .unwrap();
@@ -1825,8 +1843,8 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 3,
-                    hash: [1; 128],
-                    bootstrapped: true,
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 Some(wacore::types::labels::LabelCommit {
@@ -1922,12 +1940,19 @@ mod tests {
                 r#"["label_edit","5"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let mut sim_state = wacore::appstate::hash::HashState::default();
         let mut macs = std::collections::HashMap::new();
-        let patch1 = build_patch(vec![label_v1], 1, &mut sim_state, &mut macs, &keys, &key_id);
+        let patch1 = build_patch(
+            vec![label_v1],
+            1,
+            &mut sim_state,
+            &mut macs,
+            &keys,
+            key_id.as_slice(),
+        );
         let patch1_bytes = waproto::codec::syncd_patch_to_vec(&patch1);
         let page_counter = Arc::new(AtomicUsize::new(0));
         let partial_res = drive_rebuild(
@@ -2063,7 +2088,7 @@ mod tests {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
         crate::test_utils::authenticate_iq_test_client(&client);
 
-        let key_id = b"key-1".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"key-1".to_vec());
         let master = [7u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         client
@@ -2072,8 +2097,8 @@ mod tests {
             .set_sync_key(
                 &key_id,
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: master.to_vec(),
-                    fingerprint: vec![],
+                    key_data: crate::AppStateKeyData::from_vec(master.to_vec()),
+                    fingerprint: crate::AppStateKeyFingerprint::from_vec(vec![]),
                     timestamp: 0,
                 },
             )
@@ -2098,7 +2123,7 @@ mod tests {
                     &format!(r#"["label_edit","{id}"]"#),
                     val,
                     &keys,
-                    &key_id,
+                    key_id.as_slice(),
                 )
             };
         let make_assoc = |label_id: &str, chat: &str, labeled: bool| {
@@ -2113,7 +2138,7 @@ mod tests {
                 &format!(r#"["label_jid","{label_id}","{chat}"]"#),
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
 
@@ -2161,10 +2186,11 @@ mod tests {
                 .iter()
                 .map(|m| m.record.as_option().unwrap().clone())
                 .collect();
-            proto.mac = Some(sim_state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.mac =
+                Some(sim_state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut kid = wa::KeyId::default();
-                kid.id = Some(key_id.clone());
+                kid.id = Some(key_id.as_slice().to_vec());
                 kid
             });
             proto
@@ -2181,7 +2207,7 @@ mod tests {
                     snapshot_ref: None,
                     error: None,
                 },
-                true,
+                wacore::appstate::MacValidation::Enabled,
             )
             .await
             .unwrap();

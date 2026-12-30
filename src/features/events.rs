@@ -54,7 +54,7 @@ impl<'a> Events<'a> {
         let to = &to.into();
         if params.name.trim().is_empty() {
             return Err(SendError::InvalidRequest(
-                "event name must not be empty".into(),
+                crate::error::InvalidSendRequest::EmptyField(crate::error::EmptyField::EventName),
             ));
         }
 
@@ -89,7 +89,7 @@ impl<'a> Events<'a> {
         let chat_jid = target.message().chat();
         let event_msg_id = target.message().id().as_str();
         let event_creator_jid = target.creator();
-        let message_secret = target.secret().as_bytes();
+        let message_secret = target.secret();
         let my_jid = self.client.pn().ok_or(SendError::NotLoggedIn)?;
         let my_base = my_jid.to_non_ad();
 
@@ -151,22 +151,18 @@ impl<'a> Events<'a> {
         chat_jid: impl Into<Jid>,
         event_msg_id: &str,
         event_creator_jid: &Jid,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         response: EventResponseType,
         extra_guest_count: Option<i32>,
     ) -> Result<SendResult, SendError> {
         let chat = chat_jid.into();
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         let own = self.client.pn().ok_or(SendError::NotLoggedIn)?.to_non_ad();
         let message = crate::MessageRef::new(
             &chat,
             crate::MessageId::new(event_msg_id)?,
             Some(event_creator_jid),
-            own.is_same_user_as(event_creator_jid)
-                || self
-                    .client
-                    .lid()
-                    .is_some_and(|lid| lid.is_same_user_as(event_creator_jid)),
+            creator_is_own_address(event_creator_jid, &own, self.client.lid().as_ref()),
         )?;
         self.respond(
             &EventRef::new(message, event_creator_jid, &secret)?,
@@ -187,6 +183,22 @@ impl<'a> Events<'a> {
             Some(lid) => lid.to_non_ad(),
             None => own_pn.clone(),
         }
+    }
+}
+
+/// Whether `creator` is one of our own addresses.
+///
+/// Phone numbers and LIDs are separate namespaces, so the user part alone is
+/// not enough: a creator whose phone number shares digits with our LID, or
+/// whose LID shares digits with our phone number, is someone else.
+pub(super) fn creator_is_own_address(creator: &Jid, own_pn: &Jid, own_lid: Option<&Jid>) -> bool {
+    if creator.user.is_empty() {
+        return false;
+    }
+    if creator.server.is_lid_family() {
+        own_lid.is_some_and(|lid| !lid.user.is_empty() && creator.user == lid.user)
+    } else {
+        creator.user == own_pn.user
     }
 }
 

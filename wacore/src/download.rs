@@ -23,6 +23,228 @@ const STREAM_CHUNK_SIZE: usize = 8 * 1024;
 /// ciphertext block plus the trailing MAC rather than more ciphertext.
 const WITHHELD: usize = MEDIA_MAC_SIZE + AES_BLOCK_SIZE;
 
+macro_rules! media_role32 {
+    ($(#[$meta:meta])* $name:ident, debug) => {
+        media_role32!(@common $(#[$meta])* $name);
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_tuple(stringify!($name))
+                    .field(&self.0)
+                    .finish()
+            }
+        }
+    };
+    ($(#[$meta:meta])* $name:ident, redacted) => {
+        media_role32!(@common $(#[$meta])* $name);
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(concat!(stringify!($name), "([redacted])"))
+            }
+        }
+    };
+    (@common $(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(transparent)]
+        pub struct $name([u8; 32]);
+
+        const _: () = assert!(size_of::<$name>() == 32);
+        const _: () = assert!(core::mem::align_of::<$name>() == 1);
+
+        impl $name {
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+
+            pub const fn into_bytes(self) -> [u8; 32] {
+                self.0
+            }
+        }
+
+        impl From<[u8; 32]> for $name {
+            fn from(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+        }
+
+        impl TryFrom<&[u8]> for $name {
+            type Error = core::array::TryFromSliceError;
+
+            fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+                Ok(Self(bytes.try_into()?))
+            }
+        }
+
+        impl TryFrom<Vec<u8>> for $name {
+            type Error = core::array::TryFromSliceError;
+
+            fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+                Self::try_from(bytes.as_slice())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self([0; 32])
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                // Sequence form, matching the `Vec<u8>` these fields
+                // replaced in JSON and positional binary formats alike.
+                serde::Serialize::serialize(&self.0[..], serializer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let bytes = <Vec<u8> as serde::Deserialize>::deserialize(deserializer)?;
+                Self::try_from(bytes).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+media_role32!(
+    /// The 32-byte root secret generated for one media object. HKDF expands
+    /// it into [`MediaIv`], [`MediaCipherKey`] and [`MediaMacKey`]; it is
+    /// distinct from both derived keys and from the file digests below, which
+    /// share its width and travel beside it in upload results.
+    ///
+    /// This is the generated/owned form. A media key received in a message
+    /// stays a raw slice on the download path, where HKDF accepts the wire
+    /// bytes as-is. Never log the bytes returned by `as_bytes`.
+    MediaKey,
+    redacted
+);
+
+media_role32!(
+    /// SHA-256 of the plaintext media bytes (`file_sha256` on the wire).
+    /// Distinct from [`FileEncSha256`]: swapping the two digests compiles
+    /// with plain arrays and only fails later as a hash mismatch.
+    FileSha256,
+    debug
+);
+
+media_role32!(
+    /// SHA-256 of the encrypted media bytes including the trailing MAC
+    /// (`file_enc_sha256` on the wire), also used as the CDN URL token.
+    /// Distinct from [`FileSha256`], which covers the plaintext.
+    FileEncSha256,
+    debug
+);
+
+/// IV derived from a media key by HKDF expansion. The three derived keys
+/// stay in separate types because the cipher key and the MAC key have the
+/// same width, so a tuple swap between them compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MediaIv([u8; 16]);
+
+impl MediaIv {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl From<[u8; 16]> for MediaIv {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// AES-256 cipher key derived from a media key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MediaCipherKey([u8; 32]);
+
+impl MediaCipherKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Explicit access to key material. Never log the returned bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl From<[u8; 32]> for MediaCipherKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for MediaCipherKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MediaCipherKey([redacted])")
+    }
+}
+
+/// HMAC-SHA256 key derived from a media key, used for the trailing MAC and
+/// the streaming sidecar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MediaMacKey([u8; 32]);
+
+impl MediaMacKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Explicit access to key material. Never log the returned bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl From<[u8; 32]> for MediaMacKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for MediaMacKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MediaMacKey([redacted])")
+    }
+}
+
+/// The three keys HKDF expands from one media key, in wire order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedMediaKeys {
+    pub iv: MediaIv,
+    pub cipher_key: MediaCipherKey,
+    pub mac_key: MediaMacKey,
+}
+
+const _: () = assert!(size_of::<MediaIv>() == 16);
+const _: () = assert!(size_of::<MediaCipherKey>() == 32);
+const _: () = assert!(size_of::<MediaMacKey>() == 32);
+const _: () = assert!(size_of::<DerivedMediaKeys>() == 80);
+
 /// A local reason a media reference could not become a download request.
 /// Contains no URL, token or caller-provided text, so diagnostics can retain it.
 #[derive(Clone, Copy, PartialEq, Eq, Error)]
@@ -249,7 +471,7 @@ pub enum MediaDecryption {
     },
     /// Unencrypted media (newsletter/channel): verify SHA-256 hash of
     /// the raw downloaded bytes. No decryption needed.
-    Plaintext { file_sha256: Vec<u8> },
+    Plaintext { file_sha256: FileSha256 },
 }
 
 impl std::fmt::Debug for MediaDecryption {
@@ -887,6 +1109,36 @@ fn same_media_host(left: &str, right: &str) -> bool {
     matches!((parse(left), parse(right)), (Some(left), Some(right)) if left == right)
 }
 
+/// Which SHA-256 checks a decrypt stream maintains while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MediaHashChecks {
+    None,
+    Encrypted,
+    Plaintext,
+    Both,
+}
+
+impl MediaHashChecks {
+    /// The checks needed for the expected hashes a caller will verify.
+    pub fn for_expected(encrypted: Option<&[u8]>, plaintext: Option<&[u8]>) -> Self {
+        match (encrypted.is_some(), plaintext.is_some()) {
+            (true, true) => Self::Both,
+            (true, false) => Self::Encrypted,
+            (false, true) => Self::Plaintext,
+            (false, false) => Self::None,
+        }
+    }
+
+    fn checks_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted | Self::Both)
+    }
+
+    fn checks_plaintext(self) -> bool {
+        matches!(self, Self::Plaintext | Self::Both)
+    }
+}
+
 /// Incremental authenticated media decryption for callers that schedule their own I/O.
 #[doc(hidden)]
 pub struct MediaDecryptStream {
@@ -903,21 +1155,23 @@ impl MediaDecryptStream {
     pub fn new(
         media_key: &[u8],
         app_info: MediaType,
-        check_encrypted: bool,
-        check_plaintext: bool,
+        hash_checks: MediaHashChecks,
     ) -> Result<Self, MediaDecryptionError> {
         use aes::cipher::{KeyInit, KeyIvInit};
         use sha2::Digest;
 
-        let (iv, cipher_key, mac_key) = DownloadUtils::get_media_keys(media_key, app_info)?;
-        let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key)
+        let keys = DownloadUtils::get_media_keys(media_key, app_info)?;
+        let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(keys.mac_key.as_bytes())
             .map_err(|_| MediaDecryptionError::HmacInit)?;
-        hmac.update(&iv);
+        hmac.update(keys.iv.as_bytes());
         Ok(Self {
-            encrypted_hasher: check_encrypted.then(Sha256::new),
-            plaintext_hasher: check_plaintext.then(Sha256::new),
+            encrypted_hasher: hash_checks.checks_encrypted().then(Sha256::new),
+            plaintext_hasher: hash_checks.checks_plaintext().then(Sha256::new),
             hmac,
-            cbc: cbc::Decryptor::new(&cipher_key.into(), &iv.into()),
+            cbc: cbc::Decryptor::new(
+                &keys.cipher_key.into_bytes().into(),
+                &keys.iv.into_bytes().into(),
+            ),
             bytes_written: 0,
             buf: [0; STREAM_CHUNK_SIZE],
             filled: 0,
@@ -1206,10 +1460,12 @@ impl DownloadUtils {
                 media_type,
             }
         } else {
+            // validate_download_metadata above guarantees 32 bytes.
             let file_sha256 = downloadable
                 .file_sha256()
                 .ok_or(DownloadPreparationError::MissingPlaintextHash)?
-                .to_vec();
+                .try_into()
+                .map_err(|_| DownloadPreparationError::InvalidPlaintextHashLength)?;
             MediaDecryption::Plaintext { file_sha256 }
         };
 
@@ -1271,13 +1527,13 @@ impl DownloadUtils {
     /// `validateFilehash()` call for unencrypted downloads).
     pub fn validate_plaintext_sha256(
         data: &[u8],
-        expected_sha256: &[u8],
+        expected_sha256: &FileSha256,
     ) -> Result<(), MediaDecryptionError> {
         use sha2::Digest;
         let actual = Sha256::digest(data);
-        if actual.as_slice() != expected_sha256 {
+        if actual.as_slice() != expected_sha256.as_bytes() {
             return Err(MediaDecryptionError::PlaintextChecksumMismatch {
-                expected: hex::encode(expected_sha256),
+                expected: hex::encode(expected_sha256.as_bytes()),
                 got: hex::encode(actual),
             });
         }
@@ -1291,7 +1547,7 @@ impl DownloadUtils {
     /// callers should discard writer contents on error.
     pub fn copy_and_validate_plaintext_to_writer<R: std::io::Read, W: std::io::Write>(
         mut reader: R,
-        expected_sha256: &[u8],
+        expected_sha256: &FileSha256,
         writer: &mut W,
     ) -> Result<u64, MediaDecryptionError> {
         use sha2::Digest;
@@ -1308,7 +1564,7 @@ impl DownloadUtils {
             total += n as u64;
         }
         let actual = hasher.finalize();
-        if actual.as_slice() != expected_sha256 {
+        if actual.as_slice() != expected_sha256.as_bytes() {
             return Err(MediaDecryptionError::PlaintextHashMismatch);
         }
         Ok(total)
@@ -1348,8 +1604,7 @@ impl DownloadUtils {
         let mut stream = MediaDecryptStream::new(
             media_key,
             app_info,
-            expected_enc_sha256.is_some(),
-            expected_sha256.is_some(),
+            MediaHashChecks::for_expected(expected_enc_sha256, expected_sha256),
         )?;
         loop {
             let n = reader.read(stream.input())?;
@@ -1374,11 +1629,10 @@ impl DownloadUtils {
         Ok(buf)
     }
 
-    #[allow(clippy::type_complexity)]
     pub fn get_media_keys(
         media_key: &[u8],
         app_info: MediaType,
-    ) -> Result<([u8; 16], [u8; 32], [u8; 32]), MediaDecryptionError> {
+    ) -> Result<DerivedMediaKeys, MediaDecryptionError> {
         let mut expanded = [0u8; 112];
         crate::crypto::hkdf_sha256_into(
             media_key,
@@ -1396,7 +1650,11 @@ impl DownloadUtils {
         let mac_key: [u8; 32] = expanded[48..80]
             .try_into()
             .map_err(|_| MediaDecryptionError::HkdfLength("MAC key"))?;
-        Ok((iv, cipher_key, mac_key))
+        Ok(DerivedMediaKeys {
+            iv: MediaIv::from_bytes(iv),
+            cipher_key: MediaCipherKey::from_bytes(cipher_key),
+            mac_key: MediaMacKey::from_bytes(mac_key),
+        })
     }
 
     pub fn verify_and_decrypt(
@@ -1483,10 +1741,14 @@ impl DownloadUtils {
         let received_mac: [u8; MEDIA_MAC_SIZE] = encrypted_payload[ciphertext_len..]
             .try_into()
             .map_err(|_| MediaDecryptionError::PayloadTooShort)?;
-        let (iv, cipher_key, mac_key) = Self::get_media_keys(media_key, media_type)?;
+        let keys = Self::get_media_keys(media_key, media_type)?;
 
-        let computed_mac_full = mac(&mac_key, &iv, &encrypted_payload[..ciphertext_len])
-            .map_err(MediaDecryptionError::MacProvider)?;
+        let computed_mac_full = mac(
+            keys.mac_key.as_bytes(),
+            keys.iv.as_bytes(),
+            &encrypted_payload[..ciphertext_len],
+        )
+        .map_err(MediaDecryptionError::MacProvider)?;
         if subtle::ConstantTimeEq::ct_eq(&computed_mac_full[..MEDIA_MAC_SIZE], &received_mac)
             .unwrap_u8()
             == 0
@@ -1500,7 +1762,12 @@ impl DownloadUtils {
         }
 
         encrypted_payload.truncate(ciphertext_len);
-        decrypt(encrypted_payload, &cipher_key, &iv).map_err(MediaDecryptionError::Decryption)
+        decrypt(
+            encrypted_payload,
+            keys.cipher_key.as_bytes(),
+            keys.iv.as_bytes(),
+        )
+        .map_err(MediaDecryptionError::Decryption)
     }
 
     /// Authenticate and decrypt in the same allocation, then verify the declared
@@ -1570,6 +1837,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_role_types_are_layout_identical_and_redact_the_key() {
+        let key = MediaKey::from_bytes([7; 32]);
+        let plain = FileSha256::from_bytes([8; 32]);
+        let encrypted = FileEncSha256::from([9; 32]);
+        assert_eq!(key.as_bytes(), &[7; 32]);
+        assert_eq!(plain.into_bytes(), [8; 32]);
+        assert_eq!(encrypted.as_bytes(), &[9; 32]);
+        assert_eq!(format!("{key:?}"), "MediaKey([redacted])");
+        assert!(MediaKey::try_from(&[7; 31][..]).is_err());
+        assert!(FileSha256::try_from(&[8; 33][..]).is_err());
+        assert_eq!(FileEncSha256::try_from(&[9; 32][..]).unwrap(), encrypted);
+    }
+
+    #[test]
     fn existing_media_type_numeric_casts_remain_stable() {
         for (media_type, expected) in [
             (MediaType::Image, 0),
@@ -1601,11 +1882,10 @@ mod tests {
         .unwrap();
         let expected = hex::decode("7e8118adc593efbab3564bd1c11c16bf215fa9ee4b83c91b9878fbe04895379cbb30e875056436bf91a36f80c22be3ef8c3dd4822ed2140b4ded31e13bfded333e0ca74c166f6b46dd82cd39656a09c463d427103e1d14ef0f4ee035fcefa74d7d85b465c4d878f70a8cd03bbfdecb80").unwrap();
         assert_eq!(expanded.as_slice(), expected);
-        let (iv, cipher, mac) =
-            DownloadUtils::get_media_keys(&key, MediaType::MusicArtwork).unwrap();
-        assert_eq!(iv.as_slice(), &expected[..16]);
-        assert_eq!(cipher.as_slice(), &expected[16..48]);
-        assert_eq!(mac.as_slice(), &expected[48..80]);
+        let keys = DownloadUtils::get_media_keys(&key, MediaType::MusicArtwork).unwrap();
+        assert_eq!(&keys.iv.as_bytes()[..], &expected[..16]);
+        assert_eq!(&keys.cipher_key.as_bytes()[..], &expected[16..48]);
+        assert_eq!(&keys.mac_key.as_bytes()[..], &expected[48..80]);
         assert_eq!(MediaType::MusicArtwork.mms_type(), "music-artwork");
         assert_eq!(MediaType::MusicArtwork.upload_path(), "/mms/music-artwork");
     }
@@ -1613,7 +1893,7 @@ mod tests {
     #[test]
     fn music_artwork_downloads_and_rejects_wrong_hashes() {
         let plaintext = b"synthetic music artwork";
-        let key = [7; 32];
+        let key = MediaKey::from_bytes([7; 32]);
         let enc =
             crate::upload::encrypt_media_with_key(plaintext, MediaType::MusicArtwork, Some(&key))
                 .unwrap();
@@ -1621,9 +1901,10 @@ mod tests {
             let mut proto_contract_fixture = wa::EmbeddedMusic::default();
             proto_contract_fixture.artwork_direct_path =
                 Some("/mms/music-artwork/synthetic".into());
-            proto_contract_fixture.artwork_media_key = Some(key.to_vec());
-            proto_contract_fixture.artwork_sha256 = Some(enc.file_sha256.to_vec());
-            proto_contract_fixture.artwork_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
+            proto_contract_fixture.artwork_media_key = Some(key.as_bytes().to_vec());
+            proto_contract_fixture.artwork_sha256 = Some(enc.file_sha256.as_bytes().to_vec());
+            proto_contract_fixture.artwork_enc_sha256 =
+                Some(enc.file_enc_sha256.as_bytes().to_vec());
             proto_contract_fixture
         };
         assert_eq!(metadata.app_info(), MediaType::MusicArtwork);
@@ -1631,40 +1912,40 @@ mod tests {
         let requests = DownloadUtils::prepare_download_requests(&metadata, &mock_route()).unwrap();
         assert!(requests[0].url.contains(&format!(
             "/mms/music-artwork/synthetic?token={}",
-            BASE64_URL_SAFE_NO_PAD.encode(enc.file_enc_sha256)
+            BASE64_URL_SAFE_NO_PAD.encode(enc.file_enc_sha256.as_bytes())
         )));
         assert!(
-            matches!(&requests[0].decryption, MediaDecryption::Encrypted { media_key, media_type: MediaType::MusicArtwork } if media_key == &key)
+            matches!(&requests[0].decryption, MediaDecryption::Encrypted { media_key, media_type: MediaType::MusicArtwork } if media_key == key.as_bytes())
         );
         let mut output = Vec::new();
         DownloadUtils::decrypt_stream_to_writer_with_hashes(
             std::io::Cursor::new(enc.data_to_upload.as_slice()),
-            &key,
+            key.as_bytes(),
             MediaType::MusicArtwork,
-            Some(&enc.file_enc_sha256),
-            Some(&enc.file_sha256),
+            Some(enc.file_enc_sha256.as_bytes()),
+            Some(enc.file_sha256.as_bytes()),
             &mut output,
         )
         .unwrap();
         assert_eq!(output, plaintext);
         for (encrypted_hash, plaintext_hash, expected_error) in [
             (
-                [0; 32],
+                FileEncSha256::from_bytes([0; 32]),
                 enc.file_sha256,
                 "SHA-256 mismatch for encrypted media bytes",
             ),
             (
                 enc.file_enc_sha256,
-                [0; 32],
+                FileSha256::from_bytes([0; 32]),
                 "SHA-256 mismatch for decrypted media bytes",
             ),
         ] {
             let error = DownloadUtils::decrypt_stream_to_writer_with_hashes(
                 std::io::Cursor::new(enc.data_to_upload.as_slice()),
-                &key,
+                key.as_bytes(),
                 MediaType::MusicArtwork,
-                Some(&encrypted_hash),
-                Some(&plaintext_hash),
+                Some(encrypted_hash.as_bytes()),
+                Some(plaintext_hash.as_bytes()),
                 &mut Vec::new(),
             )
             .unwrap_err();
@@ -1719,12 +2000,12 @@ mod tests {
     fn music_artwork_newsletter_context_uses_plaintext_and_its_own_route() {
         use sha2::Digest;
         let plaintext = b"synthetic newsletter artwork";
-        let hash = Sha256::digest(plaintext);
+        let hash = FileSha256::from_bytes(Sha256::digest(plaintext).into());
         let metadata = {
             let mut proto_contract_fixture = wa::EmbeddedMusic::default();
             proto_contract_fixture.artwork_direct_path =
                 Some("/mms/newsletter-music-artwork/synthetic".into());
-            proto_contract_fixture.artwork_sha256 = Some(hash.to_vec());
+            proto_contract_fixture.artwork_sha256 = Some(hash.as_bytes().to_vec());
             proto_contract_fixture.artwork_media_key = Some(vec![7; 32]);
             proto_contract_fixture
         };
@@ -1738,16 +2019,18 @@ mod tests {
             "/mms/newsletter-music-artwork"
         );
         let requests = DownloadUtils::prepare_download_requests(&artwork, &mock_route()).unwrap();
+        assert!(requests[0].url.ends_with(&format!(
+            "token={}",
+            BASE64_URL_SAFE_NO_PAD.encode(hash.as_bytes())
+        )));
         assert!(
-            requests[0]
-                .url
-                .ends_with(&format!("token={}", BASE64_URL_SAFE_NO_PAD.encode(hash)))
-        );
-        assert!(
-            matches!(&requests[0].decryption, MediaDecryption::Plaintext { file_sha256 } if file_sha256 == hash.as_slice())
+            matches!(&requests[0].decryption, MediaDecryption::Plaintext { file_sha256 } if file_sha256 == &hash)
         );
         DownloadUtils::validate_plaintext_sha256(plaintext, &hash).unwrap();
-        assert!(DownloadUtils::validate_plaintext_sha256(plaintext, &[0; 32]).is_err());
+        assert!(
+            DownloadUtils::validate_plaintext_sha256(plaintext, &FileSha256::from_bytes([0; 32]))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1774,9 +2057,9 @@ mod tests {
             .expect("encrypt chat wallpaper fixture");
         let mut wallpaper = wa::message::ChatCustomImageWallpaper::default();
         wallpaper.direct_path = Some("/v/t62.7118-24/example.enc".into());
-        wallpaper.media_key = Some(enc.media_key.to_vec());
-        wallpaper.file_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
-        wallpaper.file_sha256 = Some(enc.file_sha256.to_vec());
+        wallpaper.media_key = Some(enc.media_key.as_bytes().to_vec());
+        wallpaper.file_enc_sha256 = Some(enc.file_enc_sha256.as_bytes().to_vec());
+        wallpaper.file_sha256 = Some(enc.file_sha256.as_bytes().to_vec());
         assert!(wallpaper.file_length().is_none());
         assert_eq!(wallpaper.app_info(), MediaType::ChatWallpaperImage);
 
@@ -1816,7 +2099,7 @@ mod tests {
         // Independent Node.js hkdfSync('sha256', [0x5a; 32], empty salt,
         // 'Group History', 112) fixture from the pinned WA Web media info.
         assert_eq!(
-            group_history_keys.0,
+            *group_history_keys.iv.as_bytes(),
             [
                 0x71, 0xba, 0xe6, 0x97, 0x44, 0x61, 0xbf, 0x53, 0xab, 0xc8, 0x9a, 0xcd, 0xf9, 0xca,
                 0xbe, 0x19
@@ -1833,7 +2116,7 @@ mod tests {
         // that implement shared themes derive from. Only the IV is pinned:
         // the cipher and MAC keys follow from the same expansion.
         assert_eq!(
-            keys.0,
+            *keys.iv.as_bytes(),
             [
                 0xF3, 0x66, 0x11, 0x59, 0xEB, 0x9D, 0x7F, 0x60, 0x37, 0x56, 0x78, 0x4D, 0x6E, 0x0D,
                 0x29, 0xDC
@@ -1849,9 +2132,9 @@ mod tests {
         let bundle = {
             let mut proto_contract_fixture = wa::message::MessageHistoryBundle::default();
             proto_contract_fixture.mimetype = Some("application/protobuf".into());
-            proto_contract_fixture.file_sha256 = Some(enc.file_sha256.to_vec());
-            proto_contract_fixture.media_key = Some(enc.media_key.to_vec());
-            proto_contract_fixture.file_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
+            proto_contract_fixture.file_sha256 = Some(enc.file_sha256.as_bytes().to_vec());
+            proto_contract_fixture.media_key = Some(enc.media_key.as_bytes().to_vec());
+            proto_contract_fixture.file_enc_sha256 = Some(enc.file_enc_sha256.as_bytes().to_vec());
             proto_contract_fixture.direct_path = Some("/v/synthetic-group-history.enc".into());
             proto_contract_fixture
         };
@@ -1904,10 +2187,10 @@ mod tests {
                         remaining: &enc.data_to_upload,
                         chunk,
                     },
-                    &enc.media_key,
+                    enc.media_key.as_bytes(),
                     MediaType::Image,
-                    Some(&enc.file_enc_sha256),
-                    Some(&enc.file_sha256),
+                    Some(enc.file_enc_sha256.as_bytes()),
+                    Some(enc.file_sha256.as_bytes()),
                     &mut output,
                 )
                 .unwrap();
@@ -1917,10 +2200,10 @@ mod tests {
             let mut buffered = enc.data_to_upload.clone();
             DownloadUtils::verify_and_decrypt_in_place_with_hashes(
                 &mut buffered,
-                &enc.media_key,
+                enc.media_key.as_bytes(),
                 MediaType::Image,
-                Some(&enc.file_enc_sha256),
-                Some(&enc.file_sha256),
+                Some(enc.file_enc_sha256.as_bytes()),
+                Some(enc.file_sha256.as_bytes()),
             )
             .unwrap();
             assert_eq!(buffered, plaintext);
@@ -1944,9 +2227,9 @@ mod tests {
         // Alter the previous CBC block so the final PKCS#7 byte becomes 17,
         // then authenticate the malformed ciphertext with the synthetic key.
         bad_padding[ciphertext_len - AES_BLOCK_SIZE - 1] ^= 1;
-        let (iv, _, mac_key) = DownloadUtils::get_media_keys(&media_key, MediaType::Image).unwrap();
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key).unwrap();
-        mac.update(&iv);
+        let keys = DownloadUtils::get_media_keys(&media_key, MediaType::Image).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(keys.mac_key.as_bytes()).unwrap();
+        mac.update(keys.iv.as_bytes());
         mac.update(&bad_padding[..ciphertext_len]);
         let tag = mac.finalize().into_bytes();
         bad_padding[ciphertext_len..].copy_from_slice(&tag[..MEDIA_MAC_SIZE]);
@@ -1991,7 +2274,7 @@ mod tests {
             let mut output = Vec::new();
             let result = DownloadUtils::decrypt_stream_to_writer_with_hashes(
                 data,
-                &enc.media_key,
+                enc.media_key.as_bytes(),
                 MediaType::Image,
                 Some(encrypted_hash),
                 Some(plaintext_hash),
@@ -2002,14 +2285,18 @@ mod tests {
         for removed in 1..=128 {
             let (result, _) = decode(
                 &enc.data_to_upload[..enc.data_to_upload.len() - removed],
-                &enc.file_enc_sha256,
-                &enc.file_sha256,
+                enc.file_enc_sha256.as_bytes(),
+                enc.file_sha256.as_bytes(),
             );
             assert!(result.is_err(), "accepted a prefix missing {removed} bytes");
         }
         let mut corrupt = enc.data_to_upload.clone();
         corrupt[8192] ^= 1;
-        let (result, output) = decode(&corrupt, &enc.file_enc_sha256, &enc.file_sha256);
+        let (result, output) = decode(
+            &corrupt,
+            enc.file_enc_sha256.as_bytes(),
+            enc.file_sha256.as_bytes(),
+        );
         assert!(!output.is_empty(), "fixture must exercise emitted batches");
         assert!(matches!(
             result.unwrap_err(),
@@ -2018,11 +2305,11 @@ mod tests {
         for (encrypted, plaintext_hash, expected) in [
             (
                 &[0; 32],
-                &enc.file_sha256,
+                enc.file_sha256.as_bytes(),
                 MediaDecryptionError::EncryptedSha256Mismatch,
             ),
             (
-                &enc.file_enc_sha256,
+                enc.file_enc_sha256.as_bytes(),
                 &[0; 32],
                 MediaDecryptionError::PlaintextSha256Mismatch,
             ),
@@ -2042,13 +2329,13 @@ mod tests {
         let enc = crate::upload::encrypt_media(plaintext, MediaType::Image).unwrap();
         for (encrypted, decrypted) in [
             (None, None),
-            (Some(enc.file_enc_sha256.as_slice()), None),
-            (None, Some(enc.file_sha256.as_slice())),
+            (Some(enc.file_enc_sha256.as_bytes().as_slice()), None),
+            (None, Some(enc.file_sha256.as_bytes().as_slice())),
         ] {
             let mut output = Vec::new();
             DownloadUtils::decrypt_stream_to_writer_with_hashes(
                 enc.data_to_upload.as_slice(),
-                &enc.media_key,
+                enc.media_key.as_bytes(),
                 MediaType::Image,
                 encrypted,
                 decrypted,
@@ -2059,7 +2346,7 @@ mod tests {
             let mut buffered = enc.data_to_upload.clone();
             DownloadUtils::verify_and_decrypt_in_place_with_hashes(
                 &mut buffered,
-                &enc.media_key,
+                enc.media_key.as_bytes(),
                 MediaType::Image,
                 encrypted,
                 decrypted,
@@ -2067,15 +2354,15 @@ mod tests {
             .unwrap();
             assert_eq!(buffered, plaintext);
         }
-        let mut wrong = enc.file_sha256;
+        let mut wrong = *enc.file_sha256.as_bytes();
         wrong[0] ^= 1;
         for bad in [&wrong[..], &[][..]] {
             let mut output = Vec::new();
             let error = DownloadUtils::decrypt_stream_to_writer_with_hashes(
                 enc.data_to_upload.as_slice(),
-                &enc.media_key,
+                enc.media_key.as_bytes(),
                 MediaType::Image,
-                Some(&enc.file_enc_sha256),
+                Some(enc.file_enc_sha256.as_bytes()),
                 Some(bad),
                 &mut output,
             )
@@ -2086,9 +2373,9 @@ mod tests {
             ));
             let error = DownloadUtils::verify_and_decrypt_in_place_with_hashes(
                 &mut enc.data_to_upload.clone(),
-                &enc.media_key,
+                enc.media_key.as_bytes(),
                 MediaType::Image,
-                Some(&enc.file_enc_sha256),
+                Some(enc.file_enc_sha256.as_bytes()),
                 Some(bad),
             )
             .unwrap_err();
@@ -2198,12 +2485,17 @@ mod tests {
     ) -> Vec<u8> {
         use crate::libsignal::crypto::{CryptographicMac, aes_256_cbc_encrypt_into};
 
-        let (iv, cipher_key, mac_key) =
-            DownloadUtils::get_media_keys(media_key, media_type).unwrap();
+        let keys = DownloadUtils::get_media_keys(media_key, media_type).unwrap();
         let mut payload = Vec::new();
-        aes_256_cbc_encrypt_into(plaintext, &cipher_key, &iv, &mut payload).unwrap();
-        let mut mac = CryptographicMac::new("HmacSha256", &mac_key).unwrap();
-        mac.update(&iv);
+        aes_256_cbc_encrypt_into(
+            plaintext,
+            keys.cipher_key.as_bytes(),
+            keys.iv.as_bytes(),
+            &mut payload,
+        )
+        .unwrap();
+        let mut mac = CryptographicMac::new("HmacSha256", keys.mac_key.as_bytes()).unwrap();
+        mac.update(keys.iv.as_bytes());
         mac.update(&payload);
         payload.extend_from_slice(&mac.finalize()[..MEDIA_MAC_SIZE]);
         payload
@@ -2281,15 +2573,18 @@ mod tests {
         let encrypted = crate::upload::encrypt_media(&plaintext, MediaType::Image).unwrap();
         let decode = |ciphertext: &[u8]| {
             let mut output = Vec::new();
-            let mut stream =
-                MediaDecryptStream::new(&encrypted.media_key, MediaType::Image, true, true)
-                    .unwrap();
+            let mut stream = MediaDecryptStream::new(
+                encrypted.media_key.as_bytes(),
+                MediaType::Image,
+                MediaHashChecks::Both,
+            )
+            .unwrap();
             for chunk in ciphertext.chunks(5003) {
                 stream.push(chunk, &mut output).unwrap();
             }
             let result = stream.finish(
-                Some(&encrypted.file_enc_sha256),
-                Some(&encrypted.file_sha256),
+                Some(encrypted.file_enc_sha256.as_bytes()),
+                Some(encrypted.file_sha256.as_bytes()),
                 &mut output,
             );
             (result, output)
@@ -2844,7 +3139,7 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert!(matches!(
             &reqs[0].decryption,
-            MediaDecryption::Plaintext { file_sha256 } if file_sha256 == &vec![4u8; 32]
+            MediaDecryption::Plaintext { file_sha256 } if file_sha256 == &FileSha256::from_bytes([4u8; 32])
         ));
         // Token should be base64url of file_sha256 (not file_enc_sha256)
         let expected_token = BASE64_URL_SAFE_NO_PAD.encode([4u8; 32]);
@@ -2942,14 +3237,14 @@ mod tests {
     fn validate_plaintext_sha256_ok() {
         use sha2::Digest;
         let data = b"test newsletter media content";
-        let hash = Sha256::digest(data);
-        assert!(DownloadUtils::validate_plaintext_sha256(data, hash.as_slice()).is_ok());
+        let hash = FileSha256::from_bytes(Sha256::digest(data).into());
+        assert!(DownloadUtils::validate_plaintext_sha256(data, &hash).is_ok());
     }
 
     #[test]
     fn validate_plaintext_sha256_mismatch() {
         let data = b"test newsletter media content";
-        let wrong_hash = vec![0u8; 32];
+        let wrong_hash = FileSha256::from_bytes([0u8; 32]);
         let err = DownloadUtils::validate_plaintext_sha256(data, &wrong_hash).unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"));
     }
@@ -2959,15 +3254,12 @@ mod tests {
         use sha2::Digest;
         use std::io::Cursor;
         let data = b"streaming newsletter content";
-        let hash = Sha256::digest(data);
+        let hash = FileSha256::from_bytes(Sha256::digest(data).into());
         let reader = Cursor::new(data.to_vec());
         let mut writer = Vec::new();
-        let bytes = DownloadUtils::copy_and_validate_plaintext_to_writer(
-            reader,
-            hash.as_slice(),
-            &mut writer,
-        )
-        .unwrap();
+        let bytes =
+            DownloadUtils::copy_and_validate_plaintext_to_writer(reader, &hash, &mut writer)
+                .unwrap();
         assert_eq!(bytes, data.len() as u64);
         assert_eq!(writer, data);
     }
@@ -2976,7 +3268,7 @@ mod tests {
     fn copy_and_validate_plaintext_mismatch() {
         use std::io::Cursor;
         let data = b"streaming newsletter content";
-        let wrong_hash = vec![0u8; 32];
+        let wrong_hash = FileSha256::from_bytes([0u8; 32]);
         let reader = Cursor::new(data.to_vec());
         let mut writer = Vec::new();
         let err =
@@ -3073,14 +3365,14 @@ mod tests {
             }
         }
 
-        let key = [7u8; 32];
+        let key = MediaKey::from_bytes([7u8; 32]);
         let plaintext = b"re-uploaded video payload";
         let enc =
             crate::upload::encrypt_media_with_key(plaintext, MediaType::Video, Some(&key)).unwrap();
         let with_query = ReuploadRef {
             direct_path: "/v/t62.7118-24/retried.enc?ccb=11-4&oh=01_abc&oe=65BCEDEA",
-            media_key: &key,
-            file_sha256: &enc.file_sha256,
+            media_key: key.as_bytes(),
+            file_sha256: enc.file_sha256.as_bytes(),
         };
         let requests =
             DownloadUtils::prepare_download_requests(&with_query, &mock_route()).unwrap();
@@ -3091,8 +3383,8 @@ mod tests {
 
         let without_query = ReuploadRef {
             direct_path: "/v/t62.7118-24/retried.enc",
-            media_key: &key,
-            file_sha256: &enc.file_sha256,
+            media_key: key.as_bytes(),
+            file_sha256: enc.file_sha256.as_bytes(),
         };
         let requests =
             DownloadUtils::prepare_download_requests(&without_query, &mock_route()).unwrap();
@@ -3279,7 +3571,7 @@ mod mobile_media_profile_tests {
             (MediaType::Ptt, MediaType::Audio),
             (MediaType::Gif, MediaType::Video),
         ] {
-            let key = [41; 32];
+            let key = MediaKey::from_bytes([41; 32]);
             let bytes = b"same plaintext, key and crypto context";
             let actual = crate::upload::encrypt_media_with_key(bytes, native, Some(&key)).unwrap();
             let expected =

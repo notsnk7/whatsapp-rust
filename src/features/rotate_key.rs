@@ -57,14 +57,16 @@ pub(crate) fn should_rotate_signed_pre_key(last_rotation_ms: i64, now_ms: i64) -
 ///
 /// A rejection the server actually issued costs a round trip it will charge
 /// again on every reconnect, so it consumes the cadence; only a transient fault
-/// earns the shorter retry. An error that never reached the server (transport,
-/// encode, parse) may still have been accepted, so it stays on the per-connect
-/// retry that converges the staged key.
+/// earns the shorter retry. Code 0 is the parser's unknown fallback (absent,
+/// unparseable, or out of range), not a verdict, so it takes the transient
+/// retry instead of silently consuming the cadence. An error that never
+/// reached the server (transport, encode, parse) may still have been accepted,
+/// so it stays on the per-connect retry that converges the staged key.
 pub(crate) fn rotation_timestamp_after_failed_upload(now_ms: i64, error: &IqError) -> Option<i64> {
     let IqError::ServerError { code, .. } = error else {
         return None;
     };
-    let scheduled = if *code < 500 {
+    let scheduled = if (1..500).contains(code) {
         now_ms
     } else {
         // Expressed as a backdated cadence so the retry delay stays a property of
@@ -181,17 +183,18 @@ impl Client {
                 .map_err(|e| {
                     SignalMaintenanceError::CorruptKey(format!("staged record private key: {e}"))
                 })?;
-                let signature: [u8; 64] = s
-                    .signature
-                    .ok_or(SignalMaintenanceError::CorruptKey(
-                        "staged record missing signature".to_string(),
-                    ))?
-                    .try_into()
-                    .map_err(|_| {
-                        SignalMaintenanceError::CorruptKey(
-                            "staged signature must be 64 bytes".to_string(),
-                        )
-                    })?;
+                let signature = wacore::types::byte_roles::SignedPreKeySignature::try_from(
+                    s.signature
+                        .ok_or(SignalMaintenanceError::CorruptKey(
+                            "staged record missing signature".to_string(),
+                        ))?
+                        .as_slice(),
+                )
+                .map_err(|_| {
+                    SignalMaintenanceError::CorruptKey(
+                        "staged signature must be 64 bytes".to_string(),
+                    )
+                })?;
                 (KeyPair::new(public, private), signature)
             }
             None => {
@@ -199,25 +202,26 @@ impl Client {
                 let kp = KeyPair::generate(&mut rng);
                 // Sign the new public with the identity private key over the
                 // serialized (not raw) public bytes, matching Device::new().
-                let signature: [u8; 64] = snapshot
-                    .identity_key
-                    .private_key
-                    .calculate_signature(&kp.public_key.serialize(), &mut rng)
-                    .map_err(|e| SignalMaintenanceError::Signal(e.into()))?
-                    .as_ref()
-                    .try_into()
-                    // Not CorruptKey: nothing was read back from storage here, so
-                    // a wrong width means the signing backend broke its contract.
-                    .map_err(|_| {
-                        SignalMaintenanceError::Signal(SignalProtocolError::InvalidState(
-                            "rotate_signed_pre_key",
-                            "Ed25519 signature must be 64 bytes".to_string(),
-                        ))
-                    })?;
+                let signature = wacore::types::byte_roles::SignedPreKeySignature::try_from(
+                    snapshot
+                        .identity_key
+                        .private_key
+                        .calculate_signature(&kp.public_key.serialize(), &mut rng)
+                        .map_err(|e| SignalMaintenanceError::Signal(e.into()))?
+                        .as_ref(),
+                )
+                // Not CorruptKey: nothing was read back from storage here, so
+                // a wrong width means the signing backend broke its contract.
+                .map_err(|_| {
+                    SignalMaintenanceError::Signal(SignalProtocolError::InvalidState(
+                        "rotate_signed_pre_key",
+                        "Ed25519 signature must be 64 bytes".to_string(),
+                    ))
+                })?;
                 let record = new_signed_pre_key_record(
                     new_id,
                     &kp,
-                    signature,
+                    signature.into_bytes(),
                     self.runtime.wall_time_utc().as_secs(),
                 )
                 .map_err(SignalMaintenanceError::Signal)?;
@@ -239,7 +243,7 @@ impl Client {
         let old_record = new_signed_pre_key_record(
             old_id,
             &snapshot.signed_pre_key,
-            snapshot.signed_pre_key_signature,
+            snapshot.signed_pre_key_signature.into_bytes(),
             self.runtime.wall_time_utc().as_secs(),
         )
         .map_err(SignalMaintenanceError::Signal)?;
@@ -259,7 +263,7 @@ impl Client {
             .execute(RotateSignedPreKeySpec::new(
                 new_id,
                 new_kp.public_key,
-                signature.to_vec(),
+                signature,
             ))
             .await;
         match upload_result {
@@ -406,11 +410,12 @@ mod tests {
             );
         }
 
-        // Transient server fault: shorter retry, expressed as a backdated
-        // cadence so `should_rotate_signed_pre_key` needs no second field.
+        // Transient server fault, and the unknown-code fallback: shorter
+        // retry, expressed as a backdated cadence so
+        // `should_rotate_signed_pre_key` needs no second field.
         let backoff_ts =
             NOW - SIGNED_PRE_KEY_ROTATION_INTERVAL_MS + SIGNED_PRE_KEY_SERVER_ERROR_BACKOFF_MS;
-        for code in [500, 503, 599] {
+        for code in [0, 500, 503, 599] {
             assert_eq!(
                 rotation_timestamp_after_failed_upload(NOW, &server_error(code)),
                 Some(backoff_ts),

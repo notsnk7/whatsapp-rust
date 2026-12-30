@@ -461,12 +461,15 @@ fn main() -> Result<()> {
             ciphertext: vec![0x42; 32],
             enc_type: "pkmsg".to_string(),
         }],
-        privacy_token: Some(&[0xa5; 32]),
+        privacy_token: Some(&wacore::types::byte_roles::TcToken::from_vec(vec![
+            0xa5;
+            32
+        ])),
         capability: Some(&CAPABILITY_VIDEO_OFFER),
         device_identity: None,
         id: Some("1"),
-        multi_device: false,
-        video: true,
+        addressing: wacore::stanza::call::OfferAddressing::SingleDevice,
+        media: wacore::types::call::CallMedia::Video,
         audio_rates: &["8000", "16000"],
     });
     let rust_inner = children_of(&rust_offer)
@@ -532,7 +535,7 @@ fn main() -> Result<()> {
                 rte: None,
                 voip_settings: None,
                 capability: None,
-                video: true,
+                media: wacore::types::call::CallMedia::Video,
                 peer_abtest_bucket: None,
                 peer_abtest_bucket_id_list: None,
             });

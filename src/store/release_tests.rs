@@ -34,6 +34,9 @@ pub(crate) struct ProbeBackend {
     pub(crate) second_gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
+    /// Report `get_sent_message` as unsupported, modelling a
+    /// take-only sent-message backend.
+    pub(crate) unsupported_get_sent_message: bool,
     pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
     /// When true, directory reads report no row and rewrites report
     /// no match, modelling trait-default backends that drop the
@@ -51,7 +54,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) noop_group_delete: Arc<AtomicBool>,
     pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
-    pub(crate) identity_gate_key: Option<[u8; 32]>,
+    pub(crate) identity_gate_key: Option<crate::IdentityKeyBytes>,
     pub(crate) gate_once: bool,
     /// Matching calls to let through before the gate parks one, for a
     /// method an earlier step of the same flow also calls.
@@ -99,6 +102,7 @@ impl ProbeBackend {
                 second_gate_enabled: None,
                 fail_before_method: None,
                 fail_before_method_2: None,
+                unsupported_get_sent_message: false,
                 fail_before_reads: None,
                 drop_directory: Arc::new(AtomicBool::new(false)),
                 fail_sender_key_delete_for: None,
@@ -250,6 +254,7 @@ impl DeviceStore for ProbeBackend {
         self.backend.load().await
     }
     async fn exists(&self) -> Result<bool> {
+        self.before_call("exists").await;
         self.backend.exists().await
     }
     async fn create(&self) -> Result<i32> {
@@ -277,6 +282,11 @@ impl SaverRuntime {
 }
 #[async_trait::async_trait]
 impl Runtime for SaverRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
         assert!(self.future.lock().unwrap().replace(future).is_none());
         let aborted = self.aborted.clone();
@@ -591,7 +601,7 @@ async fn message_secret_worker_keeps_its_lease_after_client_drop() {
             chat: Arc::from("15550000001@s.whatsapp.net"),
             sender: Arc::from("15550000002@s.whatsapp.net"),
             msg_id: Arc::from("synthetic-secret"),
-            secret: [7; 32],
+            secret: MessageSecret::from_bytes([7; 32]),
             expires_at: 0,
             message_ts: 1,
         })

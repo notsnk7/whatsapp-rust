@@ -53,7 +53,7 @@ fn decode_err(e: waproto::protobuf::DecodeError) -> StoreError {
 impl From<&CachedNoiseCert> for NoiseCert {
     fn from(c: &CachedNoiseCert) -> Self {
         Self {
-            key: c.key.to_vec(),
+            key: c.key.as_bytes().to_vec(),
             not_before: c.not_before,
             not_after: c.not_after,
         }
@@ -62,9 +62,7 @@ impl From<&CachedNoiseCert> for NoiseCert {
 
 fn noise_cert_from_wire(w: NoiseCert) -> Result<CachedNoiseCert, StoreError> {
     let got = w.key.len();
-    let key: [u8; NOISE_KEY_LEN] = w
-        .key
-        .try_into()
+    let key = wacore::types::byte_roles::NoiseCertKey::try_from(w.key.as_slice())
         .map_err(|_| bad_len("noise_cert.key", NOISE_KEY_LEN, got))?;
     Ok(CachedNoiseCert {
         key,
@@ -103,8 +101,8 @@ pub(crate) fn decode_server_cert_chain(bytes: &[u8]) -> Result<CachedServerCertC
 
 pub(crate) fn encode_app_state_sync_key(k: &AppStateSyncKey) -> Vec<u8> {
     AppStateSyncKeyWire {
-        key_data: k.key_data.clone(),
-        fingerprint: k.fingerprint.clone(),
+        key_data: k.key_data.as_slice().to_vec(),
+        fingerprint: k.fingerprint.as_slice().to_vec(),
         timestamp: k.timestamp,
     }
     .encode_to_vec()
@@ -124,8 +122,8 @@ pub(crate) fn decode_app_state_sync_key(bytes: &[u8]) -> Result<AppStateSyncKey,
         ));
     }
     Ok(AppStateSyncKey {
-        key_data: w.key_data,
-        fingerprint: w.fingerprint,
+        key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(w.key_data),
+        fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(w.fingerprint),
         timestamp: w.timestamp,
     })
 }
@@ -135,14 +133,14 @@ pub(crate) fn decode_app_state_sync_key(bytes: &[u8]) -> Result<AppStateSyncKey,
 pub(crate) fn encode_hash_state(s: &HashState) -> Vec<u8> {
     HashStateWire {
         version: s.version,
-        hash: s.hash.to_vec(),
+        hash: s.hash.as_slice().to_vec(),
         index_value_map: s
             .index_value_map
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.as_slice().to_vec()))
             .collect(),
-        mac_mismatch_fatal: s.mac_mismatch_fatal,
-        bootstrapped: s.bootstrapped,
+        mac_mismatch_fatal: s.mac_trust.is_mismatch_fatal(),
+        bootstrapped: s.bootstrap.is_complete(),
     }
     .encode_to_vec()
 }
@@ -156,10 +154,27 @@ pub(crate) fn decode_hash_state(bytes: &[u8]) -> Result<HashState, StoreError> {
         .map_err(|_| bad_len("hash_state.hash", HASH_STATE_LEN, got))?;
     Ok(HashState {
         version: w.version,
-        hash,
-        index_value_map: w.index_value_map.into_iter().collect(),
-        mac_mismatch_fatal: w.mac_mismatch_fatal,
-        bootstrapped: w.bootstrapped,
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
+        index_value_map: w
+            .index_value_map
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    wacore::appstate::processor::AppStateValueMac::from_vec(v),
+                )
+            })
+            .collect(),
+        mac_trust: if w.mac_mismatch_fatal {
+            wacore::appstate::hash::MacTrust::MismatchFatal
+        } else {
+            wacore::appstate::hash::MacTrust::Trusted
+        },
+        bootstrap: if w.bootstrapped {
+            wacore::appstate::hash::CollectionBootstrap::Complete
+        } else {
+            wacore::appstate::hash::CollectionBootstrap::Pending
+        },
     })
 }
 
@@ -173,12 +188,12 @@ mod tests {
         for signature_verified in [true, false] {
             let chain = CachedServerCertChain {
                 intermediate: CachedNoiseCert {
-                    key: [0xAB; 32],
+                    key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAB; 32]),
                     not_before: 1_700_000_000,
                     not_after: 1_900_000_000,
                 },
                 leaf: CachedNoiseCert {
-                    key: [0xCD; 32],
+                    key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCD; 32]),
                     not_before: 1_700_000_500,
                     not_after: 1_899_999_500,
                 },
@@ -212,8 +227,8 @@ mod tests {
     #[test]
     fn app_state_sync_key_roundtrips() {
         let key = AppStateSyncKey {
-            key_data: vec![7u8; 32],
-            fingerprint: vec![9, 8, 7],
+            key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7u8; 32]),
+            fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![9, 8, 7]),
             timestamp: 1_700_000_123,
         };
         let decoded = decode_app_state_sync_key(&encode_app_state_sync_key(&key)).unwrap();
@@ -239,24 +254,30 @@ mod tests {
     #[test]
     fn hash_state_roundtrips() {
         let mut index_value_map = HashMap::new();
-        index_value_map.insert("idx-a".to_string(), vec![1, 2, 3]);
-        index_value_map.insert("idx-b".to_string(), vec![]);
+        index_value_map.insert(
+            "idx-a".to_string(),
+            wacore::appstate::processor::AppStateValueMac::from_vec(vec![1, 2, 3]),
+        );
+        index_value_map.insert(
+            "idx-b".to_string(),
+            wacore::appstate::processor::AppStateValueMac::from_vec(vec![]),
+        );
         let mut hash = [0u8; 128];
         hash[0] = 0xFF;
         hash[127] = 0x11;
         let state = HashState {
             version: 42,
-            hash,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
             index_value_map: index_value_map.clone(),
-            mac_mismatch_fatal: true,
-            bootstrapped: true,
+            mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
         };
         let decoded = decode_hash_state(&encode_hash_state(&state)).unwrap();
         assert_eq!(decoded.version, 42);
         assert_eq!(decoded.hash, hash);
         assert_eq!(decoded.index_value_map, index_value_map);
         assert!(
-            decoded.mac_mismatch_fatal,
+            decoded.mac_trust.is_mismatch_fatal(),
             "a latched collection must stay latched across restarts, or the \
              divergence is re-detected on every patch forever"
         );
@@ -269,7 +290,7 @@ mod tests {
         assert_eq!(decoded.version, 0);
         assert_eq!(decoded.hash, [0u8; 128]);
         assert!(decoded.index_value_map.is_empty());
-        assert!(!decoded.mac_mismatch_fatal);
+        assert!(!decoded.mac_trust.is_mismatch_fatal());
     }
 
     /// Rows written before `mac_mismatch_fatal` existed omit field 4 entirely;
@@ -285,9 +306,9 @@ mod tests {
         .encode_to_vec();
         let decoded = decode_hash_state(&bytes).expect("an old row must still decode");
         assert_eq!(decoded.version, 9);
-        assert!(!decoded.mac_mismatch_fatal);
+        assert!(!decoded.mac_trust.is_mismatch_fatal());
         assert!(
-            !decoded.bootstrapped,
+            !decoded.bootstrap.is_complete(),
             "a row written before the flag existed has not recorded a completed \
              bootstrap, so it must read as one that has not"
         );

@@ -8,9 +8,10 @@ pub mod bench_retry;
 #[cfg(feature = "bench-harness")]
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
-    AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
-    fingerprint_id, global_iq_outcome, redact_jid,
+    AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncMode,
+    BatchedSyncOutcome, BatchedSyncPlan, BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome,
+    RebuildSkipPolicy, SyncHolderWait, SyncInFlight, SyncScope, SyncSettles, fingerprint_id,
+    global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{
@@ -24,7 +25,9 @@ mod context_impl;
 pub(crate) use connection_scope::{AccountBinding, BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
-pub(crate) use device_registry::DeviceRegistryProbe;
+pub(crate) use device_registry::{
+    DeviceRegistryProbe, DmRecipientRoster, RosterAlias, UserLookupKeys,
+};
 pub(crate) use device_registry::{merge_cleanup_devices, same_device_record, union_cleanup_record};
 pub(crate) mod device_topology;
 mod durability_probe_id;
@@ -35,7 +38,7 @@ mod group_notifications;
 pub mod interceptor;
 mod iq_ops;
 mod lid_pn;
-pub(crate) use lid_pn::ScopedLearnError;
+pub(crate) use lid_pn::{DurablePhoneMatch, GuardedBatch, PairVerdict, ScopedLearnError};
 pub use lid_pn::{MappingLearningError, MappingStoreError};
 mod lifecycle;
 pub(crate) mod member_index;
@@ -46,11 +49,14 @@ mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 pub(crate) mod offline_resume;
 mod sender_keys;
-pub(crate) use sender_keys::SenderKeyResetError;
+#[cfg(test)]
+pub(crate) use sender_keys::RetryRecord;
+pub use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;
+pub use sessions::SessionEnsureError;
+pub(crate) use sessions::SessionInstallMode;
 pub use sessions::StartupSyncError;
-pub(crate) use sessions::{SessionEnsureError, SessionInstallMode};
 pub(crate) mod subsystem;
 pub(crate) mod voip;
 pub(crate) mod wasa;
@@ -95,7 +101,6 @@ use wacore_binary::builder::NodeBuilder;
 #[cfg(test)]
 use wacore_binary::{Attrs, NodeValue};
 
-use crate::appstate_sync::AppStateProcessor;
 use crate::handlers::chatstate::ChatStateEvent;
 use crate::jid_utils::server_jid;
 use crate::store::{commands::DeviceCommand, persistence_manager::PersistenceManager};
@@ -203,97 +208,6 @@ impl Drop for SentFrameLease {
     }
 }
 
-/// Publishes the plaintext frames that reached the transport as
-/// [`Event::SentFrame`](wacore::types::events::Event::SentFrame).
-///
-/// The client owns it and hands the noise sender a clone of the `Arc`, the same
-/// way it hands over [`SessionStats`](wacore::stats::SessionStats): the gate has
-/// to be readable from the one point every send crosses, and that task cannot
-/// hold the client without keeping it alive.
-pub(crate) struct SentFrameTap {
-    /// Number of consumers currently requesting the event.
-    forwarding: AtomicUsize,
-    bus: wacore::types::events::CoreEventBus,
-    /// Proves the no-lease path builds nothing, rather than only that it
-    /// dispatches nothing.
-    #[cfg(test)]
-    published: AtomicUsize,
-}
-
-impl SentFrameTap {
-    pub(crate) fn new(bus: wacore::types::events::CoreEventBus) -> Self {
-        Self {
-            forwarding: AtomicUsize::new(0),
-            bus,
-            #[cfg(test)]
-            published: AtomicUsize::new(0),
-        }
-    }
-
-    /// Enable forwarding for one consumer. The public door is
-    /// [`Client::acquire_sent_frame_forwarding`], which pairs this with a lease
-    /// that releases it on drop; a caller here owns that pairing itself.
-    pub(crate) fn acquire(&self) {
-        let incremented = self
-            .forwarding
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .is_ok();
-        assert!(incremented, "sent-frame forwarding lease counter overflow");
-    }
-
-    pub(crate) fn release(&self) {
-        let previous = self.forwarding.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "sent-frame forwarding lease underflow");
-    }
-
-    #[inline]
-    pub(crate) fn enabled(&self) -> bool {
-        self.forwarding.load(Ordering::Relaxed) != 0
-    }
-
-    /// Hand one frame to the observers.
-    ///
-    /// The dispatch is caught: a consumer that only watches must not be able to
-    /// take the send pipeline down with it, and this runs on the noise sender
-    /// task, whose death would end every send on the connection. Containment is
-    /// per dispatch, not per handler, so a panicking observer costs this frame
-    /// for the observers behind it — the bus offers no per-handler isolation for
-    /// any kind, and plugins already wrap their own handlers. A handler that
-    /// *blocks* still stalls sends, the contract every handler has on the read
-    /// loop.
-    pub(crate) fn publish(&self, plaintext: bytes::Bytes) {
-        #[cfg(test)]
-        self.published.fetch_add(1, Ordering::Relaxed);
-        let dispatch = std::panic::AssertUnwindSafe(|| {
-            self.bus.dispatch(Event::SentFrame(
-                wacore::types::events::SentFrame::builder()
-                    .plaintext(plaintext)
-                    .build(),
-            ));
-        });
-        if std::panic::catch_unwind(dispatch).is_err() {
-            warn!("A sent-frame observer panicked; the send pipeline is unaffected.");
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn published(&self) -> usize {
-        self.published.load(Ordering::Relaxed)
-    }
-}
-
-impl wacore::socket::FrameTap for SentFrameTap {
-    fn enabled(&self) -> bool {
-        self.enabled()
-    }
-
-    fn publish(&self, plaintext: bytes::Bytes) {
-        self.publish(plaintext);
-    }
-}
-
 /// Filter for matching incoming stanzas (nodes) by tag and attributes.
 ///
 /// Used with [`Client::wait_for_node`] to wait for specific stanzas.
@@ -354,9 +268,18 @@ impl NodeFilter {
                 .child
                 .is_none_or(|tag| node.get_optional_child(tag).is_some())
             && self.attrs.iter().all(|(k, v)| match v {
-                Some(value) => node
-                    .get_attr(k.as_str())
-                    .is_some_and(|attr| attr == value.as_str()),
+                Some(value) => {
+                    node.get_attr(k.as_str())
+                        .is_some_and(|attr| attr == value.as_str())
+                        || (k == "id"
+                            && node.tag == StanzaTag::Receipt.as_str()
+                            && node.get_optional_child("list").is_some_and(|list| {
+                                list.get_children_by_tag("item").any(|item| {
+                                    item.get_attr("id")
+                                        .is_some_and(|attr| attr == value.as_str())
+                                })
+                            }))
+                }
                 None => node.get_attr(k.as_str()).is_none(),
             })
     }
@@ -949,6 +872,9 @@ pub struct MemoryReport {
     /// entry count reads at most its cap. Reads empty until the first ask.
     pub link_preview_cache: CollectionStats,
     pub app_state_syncing: usize,
+    /// Committed app-state mutations retained after an abandoned dispatch,
+    /// awaiting replay before the next batch. Zero outside that window.
+    pub app_state_pending_dispatch: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
     /// action allocation once.
@@ -1157,6 +1083,10 @@ impl MemoryReport {
                 n(self.app_state_unrequested_recoveries_queued),
             ),
             ("app_state_syncing", n(self.app_state_syncing)),
+            (
+                "app_state_pending_dispatch",
+                n(self.app_state_pending_dispatch),
+            ),
             ("status_privacy", self.status_privacy.entries),
             ("signal_sessions", self.signal_sessions.entries),
             ("signal_identities", self.signal_identities.entries),
@@ -1314,6 +1244,11 @@ impl std::fmt::Display for MemoryReport {
             self.app_state_unrequested_recoveries_queued_bytes
         )?;
         writeln!(f, "  app_state_syncing:      {}", self.app_state_syncing)?;
+        writeln!(
+            f,
+            "  app_state_pending_dispatch: {}",
+            self.app_state_pending_dispatch
+        )?;
         line(f, "status_privacy:", &self.status_privacy)?;
         writeln!(f, "--- Signal store caches ---")?;
         for (name, c) in &collections[LID_PN_END..LID_PN_END + SIGNAL_CACHES] {
@@ -1498,7 +1433,6 @@ impl std::fmt::Display for ResourceReport {
 /// is NOT an umbrella over the whole API; the per-domain typed errors remain
 /// the public return types.
 #[derive(Error)]
-#[non_exhaustive]
 pub enum ClientError {
     #[error("client is not connected")]
     NotConnected,
@@ -1512,11 +1446,6 @@ pub enum ClientError {
     Iq(#[from] crate::request::IqError),
     #[error("the connection bound to this operation has retired")]
     StaleConnectionGeneration,
-    /// Last-resort catch-all for internal failures threaded through `?` that do
-    /// not (yet) have a dedicated variant. Formatting retains known typed
-    /// diagnostics; `source()` preserves the complete error for downcast.
-    #[error("internal client error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Debug for ClientError {
@@ -1528,10 +1457,6 @@ impl std::fmt::Debug for ClientError {
             Self::EncryptSend(e) => f.debug_tuple("EncryptSend").field(e).finish(),
             Self::Iq(e) => f.debug_tuple("Iq").field(e).finish(),
             Self::StaleConnectionGeneration => f.write_str("StaleConnectionGeneration"),
-            Self::Internal(e) => f
-                .debug_tuple("Internal")
-                .field(&wacore::diagnostics::ErrorSummary(e.as_ref()))
-                .finish(),
         }
     }
 }
@@ -1571,7 +1496,6 @@ impl std::fmt::Display for ConnectStage {
 /// Failure modes of [`Client::connect`] and of the readiness waiters
 /// ([`Client::wait_for_socket_ready`], [`Client::wait_for_session_ready`]).
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum ConnectError {
     #[cfg(feature = "mobile-core")]
     #[error("failed to persist mobile credentials before connecting")]
@@ -1611,6 +1535,21 @@ pub enum ConnectError {
     /// The noise handshake failed after the transport was up.
     #[error("{0}")]
     Handshake(#[from] handshake::HandshakeError),
+}
+
+/// Whether work was spawned from inside an inbound durability hook. The
+/// detached worker loses the hook's poll-scoped marker, so the context is
+/// captured at spawn and carried explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookContext {
+    OutsideHook,
+    InHook,
+}
+
+impl HookContext {
+    pub(crate) fn is_in_hook(self) -> bool {
+        self == Self::InHook
+    }
 }
 
 /// Failures of the background Signal maintenance surface: signed pre-key
@@ -1752,6 +1691,8 @@ pub(crate) enum ResponseWaiter {
     TimedAck(TimedAckSender),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
+    /// Box the entire native waiter so this variant cannot widen the shared map.
+    PhonePhash(Box<PhonePhashWaiter>),
     /// Boxed: the snapshot sits in every bucket of the retained
     /// waiter map, so its inline size is paid per bucket even when
     /// no group send is in flight; one allocation per group send
@@ -1768,6 +1709,20 @@ pub(crate) enum ResponseWaiter {
     /// [`Client::execute_streaming`].
     Stream(StreamSink),
 }
+
+pub(crate) struct PhonePhashWaiter {
+    pub(crate) waiter: PhashWaiter,
+    pub(crate) primary: crate::send::DmSentPrimary,
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+const _: () = assert!(
+    size_of::<ResponseWaiter>()
+        == size_of::<(
+            PhashWaiter,
+            Box<crate::send::group_repair::GroupSendSnapshot>
+        )>()
+);
 
 pub(crate) struct PhashWaiter {
     pub(crate) expected: wacore_binary::CompactString,
@@ -1941,6 +1896,7 @@ impl ResponseWaiterMap {
             ResponseWaiter::Phash(waiter) | ResponseWaiter::GroupPhash(waiter, _) => {
                 waiter.registered_epoch >= epoch
             }
+            ResponseWaiter::PhonePhash(saved) => saved.waiter.registered_epoch >= epoch,
             ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
             ResponseWaiter::Iq(_) | ResponseWaiter::TimedAck(_) | ResponseWaiter::Stream(_) => true,
         });
@@ -2066,7 +2022,7 @@ impl SessionState {
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
         }
-        if snapshot.close_cause() == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+        if snapshot.close_cause() != wacore::session_engine::lifecycle::CloseCause::Unmarked {
             bits |= Self::UNEXPECTED_CLOSE;
         }
         bits
@@ -2467,6 +2423,16 @@ pub struct Client {
 
     pub(crate) pending_retries: Arc<std::sync::Mutex<crate::retry::PendingRetries>>,
 
+    /// Admission ceiling for detached retry-receipt tasks. Independent of
+    /// the message-processing permit pool: owners are detached continuations
+    /// and never participate in drain/live quiescence. See
+    /// [`crate::retry::RETRY_TASK_CAPACITY`].
+    pub(crate) retry_task_permits: Arc<async_lock::Semaphore>,
+
+    /// Receipts dropped since the last successful retry-task admission,
+    /// for the aggregated saturation diagnostic. Reset on recovery.
+    pub(crate) retry_task_saturation_drops: AtomicUsize,
+
     /// Message IDs of sent group-history bundles and notices with their
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
     /// retry handling skip sender-key repair for pairwise bundles even on
@@ -2560,8 +2526,8 @@ pub struct Client {
 
     /// Built on first app-state use and never replaced: reconnect clears the
     /// processor's key cache in place rather than swapping the processor.
-    pub(crate) app_state_processor: std::sync::OnceLock<Arc<AppStateProcessor>>,
-    pub(crate) app_state_key_requests: Mutex<HashMap<Vec<u8>, wacore::time::Instant>>,
+    pub(crate) app_state_processor: std::sync::OnceLock<Arc<app_state::ClientAppStateProcessor>>,
+    pub(crate) app_state_key_requests: Mutex<HashMap<crate::AppStateKeyId, wacore::time::Instant>>,
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.
     pub(crate) app_state_syncing: Arc<SyncInFlight>,
@@ -2626,9 +2592,13 @@ pub struct Client {
     pub(crate) offline_terminal_reported: AtomicU64,
     /// Delivery receipts buffered during offline sync, flushed as aggregate
     /// `<receipt>` stanzas at completion (WA Web `sendAggregateOfflineReceipts`).
-    /// Empty (zero capacity) outside the offline window.
+    /// Behind a pointer that stays `None` outside the offline window, apart
+    /// from entries a failed flush requeued for the next one.
     pub(crate) offline_receipt_buffer:
-        std::sync::Mutex<Vec<Arc<crate::types::message::MessageInfo>>>,
+        std::sync::Mutex<Option<Box<crate::receipt::OfflineReceiptBuffer>>>,
+    /// Fence for a failed offline-receipt flush's requeue; see
+    /// `OfflineReceiptBuffer`. Read and bumped only under the buffer lock.
+    pub(crate) offline_receipt_epoch: AtomicU64,
     /// Task count, retained payload storage, peaks, and idle notification for
     /// history sync work.
     pub(crate) history_sync_activity: Arc<crate::sync_task::HistorySyncActivity>,
@@ -2836,7 +2806,17 @@ pub struct Client {
     pub(crate) synchronous_ack: bool,
 
     /// HTTP client for making HTTP requests (media upload/download, version fetching)
-    pub(crate) http_client: Arc<dyn crate::http::HttpClient>,
+    pub(crate) http_client: crate::http::AnyHttpClient,
+
+    /// Erased view of [`Self::http_client`] handed out by
+    /// [`Self::http_client`] accessor. Kept beside the typed field so the
+    /// accessor's `Arc<dyn HttpClient>` signature survives the frozen 0.9.0
+    /// compatibility baseline; internal paths dispatch on the typed field.
+    /// Gated on `ureq-client`: without the bundled adapter the typed field
+    /// cannot hold a direct arm, the accessor reaches the erased Arc through
+    /// it, and the extra slot would grow Client in retention builds.
+    #[cfg(feature = "ureq-client")]
+    pub(crate) http_client_erased: Arc<dyn crate::http::HttpClient>,
 
     /// Version override for testing or manual specification
     pub(crate) override_version: Option<(u32, u32, u32)>,
@@ -2955,8 +2935,9 @@ pub struct Client {
     enc_decrypt_failed_forwarding: AtomicUsize,
 
     /// Gate and publisher for `Event::SentFrame`. Behind an `Arc` because the
-    /// noise sender task reads it; see [`SentFrameTap`].
-    pub(crate) sent_frame_tap: Arc<SentFrameTap>,
+    /// noise sender task reads it; see
+    /// [`SentFrameTap`](wacore::socket::SentFrameTap).
+    pub(crate) sent_frame_tap: Arc<wacore::socket::SentFrameTap>,
 
     /// Stanza interceptors, behind the same copy-on-write snapshot the event
     /// bus uses: reading one costs a refcount bump, so the read loop allocates

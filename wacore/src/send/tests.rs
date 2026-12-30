@@ -798,24 +798,8 @@ fn test_large_group_with_mixed_device_availability() {
     println!("✅ Large group with 7 available, 3 unavailable devices");
 }
 
-/// Test case: Cloud API / HOSTED device without pre-key
-///
-/// # Context: What are HOSTED devices?
-///
-/// HOSTED devices (Cloud API / Meta Business API) are WhatsApp Business accounts
-/// that use Meta's server-side infrastructure instead of traditional E2EE.
-///
-/// ## Identification:
-/// - Device ID 99 (`:99`) on any server
-/// - Server `@hosted` or `@hosted.lid`
-///
-/// ## Behavior:
-/// - They do NOT have Signal protocol prekey bundles
-/// - For 1:1 chats: included in device list, but prekey fetch fails gracefully
-/// - For groups: proactively filtered out before SKDM distribution
-///
-/// This test verifies that when a hosted device is included in the device list
-/// (which would happen for 1:1 chats), the missing prekey is handled gracefully.
+/// HOSTED (Cloud API, `:99`/`@hosted`) devices have no prekey bundles:
+/// 1:1 fetch fails gracefully, groups filter them before SKDM.
 #[test]
 fn test_cloud_api_device_without_prekey() {
     let regular_device: Jid = "1234567890:0@s.whatsapp.net"
@@ -3128,7 +3112,7 @@ mod decrypt_fail {
             proto.conversation = Some("hi".into());
             proto
         };
-        assert!(!should_hide_decrypt_fail(&msg));
+        assert!(!decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3138,7 +3122,7 @@ mod decrypt_fail {
             proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3148,7 +3132,7 @@ mod decrypt_fail {
             proto.pin_in_chat_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3162,7 +3146,7 @@ mod decrypt_fail {
             });
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3172,7 +3156,7 @@ mod decrypt_fail {
             proto.poll_update_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(!should_hide_decrypt_fail(&msg));
+        assert!(!decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3191,7 +3175,7 @@ mod decrypt_fail {
             });
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3202,7 +3186,7 @@ mod decrypt_fail {
                 waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3217,7 +3201,7 @@ mod decrypt_fail {
             });
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 }
 
@@ -3235,26 +3219,26 @@ mod decrypt_fail_for_send {
 
     #[test]
     fn sender_revoke_is_not_hidden() {
-        assert!(!should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::SenderRevoke),
-            &plain()
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::SenderRevoke), &plain()),
+            DecryptFailVisibility::Visible
+        );
     }
 
     #[test]
     fn admin_revoke_is_not_hidden() {
-        assert!(!should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::AdminRevoke),
-            &plain()
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::AdminRevoke), &plain()),
+            DecryptFailVisibility::Visible
+        );
     }
 
     #[test]
     fn message_edit_is_hidden() {
-        assert!(should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::MessageEdit),
-            &plain()
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::MessageEdit), &plain()),
+            DecryptFailVisibility::Hidden
+        );
     }
 
     #[test]
@@ -3265,10 +3249,10 @@ mod decrypt_fail_for_send {
             proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::SenderRevoke),
-            &msg
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::SenderRevoke), &msg),
+            DecryptFailVisibility::Hidden
+        );
     }
 }
 
@@ -4435,6 +4419,11 @@ mod mark_full_distribution_list {
     struct TokioTestRuntime;
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())
@@ -7032,6 +7021,11 @@ mod local_identity_change_on_send {
     struct TokioTestRuntime;
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())
@@ -7336,7 +7330,7 @@ mod local_identity_change_on_send {
             &resolver,
             std::slice::from_ref(&device),
             b"hello",
-            false,
+            DecryptFailVisibility::Visible,
             None,
         )
         .await
@@ -7392,11 +7386,12 @@ mod local_identity_change_on_send {
                 resolver,
                 devices,
                 b"payload",
-                false,
+                DecryptFailVisibility::Visible,
                 None,
                 nodes,
                 None,
-                false,
+                PqFanout::ClassicOnly,
+                crate::client::context::SessionLockGuard::none(),
             )
             .await
             .expect("fan-out into the caller's buffer")
@@ -7494,11 +7489,12 @@ mod local_identity_change_on_send {
                 &resolver,
                 &[good.clone(), sessionless],
                 b"payload",
-                false,
+                DecryptFailVisibility::Visible,
                 None,
                 &mut nodes,
                 None,
-                false,
+                PqFanout::ClassicOnly,
+                crate::client::context::SessionLockGuard::none(),
             )
             .await
             .expect("one bad device must not abort the fan-out");
@@ -7705,7 +7701,8 @@ mod local_identity_change_on_send {
                         extra_nodes: &[],
                         devices: &devices,
                         pre_encoded: None,
-                        pq_fanout: false,
+                        pq_fanout: PqFanout::ClassicOnly,
+                        session_guard: crate::client::context::SessionLockGuard::none(),
                     },
                 )
                 .await;
@@ -7793,7 +7790,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
             .await
@@ -8028,9 +8026,12 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: Some(&pre_encoded_bytes),
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override with companion");
@@ -8078,10 +8079,11 @@ mod local_identity_change_on_send {
             );
 
             // Case 2: No companion devices + pre_encoded=None + caller-set message_secret -> secret preserved.
-            let caller_secret = [0x42u8; 32];
+            let caller_secret =
+                crate::types::message_secret::MessageSecret::from_bytes([0x42u8; 32]);
             let mut msg_with_mci = original_msg.clone();
             let mci = msg_with_mci.message_context_info.get_or_insert_default();
-            mci.message_secret = Some(caller_secret.to_vec());
+            mci.message_secret = Some(caller_secret.as_bytes().to_vec());
 
             let mut s2 = MemSessionStore::default();
             let mut i2 = MemIdentityStore {
@@ -8111,9 +8113,12 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &solo_devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override without companion");
@@ -8164,9 +8169,12 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override with companion and pre_encoded=None");
@@ -8234,9 +8242,12 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &solo_devices,
                     pre_encoded: Some(&pre_encoded_bytes),
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override without companion and with pre_encoded");
@@ -8310,7 +8321,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
             .await
@@ -8389,7 +8401,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
             .await;
@@ -8912,19 +8925,19 @@ mod local_identity_change_on_send {
             }
         }
 
-        /// The case the reuse must not get wrong: a cold PN device that the
-        /// session phase upgraded to LID and established a session for. The
-        /// buffer is left holding the PN name (the last thing the session loop
-        /// wrote for it), while the encrypt has to address the LID session that
-        /// was just created. Only rewriting the buffer gets that right.
+        /// The case the reuse must not get wrong: a cold PN companion upgraded
+        /// to LID. The buffer is left holding the PN name, while the encrypt
+        /// has to address the LID session that was just created.
         #[tokio::test]
         async fn a_cold_pn_device_upgraded_to_lid_encrypts_against_the_new_lid_session() {
-            let pn: Jid = "5511900000033:0@s.whatsapp.net".parse().unwrap();
-            let lid: Jid = "100000000000033:0@lid".parse().unwrap();
+            // A companion: planning locks the LID account, so the fetch must
+            // name the planned LID companion, not the wire PN a remap could
+            // have rebound to another account before the fetch.
+            let pn: Jid = "5511900000033:7@s.whatsapp.net".parse().unwrap();
+            let lid: Jid = "100000000000033:7@lid".parse().unwrap();
             let mut rng = rand::make_rng::<rand::rngs::StdRng>();
 
-            // No session anywhere yet: the session phase has to create one, and
-            // it creates it under the LID address.
+            // No session anywhere yet; the session phase creates the LID one.
             let mut session_store = SharedSessionStore::default();
             let mut identity_store = SharedIdentityStore {
                 pair: IdentityKeyPair::generate(&mut rng),
@@ -8943,7 +8956,7 @@ mod local_identity_change_on_send {
             };
             let resolver = MockSendContextResolver::new()
                 .with_phone_to_lid(pn.user.as_str(), lid.user.as_str())
-                .with_bundle(pn.clone(), signed_prekey_bundle());
+                .with_bundle(lid.clone(), signed_prekey_bundle());
 
             let plan = ensure_sessions_for_devices(
                 &TokioTestRuntime,
@@ -9230,6 +9243,11 @@ mod warm_group_send_encoding_scale {
     struct TestRuntime;
     #[async_trait::async_trait]
     impl Runtime for TestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

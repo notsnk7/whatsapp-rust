@@ -23,10 +23,13 @@ use crate::time::Instant;
 use crate::voip::audio::EncodedAudioFrame;
 use crate::voip::demux::{RelayPacketKind, classify_relay_packet};
 use crate::voip::engine::{self, CallEngine, CallEvent, Input, KeyframeUrgency, Output};
+use crate::voip::event_delivery::{
+    publish_engine_event, publish_reaction_event, queue_media_connected_event,
+    retain_current_reactions, retry_media_connected_event, retry_reaction_events,
+};
 use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
 use crate::voip::group_media::GroupMediaError;
 use crate::voip::h264::VideoFrame;
-use crate::voip::registry::force_send_call_event;
 use crate::voip::rtp::{RTP_PAYLOAD_TYPE_H264, VIDEO_MEDIA_FRAME_INFO_IDR, parse_rtp_header};
 use crate::voip::transport::{RelayTransport, RelayTransportEvent};
 use crate::voip_control::MediaCloseReason;
@@ -322,63 +325,6 @@ fn apply_group_epoch_control(
             });
         }
     }
-}
-
-/// `false` when a saturated queue swallowed the event.
-///
-/// Force-sent: an event that is emitted ONCE and that the consumer has to act on. Both halves are
-/// required, and they are what keeps this list from growing to everything.
-///
-/// Said once matters because a `try_send` that loses the race with a slow consumer loses the fact
-/// itself rather than a copy of it -- unlike a re-alarming `AudioSilent` or a per-frame drop
-/// report, which will be said again. Actionable matters because displacing a queued event is a
-/// real cost, worth paying only when the consumer must do something: a call stays deaf, or keeps
-/// sending audio its peer cannot decode, until it does.
-///
-/// `AudioCodecSwitched` deliberately stays on the ordinary path even though it is also said once:
-/// the engine has already re-pointed its own decoder, so nothing is asked of the consumer. Where a
-/// switch DOES demand action -- an encoded source that cannot follow it -- the demand rides on
-/// `AudioCodecSourceIsFixed`, which carries both codecs and is force-sent.
-///
-/// Forcing goes through [`force_send_call_event`], which never sheds a keyframe request to make
-/// room, here or from the registry's own publishers. Everything else, the request included, is
-/// offered without evicting anything; see [`retry_keyframe_request`] for how the one event that
-/// cannot be lost survives being refused outright.
-fn publish_engine_event(events: &async_channel::Sender<CallEvent>, event: CallEvent) -> bool {
-    if matches!(
-        &event,
-        CallEvent::RelayAllocated
-            | CallEvent::RelayAllocateFailed(_)
-            | CallEvent::RelayAllocateTimedOut
-            | CallEvent::RelayReconnectTimedOut
-            | CallEvent::AudioReceptionStalled { .. }
-            | CallEvent::AudioCodecSourceIsFixed { .. }
-    ) {
-        force_send_call_event(events, event)
-    } else {
-        events.try_send(event).is_ok()
-    }
-}
-
-/// Keep the one-shot readiness notification pending when the public queue is full. In particular,
-/// it must not evict RelayAllocated from a single-slot queue. The snapshot is already committed;
-/// this bounded retry does not block media or allocate another queue.
-fn retry_media_connected_event(events: &async_channel::Sender<CallEvent>, pending: &mut bool) {
-    if *pending {
-        *pending = matches!(
-            events.try_send(CallEvent::MediaConnected),
-            Err(async_channel::TrySendError::Full(_))
-        );
-    }
-}
-
-fn queue_media_connected_event(
-    events: &async_channel::Sender<CallEvent>,
-    stats: &crate::voip::media_stats::MediaStatsCell,
-    pending: &mut bool,
-) {
-    *pending = stats.notify_media_connected();
-    retry_media_connected_event(events, pending);
 }
 
 /// Re-offer a keyframe request the consumer has not taken yet, clearing
@@ -931,6 +877,7 @@ async fn run_call_with_clock_and_wallclock(
     // A keyframe request a saturated consumer queue refused, retried below.
     let mut undelivered_keyframe_request = false;
     let mut undelivered_media_connected = false;
+    let mut undelivered_reactions: VecDeque<CallEvent> = VecDeque::new();
     // Idle sentinel: a terminated `Fuse` is safe to re-select every iteration and never fires until a
     // real send replaces it; on completion it terminates itself, so no manual reset / re-poll hazard.
     // `BoxFuture` is `Send` natively but `?Send` on wasm (the transport is single-threaded there).
@@ -1025,6 +972,10 @@ async fn run_call_with_clock_and_wallclock(
                             &channels.media_stats,
                             &mut undelivered_media_connected,
                         );
+                        continue;
+                    }
+                    if matches!(ev, CallEvent::Reaction { .. }) {
+                        publish_reaction_event(&channels.events, &mut undelivered_reactions, ev);
                         continue;
                     }
                     let keyframe_request = matches!(ev, CallEvent::VideoKeyframeNeeded);
@@ -1134,6 +1085,7 @@ async fn run_call_with_clock_and_wallclock(
             break 'drive;
         }
         retry_media_connected_event(&channels.events, &mut undelivered_media_connected);
+        retry_reaction_events(&channels.events, &mut undelivered_reactions);
 
         if let Some(endpoint) = reconnect_to {
             // An in-flight write belongs to the retired channel and is delivery-ambiguous. Drop it;
@@ -1398,6 +1350,7 @@ async fn run_call_with_clock_and_wallclock(
                         let previous_epoch = eng.group_epoch_transaction();
                         let update_accepted = match eng.apply_group_update(now_ms(), &update) {
                             Ok(crate::voip::GroupRosterApply::Applied) => {
+                                retain_current_reactions(&mut undelivered_reactions, &update);
                                 let epoch_advanced = update.rekey_requested
                                     || eng.group_epoch_transaction() != previous_epoch;
                                 let mut dropped = purge_group_transition_media(
@@ -1741,7 +1694,7 @@ mod tests {
     };
     use crate::voip::AudioCodec;
     use crate::voip::demux::{RelayPacketKind, classify_relay_packet};
-    use crate::voip::engine::{CallConfig, GroupEngineConfig, SequentialTxIds};
+    use crate::voip::engine::{CallConfig, GroupEngineConfig, TxIdSource};
     use crate::voip::mlow::MlowEncoder;
     use crate::voip::session::{CallDirection, MediaPipeline, MediaPipelineParams};
     use crate::voip::{RelayDisconnectReason, stun};
@@ -1771,6 +1724,11 @@ mod tests {
     struct PendingSleepRuntime;
     #[async_trait]
     impl Runtime for PendingSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -1860,6 +1818,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for ReconnectTimeoutRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -2468,14 +2431,16 @@ mod tests {
             direction: CallDirection::Incoming,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "222222222222222:0@lid".into(),
-            call_key: (0u8..32).collect(),
+            call_key: crate::types::byte_roles::CallKey::from_vec((0u8..32).collect()),
             ssrc: 0x5741_0001,
             audio: crate::voip::AudioConfig::MLOW_PCM,
-            relay_token: vec![0xAB; 16],
-            auth_token: vec![0xCD; 8],
+            relay_token: crate::types::byte_roles::RelayToken::from_vec(vec![0xAB; 16]),
+            auth_token: crate::types::byte_roles::VoipAuthToken::from_vec(vec![0xCD; 8]),
             relay_ip: "203.0.113.7".into(),
             relay_port: 3478,
-            integrity_key: b"relay-key".to_vec(),
+            integrity_key: crate::types::byte_roles::VoipIntegrityKey::from_vec(
+                b"relay-key".to_vec(),
+            ),
             warp_mi_tag_len: 4,
             enable_media: true,
             enable_video: false,
@@ -2540,8 +2505,7 @@ mod tests {
         )
         .expect("group config");
         config.audio = crate::voip::AudioConfig::MLOW_PCM;
-        let mut engine =
-            CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("group engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("group engine");
         engine
             .configure_group(GroupEngineConfig {
                 call_creator: update.call_creator.clone(),
@@ -2738,8 +2702,7 @@ mod tests {
             .unwrap();
         let mut channels = test_channels(mic_rx, spk_tx, ev_tx);
         channels.group_ctl = Some(group_rx);
-        let engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+        let engine = CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
 
         futures::executor::block_on(run_call(
             rt,
@@ -2796,8 +2759,8 @@ mod tests {
         channels.group_ctl = Some(group_rx);
         let mut direct_config = config();
         direct_config.enable_media = false;
-        let mut engine = CallEngine::new(direct_config, Box::new(SequentialTxIds::new()))
-            .expect("control-only engine");
+        let mut engine =
+            CallEngine::new(direct_config, TxIdSource::sequential()).expect("control-only engine");
         assert!(matches!(
             engine.apply_group_update(0, &update),
             Err(engine::EngineError::GroupMedia(GroupMediaError::Pipeline))
@@ -2896,7 +2859,7 @@ mod tests {
             ))
             .unwrap();
 
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -2931,6 +2894,11 @@ mod tests {
     }
     #[async_trait]
     impl Runtime for CloseRelayOnSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -2975,7 +2943,7 @@ mod tests {
         let (spk_tx, _spk_rx) = async_channel::unbounded();
         let (ev_tx, _ev_rx) = async_channel::unbounded();
 
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3028,7 +2996,7 @@ mod tests {
         // Each clock read jumps a full second, so the 1s keepalive and 20ms playout are always overdue.
         let clock = Arc::new(AtomicU64::new(0));
         let clk = clock.clone();
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call_with_clock(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3098,7 +3066,7 @@ mod tests {
         // Each clock read jumps a full second, so the 1s keepalive and 20ms playout are always overdue.
         let clock = Arc::new(AtomicU64::new(0));
         let clk = clock.clone();
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call_with_clock(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3128,7 +3096,7 @@ mod tests {
         let (spk_tx, _spk_rx) = async_channel::unbounded();
         let (ev_tx, ev_rx) = async_channel::unbounded();
 
-        let mut eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let allocation = match eng.poll_output() {
             Output::Transmit(packet) => packet,
@@ -3179,6 +3147,11 @@ mod tests {
     }
     #[async_trait]
     impl Runtime for VirtualTimeRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -3274,7 +3247,7 @@ mod tests {
         let cfg = config();
         // Mirror: the peer's self LID is our peer LID, so its protect keys match the engine's unprotect.
         let peer_pipe = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: cfg.ssrc,
@@ -3301,7 +3274,7 @@ mod tests {
         let (spk_tx, spk_rx) = async_channel::unbounded();
         let (ev_tx, ev_rx) = async_channel::unbounded();
 
-        let eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         let clk = clock.clone();
         futures::executor::block_on(run_call_with_clock(
             rt,
@@ -3364,6 +3337,11 @@ mod tests {
     }
     #[async_trait]
     impl Runtime for DrivingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -3409,7 +3387,7 @@ mod tests {
         // Mirror the peer's pipeline (its self LID is our peer LID) so the RTP it "sends" decrypts and
         // decodes on our side.
         let mut peer_pipe = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: cfg.ssrc,
@@ -3445,7 +3423,7 @@ mod tests {
         let (ev_tx, _ev_rx) = async_channel::unbounded();
 
         let clk = clock.clone();
-        let eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         // Run on a worker thread with a wall-clock bound: the OLD inline-send loop DEADLOCKS here (the
         // wedged allocate send freezes the loop forever), so without a bound a regression would hang the
         // whole test binary instead of failing. The fixed loop terminates in microseconds.
@@ -3499,7 +3477,7 @@ mod tests {
 
         // Mirrored peer video pipe (its self LID = our peer LID).
         let mut peer_video = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -3569,7 +3547,7 @@ mod tests {
                 .unwrap();
         }
 
-        let eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         let drive = run_call_with_clock(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3662,7 +3640,7 @@ mod tests {
     fn a_video_disable_retires_carried_fec_without_reusing_its_stream() {
         let mut cfg = config();
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let allocation = loop {
             if let Output::Transmit(packet) = eng.poll_output() {
@@ -3851,7 +3829,7 @@ mod tests {
             });
             let mut cfg = config();
             cfg.enable_video = true;
-            let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
             eng.start(0, 0);
             let allocation = loop {
                 if let Output::Transmit(packet) = eng.poll_output() {
@@ -3926,7 +3904,7 @@ mod tests {
 
         // Receives what we send: its peer is us.
         let mut receiver = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -3953,7 +3931,7 @@ mod tests {
         assert!(vctl_tx.send(VideoControl::DisableKeepLegacy));
         assert!(vctl_tx.send(VideoControl::SetInputGeneration(1)));
         assert!(vctl_tx.send(VideoControl::Enable));
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         // Departure stamps apply only to video outside FEC, whose repair packets cover the
         // headers as built.
         eng.set_video_fec(crate::voip_control::VideoFecConfig::disabled());
@@ -4207,6 +4185,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for ManualDeadlineRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -4308,9 +4291,9 @@ mod tests {
         const FRAGMENTS: usize = 32;
         let mut au = vec![0, 0, 0, 1, 0x65];
         au.extend(vec![0x55; 30_000]);
-        let engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let engine = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         let clock = rt.clock.clone();
-        let mut drive = Box::pin(run_call_with_clock(
+        let mut drive = std::pin::pin!(run_call_with_clock(
             rt.clone(),
             transport.clone(),
             relay_rx,
@@ -4888,6 +4871,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for ScheduleRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -5046,7 +5034,7 @@ mod tests {
         channels.video_out = vout_tx;
         let media_stats = channels.media_stats.clone();
 
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         let drive_relay = relay.clone();
         let drive_clock = clock.clone();
         drive_bounded(move || {
@@ -5248,6 +5236,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for MigrationRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }

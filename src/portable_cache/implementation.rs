@@ -20,28 +20,35 @@ use wacore::runtime::BoxFuture;
 use wacore::sync_marker::MaybeSend;
 use wacore::time::Instant;
 
-/// How far an entry's recorded access time may lag the real access before
-/// [`PortableCache::get`] renews it under the write lock, as a divisor of the
-/// TTI.
-///
-/// Renewal only exists to keep an in-use entry from idling out, so it does not
-/// have to be exact. Skipping it leaves the stamp at most `tti / this` behind,
-/// which can only expire an entry that much *early*, never keep an expired one
-/// alive. In exchange a hot key leaves the read path only at a window boundary
-/// rather than on every lookup, so a read-saturated cache no longer serialises
-/// behind a writer.
+mod projection;
+
+/// [`PortableCache::get`] takes the write lock to renew a hot key at most
+/// once per `tti / TTI_RENEWAL_DIVISOR` window. A skipped renewal can expire
+/// an entry up to one window early but cannot keep an expired entry alive.
 const TTI_RENEWAL_DIVISOR: u32 = 16;
 
 /// Coordination entries may all be pinned. Bound each insertion's scan work
 /// rather than repeatedly walking the growing map without finding a victim.
 const GUARDED_EVICTION_PROBES: usize = 64;
+
+// Share duration arithmetic across all key and value types.
+#[inline(never)]
+fn elapsed(now: Instant, stamp: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(stamp) >= limit
+}
+
+#[inline(never)]
+fn renewal_due(now: Instant, stamp: Instant, tti: Duration) -> bool {
+    now.saturating_duration_since(stamp) >= tti / TTI_RENEWAL_DIVISOR
+}
+
 fn expiry_cutoff(now: Instant, duration: Option<Duration>) -> Option<Instant> {
     let duration = duration?;
     if duration.is_zero() {
         // Zero also expires stamps ahead of the clock because elapsed time saturates.
         return Some(Instant::ZERO + Duration::MAX);
     }
-    (now.saturating_duration_since(Instant::ZERO) >= duration).then(|| now - duration)
+    elapsed(now, Instant::ZERO, duration).then(|| now - duration)
 }
 
 /// One table slot: the key, its hash, and the entry fields inline.
@@ -202,14 +209,6 @@ where
         match self {
             Storage::Plain(inner) => inner.clear(),
             Storage::Managed(inner) => inner.clear(),
-        }
-    }
-
-    #[inline(never)]
-    fn structural_bytes(&self) -> usize {
-        match self {
-            Storage::Plain(inner) => inner.structural_bytes(),
-            Storage::Managed(inner) => inner.structural_bytes(),
         }
     }
 }
@@ -472,9 +471,7 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
         // shared reference, and probed again with find_mut for the value.
         match table.find_entry(hash, |slot| &slot.key == key) {
             Ok(entry) => {
-                if ttl.is_some_and(|ttl| {
-                    now.saturating_duration_since(entry.get().inserted_at) >= ttl
-                }) {
+                if ttl.is_some_and(|ttl| elapsed(now, entry.get().inserted_at, ttl)) {
                     remove_occupied(entry, order);
                     None
                 } else {
@@ -527,7 +524,7 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
         let mut found = self.inner.iter().filter_map(|(key, entry)| {
             if self
                 .ttl
-                .is_some_and(|ttl| self.now.saturating_duration_since(entry.inserted_at) >= ttl)
+                .is_some_and(|ttl| elapsed(self.now, entry.inserted_at, ttl))
                 || !matches(key, &entry.value)
             {
                 None
@@ -1230,8 +1227,10 @@ where
     }
 }
 
-/// Shared assembly for both builders: the evict-guard rule and the order
-/// tracking live once, so the two `build` paths cannot drift apart.
+fn can_evict(capacity: Option<u64>, ttl: Option<Duration>, tti: Option<Duration>) -> bool {
+    capacity.is_some_and(|cap| cap != u64::MAX) || ttl.is_some() || tti.is_some()
+}
+
 fn assemble<K, V, S>(
     max_capacity: Option<u64>,
     ttl: Option<Duration>,
@@ -1252,19 +1251,8 @@ where
         "a cache with an evict_guard holds live coordination objects and must not expire by time"
     );
 
-    // Order is what eviction pops and what the expiry sweep walks, so a
-    // cache with either a capacity bound or a time bound keeps it. A cache
-    // with neither (the default LID/PN maps) is never swept and skips the
-    // BTreeMap node per entry.
-    let track_order =
-        max_capacity.is_some_and(|cap| cap != u64::MAX) || ttl.is_some() || tti.is_some();
-    // Container-level choice: only a guard-free cache with no capacity bound
-    // (None or u64::MAX), no TTL/TTI, and no order to track drops its
-    // per-entry metadata. Every other configuration keeps the managed table.
-    let unbounded = (max_capacity.is_none() || max_capacity == Some(u64::MAX))
-        && ttl.is_none()
-        && tti.is_none();
-    let inner = if unbounded && evict_guard.is_none() {
+    let track_order = can_evict(max_capacity, ttl, tti);
+    let inner = if !track_order && evict_guard.is_none() {
         Storage::Plain(PlainInner::new(hash_builder))
     } else {
         Storage::Managed(CacheInner::new(track_order, hash_builder))
@@ -1320,9 +1308,11 @@ impl<V> Clone for CachePolicy<V> {
     }
 }
 
-// -- PortableCache impl --
-
 impl<K, V, S> PortableCache<K, V, S> {
+    pub(crate) fn can_evict(&self) -> bool {
+        can_evict(self.capacity_limit(), self.ttl, self.tti)
+    }
+
     #[inline]
     fn capacity_limit(&self) -> Option<u64> {
         #[cfg(feature = "instance-clock")]
@@ -1408,10 +1398,7 @@ impl<K, V, S> PortableCache<K, V, S> {
 }
 
 impl<K, V> PortableCache<K, V, RandomState> {
-    /// Start a builder for a cache that draws its hash seed per process.
-    /// Unbounded impl block so existing `Cache::builder()` call sites keep
-    /// inferring the default hasher; pinning a seed is opt-in through
-    /// [`PortableCacheBuilder::hash_builder`].
+    /// Keep this impl unbounded so `PortableCache::builder()` infers the default hasher.
     pub fn builder() -> PortableCacheBuilder<K, V, RandomState> {
         PortableCacheBuilder::new()
     }
@@ -1423,9 +1410,17 @@ where
     V: Clone + Send + Sync + 'static,
     S: BuildHasher,
 {
-    /// Read the monotonic clock only for caches that can expire entries.
-    /// Non-expiring caches use a stable sentinel because their timestamps are
-    /// never observed, avoiding unnecessary clock reads on every operation.
+    pub(crate) fn empty_sibling<U: Clone + Send + Sync + 'static>(&self) -> PortableCache<K, U> {
+        let capacity = self.capacity_limit();
+        let cache = assemble(capacity, self.ttl, self.tti, None, RandomState::new());
+        #[cfg(feature = "instance-clock")]
+        if let CachePolicy::Instance(policy) = &self.policy {
+            return cache.with_clock(Some(Arc::clone(&policy.clock)));
+        }
+        cache
+    }
+
+    /// Non-expiring caches never inspect timestamps, so each access can skip the clock read.
     #[inline]
     fn entry_time(&self) -> Instant {
         if self.ttl.is_some() || self.tti.is_some() {
@@ -1440,26 +1435,17 @@ where
     }
 
     fn is_expired(&self, entry: &Slot<K, V>, now: Instant) -> bool {
-        if let Some(ttl) = self.ttl
-            && now.saturating_duration_since(entry.inserted_at) >= ttl
-        {
-            return true;
-        }
-        if let Some(tti) = self.tti
-            && now.saturating_duration_since(entry.last_accessed_at) >= tti
-        {
-            return true;
-        }
-        false
+        self.ttl
+            .is_some_and(|ttl| elapsed(now, entry.inserted_at, ttl))
+            || self
+                .tti
+                .is_some_and(|tti| elapsed(now, entry.last_accessed_at, tti))
     }
 
-    /// Whether `entry`'s access stamp has aged past [`TTI_RENEWAL_DIVISOR`]'s
-    /// tolerance and is worth pushing forward under the write lock. A cache
-    /// without TTI never renews.
+    /// Limit hot keys to one renewal write lock per `tti / TTI_RENEWAL_DIVISOR` window.
     fn needs_tti_renewal(&self, entry: &Slot<K, V>, now: Instant) -> bool {
-        self.tti.is_some_and(|tti| {
-            now.saturating_duration_since(entry.last_accessed_at) >= tti / TTI_RENEWAL_DIVISOR
-        })
+        self.tti
+            .is_some_and(|tti| renewal_due(now, entry.last_accessed_at, tti))
     }
 
     pub fn get<Q>(&self, key: &Q) -> impl Future<Output = Option<V>>
@@ -1467,12 +1453,15 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.get_inner(key, None)
+        self.get_inner(key, None, V::clone)
     }
 
-    // Only single-flight callers carry a hash across awaits. Ordinary reads
-    // return this future directly so they never copy an extra future or result.
-    async fn get_inner<Q>(&self, key: &Q, probe: Option<&mut Option<u64>>) -> Option<V>
+    async fn get_inner<Q, R>(
+        &self,
+        key: &Q,
+        probe: Option<&mut Option<u64>>,
+        project: impl FnOnce(&V) -> R,
+    ) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -1488,7 +1477,7 @@ where
                 None => self.inner.read().await,
             };
             let inner = match &*guard {
-                Storage::Plain(inner) => return inner.get(key).cloned(),
+                Storage::Plain(inner) => return inner.get(key).map(project),
                 Storage::Managed(inner) => inner,
             };
             let hash = match probe {
@@ -1498,29 +1487,21 @@ where
             let entry = inner.get_by_hash(hash, key)?;
             let now = self.entry_time();
             if self.is_expired(entry, now) {
-                (
-                    hash,
-                    None,
-                    Some((
-                        now,
-                        Update::Expire {
-                            seq: entry.seq,
-                            inserted_at: entry.inserted_at,
-                        },
-                    )),
-                )
+                let expiry = Update::Expire {
+                    seq: entry.seq,
+                    inserted_at: entry.inserted_at,
+                };
+                (hash, None, Some((now, expiry)))
             } else {
                 if inner.track_order {
                     entry
                         .referenced
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                (
-                    hash,
-                    Some(entry.value.clone()),
-                    self.needs_tti_renewal(entry, now)
-                        .then_some((now, Update::Renew)),
-                )
+                let renewal = self
+                    .needs_tti_renewal(entry, now)
+                    .then_some((now, Update::Renew));
+                (hash, Some(project(&entry.value)), renewal)
             }
         };
 
@@ -1720,10 +1701,24 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.take_if(key, &mut |value| matches(value)).await
+    }
+
+    /// Edit a live value under the write lock and remove it if the edit
+    /// returns true. Keeping it leaves its expiry and eviction order intact.
+    pub(crate) async fn take_if<Q>(
+        &self,
+        key: &Q,
+        edit: &mut (dyn FnMut(&mut V) -> bool + Send),
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let mut guard = self.inner.write().await;
         match &mut *guard {
             Storage::Plain(inner) => {
-                if matches(inner.get(key)?) {
+                if edit(inner.get_mut(key)?) {
                     inner.remove_key(key)
                 } else {
                     None
@@ -1731,10 +1726,9 @@ where
             }
             Storage::Managed(inner) => {
                 let hash = inner.hash_of(key);
-                let occupied = entry_by_hash(&mut inner.table, hash, key)?;
-                let entry = occupied.get();
-                let expired = self.is_expired(entry, self.entry_time());
-                if !expired && !matches(&entry.value) {
+                let mut occupied = entry_by_hash(&mut inner.table, hash, key)?;
+                let expired = self.is_expired(occupied.get(), self.entry_time());
+                if !expired && !edit(&mut occupied.get_mut().value) {
                     return None;
                 }
                 let slot = remove_occupied(occupied, &mut inner.order);
@@ -1788,18 +1782,13 @@ where
         log::warn!("PortableCache::invalidate_all: could not acquire write lock after retries");
     }
 
-    /// The configured capacity, or `None` when unbounded. `Some(0)` is the
-    /// off switch: `insert` short-circuits, so the cache never holds anything
-    /// and a caller can skip work that only makes sense when it does.
+    /// `None` means unbounded and `Some(0)` disables insertion.
     #[cfg(feature = "bench-harness")]
     pub fn configured_capacity(&self) -> Option<u64> {
         self.capacity_limit()
     }
 
-    /// Best-effort entry count: a `try_read` that answers `0` while a writer
-    /// holds the lock. Fine on a hot path that only needs a hint; a report
-    /// wants [`entry_count_async`](Self::entry_count_async), which cannot
-    /// under-read a cache that is being written to.
+    /// Returns zero during a write. Use [`Self::entry_count_async`] for reports.
     #[cfg_attr(not(any(test, feature = "bench-harness")), allow(dead_code))]
     pub fn entry_count(&self) -> u64 {
         self.inner.try_read().map(|g| g.len() as u64).unwrap_or(0)
@@ -1851,9 +1840,14 @@ where
     /// Entry count plus the bytes of the table and eviction order alone, for
     /// a cache whose payload is already charged elsewhere. No per-entry walk,
     /// so nothing is instantiated per `<K, V>` beyond the size arithmetic.
+    #[cfg(feature = "bench-harness")]
     pub async fn structural_stats(&self) -> wacore::stats::CollectionStats {
         let guard = self.inner.read().await;
-        wacore::stats::CollectionStats::new(guard.len() as u64, guard.structural_bytes() as u64)
+        let bytes = match &*guard {
+            Storage::Plain(inner) => inner.structural_bytes(),
+            Storage::Managed(inner) => inner.structural_bytes(),
+        };
+        wacore::stats::CollectionStats::new(guard.len() as u64, bytes as u64)
     }
 
     /// Entry count plus estimated retained bytes: the table and eviction
@@ -1926,22 +1920,15 @@ where
             .is_some_and(|guard| matches!(&*guard, Storage::Plain(_)))
     }
 
-    /// Get or insert (single-flight). Takes key by value.
-    ///
-    /// The initializer is boxed only on cache miss — a hit returns without
-    /// allocating. The boxing keeps the slow path monomorphic per `<K, V>`
-    /// instead of per call-site future type. A racer that loses the
-    /// double-check inside `get_with_slow` pays one
-    /// spare box; deferring the box past the double-check would drag the
-    /// future type parameter back into the slow path, re-stamping it per
-    /// call site.
+    /// Single-flight lookup. Boxing the initializer on a miss lets all
+    /// callers share the slow path for each key and value type.
     #[inline]
     pub async fn get_with<F>(&self, key: K, init: F) -> V
     where
         F: Future<Output = V> + MaybeSend,
     {
         let mut hash = None;
-        if let Some(v) = self.get_inner(&key, Some(&mut hash)).await {
+        if let Some(v) = self.get_inner(&key, Some(&mut hash), V::clone).await {
             return v;
         }
         self.get_with_slow(key, Box::pin(init), hash).await
@@ -1957,7 +1944,7 @@ where
         F: Future<Output = V> + MaybeSend,
     {
         let mut hash = None;
-        if let Some(v) = self.get_inner(key, Some(&mut hash)).await {
+        if let Some(v) = self.get_inner(key, Some(&mut hash), V::clone).await {
             return v;
         }
         self.get_with_slow(key.to_owned(), Box::pin(init), hash)
@@ -1993,7 +1980,7 @@ where
                 .await;
             // Double-check after acquiring the per-key lock, by the probe
             // hash the fast path already computed for this key.
-            if let Some(v) = self.get_inner(&key, Some(&mut probe_hash)).await {
+            if let Some(v) = self.get_inner(&key, Some(&mut probe_hash), V::clone).await {
                 v
             } else {
                 let value = init.await;
@@ -4218,86 +4205,7 @@ fn instance_clock_policy_keeps_default_config_footprint() {
 }
 
 #[cfg(all(test, feature = "instance-clock"))]
-mod instance_clock_tests {
-    use super::*;
-    use wacore::time::{Clock, VirtualClock};
-
-    #[test]
-    fn sync_ttl_sweep_keeps_live_order_records() {
-        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
-        let mut cache = SyncTtlCache::new(256, Some(Duration::from_secs(5)));
-        cache.clock = Some(clock.clone());
-        for key in 0..224 {
-            cache.insert(key, key);
-        }
-        clock.advance(Duration::from_secs(4)).unwrap();
-        for key in 224..256 {
-            cache.insert(key, key);
-        }
-
-        clock.advance(Duration::from_secs(1)).unwrap();
-        cache.run_pending_tasks();
-        let inner = cache.inner.lock().unwrap();
-        assert_eq!(inner.table.len(), 32);
-        assert_eq!(inner.order.len(), 32);
-        for key in 224..256 {
-            let slot = inner.get(&key).unwrap();
-            assert_eq!(inner.order.get(&slot.seq), Some(&slot.hash));
-        }
-    }
-
-    #[tokio::test]
-    async fn independent_cache_clocks_expire_only_their_own_entries() {
-        let a = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
-        let b = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
-        let ca = PortableCache::builder()
-            .time_to_live(Duration::from_secs(5))
-            .build()
-            .with_clock(Some(a.clone()));
-        let cb = PortableCache::builder()
-            .time_to_live(Duration::from_secs(5))
-            .build()
-            .with_clock(Some(b.clone()));
-        ca.insert(1, 10).await;
-        cb.insert(1, 20).await;
-        a.advance(Duration::from_secs(5)).unwrap();
-        assert_eq!(ca.get(&1).await, None);
-        assert_eq!(cb.get(&1).await, Some(20));
-        assert_eq!(b.monotonic_time(), Instant::ZERO);
-    }
-
-    #[tokio::test]
-    async fn a_fill_stamps_completion_time_after_virtual_time_advanced() {
-        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
-        let cache = Arc::new(
-            PortableCache::builder()
-                .time_to_live(Duration::from_secs(5))
-                .build()
-                .with_clock(Some(clock.clone())),
-        );
-        let (entered, notified) = futures::channel::oneshot::channel();
-        let (finish, release) = futures::channel::oneshot::channel();
-        let task = tokio::spawn({
-            let cache = cache.clone();
-            async move {
-                cache
-                    .get_with(1, async {
-                        entered.send(()).unwrap();
-                        release.await.unwrap();
-                        10
-                    })
-                    .await
-            }
-        });
-        notified.await.unwrap();
-        clock.advance(Duration::from_secs(20)).unwrap();
-        finish.send(()).unwrap();
-        assert_eq!(task.await.unwrap(), 10);
-        assert_eq!(cache.get(&1).await, Some(10));
-        clock.advance(Duration::from_secs(5)).unwrap();
-        assert_eq!(cache.get(&1).await, None);
-    }
-}
+mod instance_clock_tests;
 
 #[cfg(test)]
 mod sync_hash_budget {

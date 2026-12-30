@@ -18,7 +18,7 @@ use wacore::types::events::{
 };
 use wacore::types::message::AddressingMode;
 use wacore_binary::NodeContentRef;
-use wacore_binary::{NodeRef, OwnedNodeRef};
+use wacore_binary::{JidExt, NodeRef, OwnedNodeRef};
 
 #[inline]
 fn clone_or_take_last<T: Clone>(value: &mut Option<T>, is_last: bool) -> Option<T> {
@@ -86,7 +86,7 @@ fn modify_action<'a>(
     info: &GroupRoutingInfo,
     old: &wacore_binary::Jid,
     new_participant: &'a GroupParticipantInfo,
-    is_lid_addressing_mode: bool,
+    addressing_mode: AddressingMode,
     author_pn: Option<&wacore_binary::Jid>,
 ) -> Option<ModifyAction<'a>> {
     let snapshot_is_lid = info.addressing_mode == AddressingMode::Lid;
@@ -127,7 +127,7 @@ fn modify_action<'a>(
     } else {
         None
     };
-    if !(snapshot_is_lid == is_lid_addressing_mode
+    if !(info.addressing_mode == addressing_mode
         && is_bare_user_jid(old)
         && is_bare_user_jid(&new_participant.jid)
         && in_snapshot_family(old)
@@ -832,7 +832,7 @@ pub(crate) async fn handle_group_notification(
     // notification would name the server as the group in every event it
     // produced, so it is routed out before that can happen.
     if let Some(groups) = wacore::stanza::groups::parse_groups_dirty(node.get()) {
-        handle_groups_dirty(client, groups);
+        handle_groups_dirty(client, DirtyGroups::Roster(groups));
         client
             .core
             .event_bus
@@ -1037,7 +1037,7 @@ pub(crate) async fn handle_group_notification(
                         );
                     }
                     PatchableSnapshot::RecoveryFailed { .. } => {
-                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                        debug!(target: "Client/Group", "Group metadata recovery failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
                 }
@@ -1089,7 +1089,7 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                if !scope.is_current(client) {
+                if !metadata.note_membership_mutation(Some(scope)) {
                     return false;
                 }
                 let replacement = match (notification.participant.as_ref(), participants.as_slice())
@@ -1105,10 +1105,11 @@ pub(crate) async fn handle_group_notification(
                 let mut publish_err = None;
                 let mut patched = false;
                 if let Some((old, new_participant)) = replacement {
-                    match scope.run(client, metadata.current()).await {
+                    match scope.run(client, metadata.warm_for_patch()).await {
                         None => return false,
-                        Some(None) => {}
-                        Some(Some(info)) => {
+                        Some(Err(error)) => publish_err = Some(error),
+                        Some(Ok(None)) => {}
+                        Some(Ok(Some(info))) => {
                             if !scope.is_current(client) {
                                 return false;
                             }
@@ -1116,7 +1117,7 @@ pub(crate) async fn handle_group_notification(
                                 &info,
                                 old,
                                 new_participant,
-                                notification.is_lid_addressing_mode,
+                                notification.addressing_mode,
                                 notification.participant_pn.as_ref(),
                             ) {
                                 let (patched_info, evict) = match action {
@@ -1161,7 +1162,7 @@ pub(crate) async fn handle_group_notification(
                         }
                     }
                 }
-                if !patched {
+                if !patched && publish_err.is_none() {
                     debug!(
                         target: "Client/Group",
                         "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",
@@ -1225,7 +1226,7 @@ pub(crate) async fn handle_group_notification(
                             is_last_action,
                         ))
                         .timestamp(timestamp)
-                        .is_lid_addressing_mode(notification.is_lid_addressing_mode)
+                        .addressing_mode(notification.addressing_mode)
                         .has_incomplete_participant_information(
                             notification.has_incomplete_participant_information,
                         )
@@ -1259,6 +1260,11 @@ impl Drop for GroupsDirtyDrainGuard {
     fn drop(&mut self) {
         self.registry.finish_groups_dirty(self.seq);
     }
+}
+
+enum DirtyGroups {
+    Roster(Vec<wacore_binary::Jid>),
+    RestrictedChat(wacore_binary::Jid),
 }
 
 /// The server named these groups' cached metadata stale.
@@ -1311,7 +1317,7 @@ impl Drop for GroupsDirtyDrainGuard {
 /// !is_running`, true between connections as well as at the end of one, so the
 /// work would throw itself away exactly when a reconnect is about to make the
 /// stale metadata reachable again.
-fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
+fn handle_groups_dirty(client: &Arc<Client>, dirty: DirtyGroups) {
     use futures::StreamExt;
 
     // Each group's work sits behind its own per-JID lane, so entries never
@@ -1326,7 +1332,13 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
     // query that begins after this point captures a sequence at or above
     // `notice_seq` and its full answer proves the snapshot against the
     // notice. The detached drain below only spares that one case.
-    let notice_seq = client.note_groups_dirty();
+    let (groups, notice_seq, restriction) = match dirty {
+        DirtyGroups::Roster(groups) => (groups, client.note_groups_dirty(), None),
+        DirtyGroups::RestrictedChat(group) => {
+            let (seq, pending) = client.begin_restriction_update(&group);
+            (vec![group], seq, Some(pending))
+        }
+    };
     let drain_guard = GroupsDirtyDrainGuard {
         registry: Arc::clone(&client.group_metadata_inflight),
         seq: notice_seq,
@@ -1336,6 +1348,7 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
         .runtime
         .spawn(Box::pin(async move {
             let _drain_guard = drain_guard;
+            let _restriction = restriction;
             futures::stream::iter(groups)
                 .map(|jid| {
                     let client = Arc::clone(&drain_client);
@@ -1409,7 +1422,7 @@ pub(crate) fn handle_newsletter_notification(client: &Arc<Client>, node: Arc<Own
                     .into_iter()
                     .map(|v| {
                         NewsletterLiveUpdatePollVote::builder()
-                            .option_hash(v.option_hash)
+                            .option_hash(v.option_hash.into_bytes())
                             .count(v.count)
                             .build()
                     })
@@ -1489,6 +1502,24 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
     let stanza_id = attrs.optional_string("id").map(|s| s.into_owned());
     let offline = attrs.optional_string("offline").map(|s| s.into_owned());
     let op_name = op_name.into_owned();
+
+    // A replay can predate the cached settings. Suppress both copies before
+    // dispatch, then let the next full group reply settle the current value.
+    if op_name == "NotificationGroupLimitSharingPropertyUpdate"
+        && let Some(group) = from.as_ref()
+        && group.is_group()
+        && !group.user.is_empty()
+        && group.device == 0
+        && payload
+            .get("data")
+            .and_then(|data| data.get("xwa2_notify_group_on_prop_change"))
+            .and_then(|change| change.get("properties"))
+            .and_then(|properties| properties.get("limit_sharing"))
+            .and_then(|settings| settings.get("limit_companion_sharing_enabled"))
+            .is_some_and(serde_json::Value::is_boolean)
+    {
+        handle_groups_dirty(client, DirtyGroups::RestrictedChat(group.clone()));
+    }
 
     debug!(
         target: "Client/Mex",
@@ -1642,6 +1673,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for SizingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.sizes
                 .lock()
@@ -1888,7 +1924,7 @@ mod tests {
 
         let state = HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut patch = waproto::whatsapp::SyncdPatch::default();
@@ -1897,13 +1933,19 @@ mod tests {
             version.version = Some(2);
             version
         });
-        patch.snapshot_mac = Some(state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+        patch.snapshot_mac =
+            Some(state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
         patch.key_id = waproto::protobuf::MessageField::some({
             let mut key = waproto::whatsapp::KeyId::default();
             key.id = Some(key_id.to_vec());
             key
         });
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            2,
+        ));
         NodeBuilder::new("iq")
             .attr("type", "result")
             .attr("id", request_id.to_owned())
@@ -1942,7 +1984,7 @@ mod tests {
             Result<crate::client::BatchedSyncOutcome, crate::client::AppStateSyncFailure>,
         >,
         holder_id: String,
-        key_id: Vec<u8>,
+        key_id: crate::AppStateKeyId,
         keys: wacore::appstate::keys::ExpandedAppStateKeys,
     }
 
@@ -1964,21 +2006,21 @@ mod tests {
                     name.as_str(),
                     wacore::appstate::hash::HashState {
                         version: 1,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                 )
                 .await
                 .expect("the test backend should accept a version");
         }
-        let key_id = b"server-sync-test-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"server-sync-test-key".to_vec());
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         backend
             .set_sync_key(
                 &key_id,
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: master.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2094,7 +2136,7 @@ mod tests {
         use crate::client::batch_result;
 
         let response = if answer_at_announced {
-            patch_answer_at_v2(&held.holder_id, &held.key_id, &held.keys)
+            patch_answer_at_v2(&held.holder_id, held.key_id.as_slice(), &held.keys)
         } else {
             batch_result(&held.holder_id, &[("regular", None)])
         };
@@ -2549,7 +2591,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -2609,7 +2651,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -2924,7 +2966,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -3283,7 +3325,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -3650,7 +3692,7 @@ mod tests {
             author_pn: Option<&str>,
             newcomer: &str,
             phone: Option<&str>,
-            lid_flag: bool,
+            mode: AddressingMode,
         ) -> String {
             let old_jid: Jid = old.parse().unwrap();
             let author_pn_jid: Option<Jid> = author_pn.map(|p| p.parse().unwrap());
@@ -3658,13 +3700,7 @@ mod tests {
                 .jid(newcomer.parse().unwrap())
                 .maybe_phone_number(phone.map(|p| p.parse::<Jid>().unwrap()))
                 .build();
-            match modify_action(
-                info,
-                &old_jid,
-                &participant,
-                lid_flag,
-                author_pn_jid.as_ref(),
-            ) {
+            match modify_action(info, &old_jid, &participant, mode, author_pn_jid.as_ref()) {
                 None => "fallback".to_string(),
                 Some(ModifyAction::Preserve) => "preserve".to_string(),
                 Some(ModifyAction::Backfill { phone }) => {
@@ -3692,31 +3728,31 @@ mod tests {
 
         let pn = |roster: &[&str]| routing(roster, Pn, &[]);
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, false),
+            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, Pn),
             "replace:none"
         );
         assert_eq!(
-            label(&pn(&[OTHER, NEW]), OLD, None, NEW, None, false),
+            label(&pn(&[OTHER, NEW]), OLD, None, NEW, None, Pn),
             "preserve"
         );
         assert_eq!(
-            label(&pn(&[OTHER, THIRD]), OLD, None, NEW, None, false),
+            label(&pn(&[OTHER, THIRD]), OLD, None, NEW, None, Pn),
             "fallback"
         );
         assert_eq!(
-            label(&pn(&[OLD, NEW, OTHER]), OLD, None, NEW, None, false),
+            label(&pn(&[OLD, NEW, OTHER]), OLD, None, NEW, None, Pn),
             "replace:none"
         );
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, OLD, None, false),
+            label(&pn(&[OLD, OTHER]), OLD, None, OLD, None, Pn),
             "preserve"
         );
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, true),
+            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, Lid),
             "fallback"
         );
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, LID_B, None, false),
+            label(&pn(&[OLD, OTHER]), OLD, None, LID_B, None, Pn),
             "fallback"
         );
         assert_eq!(
@@ -3726,7 +3762,7 @@ mod tests {
                 None,
                 "12025550110:3@s.whatsapp.net",
                 None,
-                false
+                Pn
             ),
             "fallback"
         );
@@ -3736,7 +3772,7 @@ mod tests {
             &[(LID_O, OTHER)],
         );
         assert_eq!(
-            label(&foreign, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&foreign, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
         let foreign_new = routing(
@@ -3745,7 +3781,7 @@ mod tests {
             &[(LID_A, PN0)],
         );
         assert_eq!(
-            label(&foreign_new, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&foreign_new, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
         let foreign_old = routing(
@@ -3754,12 +3790,12 @@ mod tests {
             &[(LID_B, PN2)],
         );
         assert_eq!(
-            label(&foreign_old, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&foreign_old, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
         let device_old = routing(&["100000000000001:3@lid", LID_O], Lid, &[(LID_O, OTHER)]);
         assert_eq!(
-            label(&device_old, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&device_old, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
 
@@ -3771,7 +3807,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             format!("replace:{}", PN1.split('@').next().unwrap())
         );
@@ -3782,7 +3818,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "preserve"
         );
@@ -3793,7 +3829,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             format!("backfill:{}", PN1.split('@').next().unwrap())
         );
@@ -3804,7 +3840,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3815,7 +3851,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(LID_B),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3829,7 +3865,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3843,7 +3879,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3854,7 +3890,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             format!("backfill:{}", PN2.split('@').next().unwrap())
         );
@@ -3865,7 +3901,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "preserve"
         );
@@ -3876,7 +3912,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3887,7 +3923,7 @@ mod tests {
                 None,
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3898,7 +3934,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 None,
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3909,7 +3945,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "fallback"
         );

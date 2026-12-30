@@ -113,7 +113,9 @@ pub(crate) async fn seed_adv_primary(client: &Client, user: &Jid) {
 }
 
 #[cfg(test)]
-pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
+pub(crate) fn sign_adv_key_index(
+    details: Vec<u8>,
+) -> wacore::types::byte_roles::SignedKeyIndexBytes {
     let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
     signed.account_signature = Some(
         adv_test_account()
@@ -126,7 +128,9 @@ pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
             .to_vec(),
     );
     signed.details = Some(details);
-    waproto::codec::adv_signed_key_index_list_to_vec(&signed)
+    wacore::types::byte_roles::SignedKeyIndexBytes::from_vec(
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+    )
 }
 
 #[cfg(test)]
@@ -222,9 +226,9 @@ pub(crate) async fn signed_device_add_parts(
     details.current_index = details.valid_indexes.iter().copied().max();
     let signed = wacore::stanza::devices::KeyIndexInfo {
         timestamp: record.timestamp,
-        signed_bytes: Some(sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(&details)).into_vec(),
+        ),
     };
     (device, Some(signed))
 }
@@ -467,6 +471,11 @@ impl GatedSleepRuntime {
 
 #[cfg(test)]
 impl wacore::runtime::Runtime for GatedSleepRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -686,10 +695,11 @@ use crate::transport::mock::MockTransportFactory;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-/// In-memory cache store with switchable set/delete failures, for
+/// In-memory cache store with switchable read/write/delete failures, for
 /// publish and invalidation failure tests.
 #[derive(Debug, Default)]
 pub struct FailingCacheStore {
+    pub fail_get: AtomicBool,
     pub fail_set: Arc<AtomicBool>,
     pub fail_set_on_call: Option<usize>,
     pub fail_set_for_keys: Arc<Mutex<Vec<String>>>,
@@ -705,6 +715,11 @@ impl crate::cache_store::CacheStore for FailingCacheStore {
         namespace: &str,
         key: &str,
     ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        if self.fail_get.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache read failure",
+            )));
+        }
         Ok(self
             .map
             .lock()
@@ -1126,6 +1141,63 @@ pub(crate) async fn create_iq_test_client_with_runtime(
 }
 
 #[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MappingReadFault(Mutex<Option<(&'static str, Option<String>)>>);
+
+#[cfg(test)]
+impl MappingReadFault {
+    pub(crate) fn fail_reads(&self, namespace: &'static str, key: Option<&str>) {
+        *self.0.lock().unwrap() = Some((namespace, key.map(str::to_owned)));
+    }
+
+    pub(crate) fn resume_reads(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl crate::cache_store::CacheStore for MappingReadFault {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(blocked, wanted)| {
+                *blocked == namespace && wanted.as_deref().is_none_or(|wanted| wanted == key)
+            })
+        {
+            return Err(std::io::Error::other("synthetic cache read failed").into());
+        }
+        Ok(None)
+    }
+
+    async fn set(
+        &self,
+        _namespace: &str,
+        _key: &str,
+        _value: &[u8],
+        _ttl: Option<std::time::Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+
+    async fn delete(&self, _namespace: &str, _key: &str) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+
+    async fn clear(&self, _namespace: &str) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn create_iq_test_client_with_runtime_and_config(
     backend: Arc<dyn Backend>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
@@ -1429,6 +1501,46 @@ pub(crate) async fn decode_sent_iq(
     Arc::new(OwnedNodeRef::new(node_bytes.into_owned()).expect("captured frame should decode"))
 }
 
+#[cfg(test)]
+pub(crate) async fn pending_group_query(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    index: usize,
+) -> String {
+    let node = decode_sent_iq(transport, index).await;
+    let node_ref = node.get();
+    assert!(
+        node_ref.tag == "iq"
+            && node_ref.attrs().optional_string("xmlns").as_deref() == Some("w:g2"),
+        "frame {index} should be a group query"
+    );
+    node_ref
+        .attrs()
+        .optional_string("id")
+        .expect("an IQ carries an id")
+        .to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn routing_full_result(request_id: &str, group: &Jid, participants: &[Jid]) -> Node {
+    use wacore_binary::builder::NodeBuilder;
+
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", request_id)
+        .attr("from", group)
+        .children([NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Test Group")
+            .attr("addressing_mode", "pn")
+            .children(
+                participants
+                    .iter()
+                    .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build()),
+            )
+            .build()])
+        .build()
+}
+
 /// Deliver `response` to the pending IQ waiter registered under `request_id`, handing back
 /// the very allocation the waiter received so a caller can prove what it got is that one.
 #[cfg(test)]
@@ -1453,15 +1565,14 @@ pub(crate) async fn answer_iq(
 
 #[cfg(test)]
 fn deliver_waiter(
-    _client: &Arc<Client>,
+    client: &Arc<Client>,
     sender: crate::client::ResponseWaiter,
     request_id: &str,
     response: &Node,
 ) -> Arc<OwnedNodeRef> {
     use crate::client::{ResponseWaiter, StreamedResponse};
 
-    #[cfg(feature = "voip-control")]
-    _client.bind_pending_call_link_join_ack(&response.as_node_ref());
+    crate::client::subsystem::on_response(client, &response.as_node_ref());
     let delivered = node_to_owned_ref(response);
     match sender {
         ResponseWaiter::Iq(sender) => {
@@ -1471,6 +1582,7 @@ fn deliver_waiter(
         // as the receive path does for streaming IQs with a raw observer.
         ResponseWaiter::Stream(sink) => sink(StreamedResponse::Node(&delivered)),
         ResponseWaiter::Phash(_)
+        | ResponseWaiter::PhonePhash(_)
         | ResponseWaiter::GroupPhash(_, _)
         | ResponseWaiter::TimedAck(_)
         | ResponseWaiter::StatusSkdm(_) => {
@@ -1543,6 +1655,9 @@ async fn primary_client_with_factory_and_identity_policy(
         RegistrationIdentity, TcpEndpoint,
     };
     use wacore::store::{DeviceCommand, MobileSessionBinding, StoredMobilePlatform};
+    use wacore::types::byte_roles::{
+        IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
+    };
 
     struct NoHandshakeKeys;
     impl crate::MobileEphemeralKeyProvider for NoHandshakeKeys {
@@ -1555,27 +1670,31 @@ async fn primary_client_with_factory_and_identity_policy(
         .cloned()
         .expect("primary fixtures require an explicit backend clock");
     let runtime: Arc<dyn wacore::runtime::Runtime> =
-        Arc::new(ClockedRuntime::new(Arc::new(TokioRuntime), clock));
+        Arc::new(ClockedRuntime::new_erased(Arc::new(TokioRuntime), clock));
     let persistence = Arc::new(PersistenceManager::new(backend).await.unwrap());
     let environment = MobileEnvironment::new(
         "synthetic-startup",
         RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
         TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-        MobileTrust::new([1; 32], [2; 32]).unwrap(),
+        MobileTrust::new(
+            MobileRegistrationKey::from_bytes([1; 32]),
+            MobileNoiseRoot::from_bytes([2; 32]),
+        )
+        .unwrap(),
     )
     .unwrap();
     let device = persistence.get_device_snapshot();
     let binding = MobileSessionBinding::new(
-        *environment.binding().as_bytes(),
+        environment.binding().hash(),
         device.mobile_identity_hash(),
         StoredMobilePlatform::Android,
-        vec![],
+        wacore::types::byte_roles::MobileRegistrationContext::default(),
         None,
     )
     .unwrap();
     let identity = RegistrationIdentity::from_public_keys(
-        device.identity_key.public_key.public_key_bytes(),
-        device.noise_key.public_key.public_key_bytes(),
+        &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
+        &MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes()),
     );
     if device.mobile_session.is_none() {
         persistence

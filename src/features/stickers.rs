@@ -14,7 +14,9 @@ use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
 use crate::features::chat_actions::{IndexedSetClaim, claim_indexed_set_mutation};
 use wacore::appstate::schemas;
-use wacore::types::events::{Event, FavoriteStickerUpdate, RemoveRecentStickerUpdate};
+use wacore::types::events::{
+    AppStateSyncOrigin, Event, FavoriteStickerUpdate, RemoveRecentStickerUpdate,
+};
 
 /// Dispatch inbound sticker mutations synced from a linked device, returning
 /// the [`crate::client::AppStateDispatchOutcome`] for the semantic
@@ -22,22 +24,17 @@ use wacore::types::events::{Event, FavoriteStickerUpdate, RemoveRecentStickerUpd
 #[cfg(test)]
 pub(crate) fn dispatch_sticker_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_sticker_mutation_outcome_with_clock(
-        wacore::time::now_utc,
-        event_bus,
-        m,
-        event_full_sync,
-    )
+    dispatch_sticker_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
-    event_full_sync: bool,
+    m: &Mutation,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     // The filehash is the sticker's identity; without one (or with an empty
     // one, which WA Web's favorite handler also rejects) nothing is addressed.
@@ -66,12 +63,12 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
     if is_favorite {
         // `isFavorite` is what says which way the mutation goes, so WA Web
         // counts a `stickerAction` without it as a malformed action value.
-        if let Some(val) = &mut m.action_value
+        if let Some(val) = &m.action_value
             && val
                 .sticker_action
                 .as_option()
                 .is_some_and(|a| a.is_favorite.is_some())
-            && let Some(act) = val.sticker_action.take()
+            && let Some(act) = val.sticker_action.as_option().cloned()
         {
             event_bus.dispatch(Event::FavoriteStickerUpdate(
                 FavoriteStickerUpdate::builder()
@@ -79,7 +76,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
                     .timestamp(time)
                     .maybe_action_timestamp(action_timestamp)
                     .action(Box::new(act))
-                    .from_full_sync(event_full_sync)
+                    .sync_origin(sync_origin)
                     .build(),
             ));
             AppStateDispatchOutcome::Event("FavoriteStickerUpdate")
@@ -93,8 +90,8 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
         // malformed. The default action carries exactly that `None`.
         let act = m
             .action_value
-            .as_mut()
-            .and_then(|v| v.remove_recent_sticker_action.take())
+            .as_ref()
+            .and_then(|v| v.remove_recent_sticker_action.as_option().cloned())
             .unwrap_or_default();
         event_bus.dispatch(Event::RemoveRecentStickerUpdate(
             RemoveRecentStickerUpdate::builder()
@@ -102,7 +99,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
                 .timestamp(time)
                 .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
-                .from_full_sync(event_full_sync)
+                .sync_origin(sync_origin)
                 .build(),
         ));
         AppStateDispatchOutcome::Event("RemoveRecentStickerUpdate")
@@ -136,7 +133,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_sticker_mutation_outcome(&bus, &mut m.clone(), true);
+        let outcome =
+            dispatch_sticker_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -211,7 +209,7 @@ mod tests {
                     );
                     assert_eq!(u.action.media_key.as_deref(), Some(&[7u8; 32][..]));
                     assert_eq!(u.action.device_id_hint, Some(3));
-                    assert!(u.from_full_sync);
+                    assert!(u.sync_origin.is_full_sync());
                 }
                 other => panic!("expected FavoriteStickerUpdate, got {other:?}"),
             }

@@ -9,7 +9,8 @@ async fn mobile_primary_uses_its_bound_identity_as_its_own_account_anchor() {
     .await;
     let snapshot = client.persistence_manager.get_device_snapshot();
     assert!(snapshot.account.is_none());
-    let expected = *snapshot.identity_key.public_key.public_key_bytes();
+    let expected =
+        IdentityKeyBytes::from_bytes(*snapshot.identity_key.public_key.public_key_bytes());
     assert_eq!(
         client
             .cached_adv_account_identity(snapshot.pn.as_ref().unwrap())
@@ -18,12 +19,12 @@ async fn mobile_primary_uses_its_bound_identity_as_its_own_account_anchor() {
         Some(expected)
     );
     let mut changed = expected;
-    changed[0] ^= 1;
+    changed.as_mut_bytes()[0] ^= 1;
     client
         .signal_cache
         .put_identity(
             &snapshot.pn.as_ref().unwrap().to_protocol_address(),
-            &changed,
+            changed.as_bytes(),
         )
         .await;
     assert!(matches!(
@@ -89,7 +90,7 @@ fn adv_bootstrap_memory_reports_retained_capacity_after_cancelled_flights() {
 fn request(
     client: &Arc<Client>,
     companion: Jid,
-) -> tokio::task::JoinHandle<Result<[u8; 32], AdvBootstrapError>> {
+) -> tokio::task::JoinHandle<Result<IdentityKeyBytes, AdvBootstrapError>> {
     let client = client.clone();
     tokio::spawn(async move { client.ensure_adv_account_identity(&companion).await })
 }
@@ -118,12 +119,12 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
         let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         answer(&client, &id, &primary, &account, true).await;
         assert_eq!(
-            leader.await.unwrap().unwrap(),
-            *account.public_key.public_key_bytes()
+            leader.await.unwrap().unwrap().as_bytes(),
+            account.public_key.public_key_bytes()
         );
         assert_eq!(
-            joined.await.unwrap().unwrap(),
-            *account.public_key.public_key_bytes()
+            joined.await.unwrap().unwrap().as_bytes(),
+            account.public_key.public_key_bytes()
         );
         assert_eq!(transport.sent_count(), 1);
         let backend = client.persistence_manager.backend();
@@ -132,7 +133,9 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
         assert!(
             backend
@@ -209,7 +212,7 @@ async fn cold_hosted_prekey_fetch_authenticates_and_persists_only_the_ordinary_a
                 PreKeyBundleUserNode::from_bundle(
                     jid.clone(),
                     &make_bundle(&device),
-                    Some(certificate),
+                    Some(crate::DeviceIdentityBytes::from_vec(certificate)),
                 )
                 .unwrap()
                 .into_node(),
@@ -254,7 +257,9 @@ async fn cold_hosted_prekey_fetch_authenticates_and_persists_only_the_ordinary_a
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
         assert!(
             backend
@@ -551,9 +556,11 @@ async fn group_identity_miss_yields_to_parked_and_stored_keys() {
             .group_identity_missing(&primary, generation, false)
             .await
     );
-    let key = *crate::test_utils::adv_test_account()
-        .public_key
-        .public_key_bytes();
+    let key = IdentityKeyBytes::from_bytes(
+        *crate::test_utils::adv_test_account()
+            .public_key
+            .public_key_bytes(),
+    );
     client.adv_bootstrap().park_identity_keys(
         client.signal_cache.identity_continuity.primary_snapshot(),
         generation,
@@ -585,7 +592,7 @@ async fn group_identity_miss_does_not_block_an_ordinary_bootstrap() {
     answer(&client, &iq_id(&bundle), &primary, account, true).await;
     assert_eq!(
         leader.await.unwrap().unwrap(),
-        *account.public_key.public_key_bytes()
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
     );
     client.signal_shutdown_sync();
 }
@@ -607,7 +614,10 @@ async fn group_identity_miss_cannot_cover_an_alias_learned_during_the_query() {
             answer_list(&client, &iq_id(&alias), vec![identity_user(&lid, account)]).await;
         }
     );
-    assert_eq!(result.unwrap(), *account.public_key.public_key_bytes());
+    assert_eq!(
+        result.unwrap(),
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
+    );
     client.signal_shutdown_sync();
 }
 
@@ -640,9 +650,11 @@ async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000429");
     refuse_group_lookup(&client, &transport, &primary, None).await;
-    let key = *crate::test_utils::adv_test_account()
-        .public_key
-        .public_key_bytes();
+    let key = IdentityKeyBytes::from_bytes(
+        *crate::test_utils::adv_test_account()
+            .public_key
+            .public_key_bytes(),
+    );
     let address = primary.to_protocol_address();
     let lock = client.session_lock_for(address.as_str()).await;
     let guard = lock.lock().await;
@@ -651,7 +663,7 @@ async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
     assert!(futures::poll!(&mut lookup).is_pending());
     client
         .signal_cache
-        .persist_identity_if_absent_or_equal(&address, &key, &*client.persistence_manager.backend())
+        .persist_identity_if_absent_or_equal(&address, key, &*client.persistence_manager.backend())
         .await
         .unwrap();
     drop(guard);
@@ -709,7 +721,7 @@ async fn absent_batch_decision(touch: AbsentBatchTouch) -> bool {
             .identity_continuity
             .primary_snapshot()
             .unwrap(),
-        mapping_epoch: client.lid_pn_cache.identity_continuity.snapshot().unwrap(),
+        mapping_epoch: client.lid_pn_cache.mapping_history_snapshot().unwrap(),
         topology_generation: client.device_topology.current(),
         answered_absent: true,
     };
@@ -977,7 +989,7 @@ async fn adv_bootstrap_cancelled_leader_allows_valid_joiner_to_take_over() {
     answer(&client, &id, &primary, &account, true).await;
     assert_eq!(
         joined.await.unwrap().unwrap(),
-        *account.public_key.public_key_bytes()
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
     );
     assert!(client.adv_bootstrap().flights.lock().unwrap().is_empty());
     client.signal_shutdown_sync();
@@ -1009,7 +1021,7 @@ async fn adv_bootstrap_rechecks_current_trust_and_connection_before_publication(
                 .signal_cache
                 .persist_identity_if_absent_or_equal(
                     &address,
-                    current.public_key.public_key_bytes(),
+                    IdentityKeyBytes::from_bytes(*current.public_key.public_key_bytes()),
                     &*client.persistence_manager.backend(),
                 )
                 .await
@@ -1027,8 +1039,16 @@ async fn adv_bootstrap_rechecks_current_trust_and_connection_before_publication(
             assert!(result.is_err());
             assert!(persisted.is_none());
         } else {
-            assert_eq!(result.unwrap(), *current.public_key.public_key_bytes());
-            assert_eq!(persisted, Some(*current.public_key.public_key_bytes()));
+            assert_eq!(
+                result.unwrap(),
+                IdentityKeyBytes::from_bytes(*current.public_key.public_key_bytes())
+            );
+            assert_eq!(
+                persisted,
+                Some(IdentityKeyBytes::from_bytes(
+                    *current.public_key.public_key_bytes()
+                ))
+            );
         }
         assert!(client.adv_bootstrap().flights.lock().unwrap().is_empty());
         client.signal_shutdown_sync();
@@ -1082,7 +1102,9 @@ async fn adv_bootstrap_owned_writer_keeps_primary_fence_after_caller_cancellatio
                 .load_identity(address.as_str())
                 .await
                 .unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
         client.signal_shutdown_sync();
     }
@@ -1265,7 +1287,7 @@ async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_refused(
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     answer(&client, &fallback_id, &primary, &account, true).await;
     let key = leader.await.unwrap().unwrap();
-    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(key.as_bytes(), account.public_key.public_key_bytes());
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
         Some(key)
@@ -1300,7 +1322,7 @@ async fn cold_pn_bootstrap_uses_trusted_lid_alias_when_phone_number_queries_are_
     answer(&client, &iq_id(&alias_identity), &lid, &account, true).await;
 
     let key = leader.await.unwrap().unwrap();
-    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(key.as_bytes(), account.public_key.public_key_bytes());
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
         Some(key)
@@ -1421,7 +1443,7 @@ async fn cold_pn_bootstrap_falls_back_to_the_phone_identity_when_the_lid_alias_r
     answer(&client, &iq_id(&identity), &primary, &account, true).await;
 
     let key = leader.await.unwrap().unwrap();
-    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(key.as_bytes(), account.public_key.public_key_bytes());
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
         Some(key)
@@ -1450,7 +1472,7 @@ async fn warm_pn_identity_short_circuits_the_lid_alias_lookup() {
             .ensure_adv_account_identity(&primary.with_device(7))
             .await
             .unwrap(),
-        *account.public_key.public_key_bytes()
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
     );
     assert_eq!(transport.sent_count(), 0);
     client.signal_shutdown_sync();
@@ -1514,9 +1536,94 @@ async fn cold_pn_batch_fetch_recovers_a_refused_primary_through_the_lid_alias() 
     );
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
-        Some(*account.public_key.public_key_bytes())
+        Some(IdentityKeyBytes::from_bytes(
+            *account.public_key.public_key_bytes()
+        ))
     );
     assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
+/// A LID companion whose alias is learned while its fetch is in flight,
+/// with the primary omitted from the reply, keys on the re-fetch and the
+/// recovered anchor lands in the LID slot: a caller whose locks bound no
+/// alias for the account validates the bundle against that slot instead
+/// of dropping it as unanchored.
+#[tokio::test]
+async fn cold_lid_batch_fetch_anchors_a_mid_fetch_alias_in_the_lid_slot() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000207");
+    let pn = Jid::pn("12025550207");
+    let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    // Learned mid-fetch: reciprocal mapping plus the PN slot's key, while
+    // the LID slot is still empty.
+    seed_lid_alias(&client, &pn, &primary).await;
+    client
+        .signal_cache
+        .put_identity(
+            &pn.to_protocol_address(),
+            account.public_key.public_key_bytes(),
+        )
+        .await;
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        None
+    );
+    answer_list(&client, &iq_id(&batch), vec![]).await;
+
+    // Both companions re-fetch: remembering the anchor for the first must
+    // not make the sibling read the filled slot as a reason to skip.
+    let refetch = decode_sent_iq(&transport, 1).await;
+    let refetched: Vec<_> = refetch
+        .get()
+        .get_optional_child("key")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(refetched.len(), 2);
+    assert!(refetched.contains(&companion) && refetched.contains(&sibling));
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![
+            companion_user(&account, &device, &companion, false),
+            companion_user(&account, &device, &sibling, false),
+        ],
+    )
+    .await;
+
+    let outcome = fetch.await.unwrap().unwrap();
+    assert!(outcome.bundles.contains_key(&sibling), "sibling keyed");
+    let bundle = outcome.bundles.get(&companion).expect("companion keyed");
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(IdentityKeyBytes::from_bytes(
+            *account.public_key.public_key_bytes()
+        ))
+    );
+    let bound_no_alias =
+        wacore::client::context::SessionLockGuard::with_anchors(vec![(primary.clone(), None)]);
+    <Client as wacore::client::context::SendContextResolver>::validate_prekey_account_identity(
+        &client,
+        &companion,
+        bundle,
+        &bound_no_alias,
+    )
+    .await
+    .expect("bundle validates against the anchored LID slot");
+    assert_eq!(transport.sent_count(), 2);
     client.signal_shutdown_sync();
 }
 
@@ -1617,7 +1724,9 @@ async fn cold_pn_bootstrap_rejects_a_key_whose_lid_alias_moved_during_the_query(
             .cached_adv_account_identity(&moved_lid)
             .await
             .unwrap(),
-        Some(*account.public_key.public_key_bytes())
+        Some(IdentityKeyBytes::from_bytes(
+            *account.public_key.public_key_bytes()
+        ))
     );
     client.signal_shutdown_sync();
 }
@@ -1684,7 +1793,9 @@ async fn cold_pn_batch_fetch_rejects_a_key_whose_lid_alias_moved_during_the_quer
             .cached_adv_account_identity(&moved_lid)
             .await
             .unwrap(),
-        Some(*account.public_key.public_key_bytes())
+        Some(IdentityKeyBytes::from_bytes(
+            *account.public_key.public_key_bytes()
+        ))
     );
     client.signal_shutdown_sync();
 }
@@ -1724,7 +1835,11 @@ async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_malforme
         let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         answer(&client, &fallback_id, &primary, &account, true).await;
         let key = leader.await.unwrap().unwrap();
-        assert_eq!(key, *account.public_key.public_key_bytes(), "{malformed}");
+        assert_eq!(
+            key.as_bytes(),
+            account.public_key.public_key_bytes(),
+            "{malformed}"
+        );
         assert_eq!(
             client.cached_adv_account_identity(&primary).await.unwrap(),
             Some(key),
@@ -1773,9 +1888,13 @@ fn companion_user(
             include_account_key,
         ),
     );
-    PreKeyBundleUserNode::from_bundle(companion.clone(), &bundle_for(device), Some(certificate))
-        .unwrap()
-        .into_node()
+    PreKeyBundleUserNode::from_bundle(
+        companion.clone(),
+        &bundle_for(device),
+        Some(crate::DeviceIdentityBytes::from_vec(certificate)),
+    )
+    .unwrap()
+    .into_node()
 }
 
 fn refused_user(jid: &Jid, code: &str) -> wacore_binary::Node {
@@ -1811,12 +1930,13 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000194");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     assert!(batch.get().get_optional_child("key").is_some());
@@ -1857,11 +1977,15 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
         .iter()
         .map(|user| user.attrs().optional_jid("jid").unwrap())
         .collect();
-    assert_eq!(refetched, vec![companion.clone()]);
+    // The recovered anchor also re-fetches the omitted sibling.
+    assert_eq!(refetched, vec![companion.clone(), sibling.clone()]);
     answer_list(
         &client,
         &iq_id(&refetch),
-        vec![companion_user(&account, &device, &companion, false)],
+        vec![
+            companion_user(&account, &device, &companion, false),
+            companion_user(&account, &device, &sibling, false),
+        ],
     )
     .await;
     let outcome = fetch.await.unwrap().unwrap();
@@ -1877,7 +2001,9 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
     );
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
-        Some(*account.public_key.public_key_bytes())
+        Some(IdentityKeyBytes::from_bytes(
+            *account.public_key.public_key_bytes()
+        ))
     );
     assert!(
         !outcome.rejected.iter().any(|entry| entry.jid == companion),
@@ -1962,12 +2088,13 @@ async fn cold_batch_fetch_keeps_companion_when_recovered_primary_matches_embedde
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000195");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     answer_list(
@@ -1982,13 +2109,24 @@ async fn cold_batch_fetch_keeps_companion_when_recovered_primary_matches_embedde
     let bundle_query = decode_sent_iq(&transport, 1).await;
     assert!(bundle_query.get().get_optional_child("key").is_some());
     answer(&client, &iq_id(&bundle_query), &primary, &account, true).await;
+    // The omitted sibling re-fetches under the recovered anchor.
+    let refetch = decode_sent_iq(&transport, 2).await;
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![companion_user(&account, &device, &sibling, false)],
+    )
+    .await;
     let outcome = fetch.await.unwrap().unwrap();
     assert!(outcome.bundles.contains_key(&companion));
+    assert!(outcome.bundles.contains_key(&sibling));
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
-        Some(*account.public_key.public_key_bytes())
+        Some(IdentityKeyBytes::from_bytes(
+            *account.public_key.public_key_bytes()
+        ))
     );
-    assert_eq!(transport.sent_count(), 2);
+    assert_eq!(transport.sent_count(), 3);
     client.signal_shutdown_sync();
 }
 
@@ -2148,12 +2286,13 @@ async fn cold_batch_fetch_does_not_recover_a_throttled_primary() {
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000196");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     answer_list(
@@ -2247,7 +2386,7 @@ async fn batched_cold_identity_keys_are_consumed_by_each_bootstrap() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(key, *account.public_key.public_key_bytes());
+        assert_eq!(key.as_bytes(), account.public_key.public_key_bytes());
         assert_eq!(
             client.cached_adv_account_identity(primary).await.unwrap(),
             Some(key)
@@ -2305,8 +2444,8 @@ async fn batched_identity_misses_fall_through_to_the_single_lookup() {
         )
         .await;
         assert_eq!(
-            leader.await.unwrap().unwrap(),
-            *account.public_key.public_key_bytes()
+            leader.await.unwrap().unwrap().as_bytes(),
+            account.public_key.public_key_bytes()
         );
     }
     client.signal_shutdown_sync();
@@ -2354,11 +2493,11 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         Some(7),
         3,
         wacore::time::Instant::now(),
-        [(primary.clone(), [1u8; 32])],
+        [(primary.clone(), IdentityKeyBytes::from_bytes([1u8; 32]))],
     );
     assert_eq!(
         registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
-        Some(([1u8; 32], Some(7)))
+        Some((IdentityKeyBytes::from_bytes([1u8; 32]), Some(7)))
     );
     assert_eq!(
         registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
@@ -2369,7 +2508,7 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         Some(7),
         3,
         wacore::time::Instant::now(),
-        [(primary.clone(), [2u8; 32])],
+        [(primary.clone(), IdentityKeyBytes::from_bytes([2u8; 32]))],
     );
     registry
         .parked
@@ -2392,7 +2531,7 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         Some(7),
         3,
         wacore::time::Instant::now(),
-        [(primary.clone(), [3u8; 32])],
+        [(primary.clone(), IdentityKeyBytes::from_bytes([3u8; 32]))],
     );
     assert_eq!(
         registry.parked_identity_epoch(&primary, 4, wacore::time::Instant::now()),
@@ -2406,7 +2545,7 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
     );
     assert_eq!(
         registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
-        Some(([3u8; 32], Some(7))),
+        Some((IdentityKeyBytes::from_bytes([3u8; 32]), Some(7))),
         "a generation-mismatched take leaves the parked key for its own connection"
     );
 }
@@ -2437,7 +2576,7 @@ async fn retired_scope_does_not_consume_parked_identity_key_in_identity_query() 
         parked_epoch,
         generation,
         client.runtime.monotonic_time(),
-        [(primary.clone(), [9u8; 32])],
+        [(primary.clone(), IdentityKeyBytes::from_bytes([9u8; 32]))],
     );
 
     client.advance_generation_for_test(1, Ordering::SeqCst);
@@ -2490,7 +2629,7 @@ async fn retired_scope_generation_does_not_consume_replacement_parked_key() {
         parked_epoch,
         replacement_generation,
         client.runtime.monotonic_time(),
-        [(primary.clone(), [3u8; 32])],
+        [(primary.clone(), IdentityKeyBytes::from_bytes([3u8; 32]))],
     );
 
     let taken = client
@@ -2543,7 +2682,10 @@ async fn scope_binding_loss_does_not_consume_parked_identity_key() {
         parked_epoch,
         generation,
         client.runtime.monotonic_time(),
-        [(lid.clone(), [4u8; 32]), (lid_direct.clone(), [5u8; 32])],
+        [
+            (lid.clone(), IdentityKeyBytes::from_bytes([4; 32])),
+            (lid_direct.clone(), IdentityKeyBytes::from_bytes([5; 32])),
+        ],
     );
     assert!(scope.is_live(&client), "scope starts live");
 
@@ -2649,8 +2791,8 @@ async fn parked_key_is_discarded_when_the_account_identity_changed() {
     )
     .await;
     assert_eq!(
-        leader.await.unwrap().unwrap(),
-        *accounts[0].public_key.public_key_bytes()
+        leader.await.unwrap().unwrap().as_bytes(),
+        accounts[0].public_key.public_key_bytes()
     );
 
     // The untouched member still consumes its parked key with no IQ.
@@ -2658,7 +2800,7 @@ async fn parked_key_is_discarded_when_the_account_identity_changed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(key, *accounts[1].public_key.public_key_bytes());
+    assert_eq!(key.as_bytes(), accounts[1].public_key.public_key_bytes());
     assert_eq!(transport.sent_count(), 3);
     client.signal_shutdown_sync();
 }
@@ -2696,7 +2838,7 @@ async fn parked_key_under_lid_alias_bootstraps_the_phone_number() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(key, *accounts[0].public_key.public_key_bytes());
+    assert_eq!(key.as_bytes(), accounts[0].public_key.public_key_bytes());
     assert_eq!(
         client.cached_adv_account_identity(&phone).await.unwrap(),
         Some(key)
@@ -2752,7 +2894,9 @@ async fn parked_cold_identities_persist_in_one_batch() {
     for (member, account) in members.iter().zip(&accounts) {
         assert_eq!(
             client.cached_adv_account_identity(member).await.unwrap(),
-            Some(*account.public_key.public_key_bytes()),
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            )),
             "{member} anchors from the batch persist"
         );
     }
@@ -2812,7 +2956,9 @@ async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
     for (member, account) in primaries[1..].iter().zip(&accounts[1..]) {
         assert_eq!(
             client.cached_adv_account_identity(member).await.unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
     }
 
@@ -2830,8 +2976,8 @@ async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
     )
     .await;
     assert_eq!(
-        leader.await.unwrap().unwrap(),
-        *accounts[0].public_key.public_key_bytes()
+        leader.await.unwrap().unwrap().as_bytes(),
+        accounts[0].public_key.public_key_bytes()
     );
     client.signal_shutdown_sync();
 }

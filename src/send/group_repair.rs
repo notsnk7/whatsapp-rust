@@ -22,7 +22,7 @@ impl GroupIdentitySnapshot {
     pub(crate) fn capture(client: &Client) -> Self {
         Self {
             signal: client.signal_cache.identity_continuity.snapshot(),
-            aliases: client.lid_pn_cache.identity_continuity.snapshot(),
+            aliases: client.lid_pn_cache.mapping_history_snapshot(),
         }
     }
 
@@ -33,8 +33,18 @@ impl GroupIdentitySnapshot {
             .unchanged_for(self.signal, [])
             && client
                 .lid_pn_cache
-                .identity_continuity
-                .unchanged_for(self.aliases, [])
+                .mapping_history_unchanged_for(self.aliases, [])
+    }
+
+    pub(super) fn unchanged_signal_for<'a>(
+        &self,
+        client: &Client,
+        users: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        client
+            .signal_cache
+            .identity_continuity
+            .unchanged_for(self.signal, users)
     }
 
     pub(super) async fn unchanged_for(&self, client: &Client, user: &str) -> bool {
@@ -58,9 +68,7 @@ impl GroupIdentitySnapshot {
             .signal_cache
             .identity_continuity
             .unchanged_for(self.signal, users.into_iter().flatten())
-            && cache
-                .identity_continuity
-                .unchanged_for(self.aliases, users.into_iter().flatten())
+            && cache.mapping_history_unchanged_for(self.aliases, users.into_iter().flatten())
     }
 }
 
@@ -69,7 +77,7 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) connection_generation: u64,
     pub(crate) identity: GroupIdentitySnapshot,
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
-    pub(crate) message_secret: Option<[u8; 32]>,
+    pub(crate) message_secret: Option<wacore::types::message_secret::MessageSecret>,
     pub(crate) addressing_mode: AddressingMode,
     /// The sending chain this stanza distributed, when it
     /// distributed at all. A rollback that pends its cold cleanup
@@ -80,9 +88,16 @@ pub(crate) struct GroupSendSnapshot {
     /// settles debt pended before it was sent, never a forget
     /// requested after.
     pub(crate) pending_seq: u64,
+    /// Canonical proto bytes already serialized for this send,
+    /// retained for phash repair and for the single retry-record
+    /// write on the accepted ack.
+    pub(crate) retry_payload: Option<Arc<Vec<u8>>>,
+    /// Capacity permit reserved before publication; the accepted
+    /// ack transfers it to the single owning writer.
+    pub(crate) audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
-pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
+pub(crate) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
 
 impl wacore::socket::noise_socket::SendObserver for RepairPublication {
     fn should_discard(&self) -> bool {
@@ -452,7 +467,8 @@ impl Client {
         };
         // WA Web leaves schedule metadata off group phash repairs. The
         // recipient keeps the sealed envelope pending for the MEX reveal.
-        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(&bytes);
+        let stripped = crate::retry::strip_group_audience(&bytes).unwrap_or(&bytes);
+        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(stripped);
         let message = waproto::codec::message_decode(payload)?;
         let media = scheduled.map_or_else(
             || wacore::send::media_type_from_message(&message),
@@ -465,9 +481,7 @@ impl Client {
         let devices = wacore::send::ResolvedDmDevices::new(delta, own_pn, snapshot.lid.as_ref());
         let addresses = self.resolve_encryption_jids(devices.devices()).await;
         self.ensure_e2e_sessions_resolved(&addresses).await?;
-        let mut keys = addresses.clone();
-        super::sort_session_lock_keys(&mut keys);
-        let guards = self.session_guards_for(&keys).await;
+        let (guards, anchor_guard) = self.lock_selected_addresses(&addresses, &[]).await;
         if !sent.identity.has_history(self) {
             return Ok(());
         }
@@ -476,7 +490,7 @@ impl Client {
             .filter(|_| scheduled.is_none())
             .map(|secret| {
                 let mut proto_ = waproto::whatsapp::MessageContextInfo::default();
-                proto_.message_secret = Some(secret.to_vec());
+                proto_.message_secret = Some(secret.as_bytes().to_vec());
                 proto_.reporting_token_version =
                     Some(wacore::reporting_token::REPORTING_TOKEN_VERSION);
                 proto_
@@ -531,11 +545,12 @@ impl Client {
                     self.as_ref(),
                     &eligible_targets,
                     plaintext,
-                    wacore::send::should_hide_decrypt_fail_for_send(edit.as_ref(), &message),
+                    wacore::send::decrypt_fail_visibility_for_send(edit.as_ref(), &message),
                     media,
                     &mut participants,
                     Some(&eligible_addresses),
-                    false,
+                    wacore::send::PqFanout::ClassicOnly,
+                    anchor_guard.clone(),
                 )
                 .await?;
                 prekey |= summary.includes_prekey_message;
@@ -584,7 +599,7 @@ impl Client {
         )? {
             children.push(
                 wacore_binary::builder::NodeBuilder::new("device-identity")
-                    .bytes(identity)
+                    .bytes(identity.into_vec())
                     .build(),
             );
         }
@@ -603,8 +618,9 @@ impl Client {
         // Pin publication to the socket that owned the ack, even if reconnect races this poll.
         let plaintext = self.marshal_node_for_send(node.children(children).build())?;
         let observer = scheduled.and(reservation).map(|reservation| {
-            Box::new(RepairPublication(Arc::clone(reservation)))
-                as Box<dyn wacore::socket::noise_socket::SendObserver>
+            Box::new(crate::send_observer::InternalSendObserver::Repair(
+                RepairPublication(Arc::clone(reservation)),
+            )) as Box<dyn wacore::socket::noise_socket::SendObserver>
         });
         let receiver = socket
             .enqueue_send_observed(bytes::Bytes::from(plaintext), observer)
@@ -639,6 +655,8 @@ mod tests {
             addressing_mode: AddressingMode::Pn,
             chain: None,
             pending_seq: 0,
+            retry_payload: None,
+            audience_permit: None,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
@@ -863,8 +881,9 @@ mod tests {
             phash: None,
             raw_id: Some(1),
         };
+        let lookup = client.resolve_lookup_keys("15550000001").await;
         client
-            .clear_device_record("15550000001", "s.whatsapp.net", &record)
+            .clear_device_record("15550000001", &lookup, &record)
             .await;
         assert!(!sent.unchanged_for(&client, "15550000001").await);
         assert!(!sent.unchanged_for(&client, "100000000000001").await);
@@ -1017,8 +1036,15 @@ mod tests {
             } else {
                 None
             };
-            let repair =
-                client.repair_group_message(&group, "CONTINUITY", *sent, None, generation, None);
+            let fallback = sent.retry_payload.clone();
+            let repair = client.repair_group_message(
+                &group,
+                "CONTINUITY",
+                *sent,
+                fallback,
+                generation,
+                None,
+            );
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

@@ -503,17 +503,20 @@ async fn cold_resolve_fetches_only_users_no_flight_covers() {
 }
 
 fn hosted_wire_response(user: &Jid) -> wacore_binary::Node {
-    let mut signed =
-        waproto::codec::adv_signed_key_index_list_decode(&signed_key_index_bytes(vec![1], 1))
-            .unwrap();
+    let mut signed = waproto::codec::adv_signed_key_index_list_decode(
+        signed_key_index_bytes(vec![1], 1).as_slice(),
+    )
+    .unwrap();
     signed.account_signature_key = Some(
         crate::test_utils::adv_test_account()
             .public_key
             .public_key_bytes()
             .to_vec(),
     );
-    let bytes = waproto::codec::adv_signed_key_index_list_to_vec(&signed);
-    assert!(wacore::adv::verify_hosted_key_index_list(&bytes).is_some());
+    let bytes = crate::SignedKeyIndexBytes::from_vec(
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+    );
+    assert!(wacore::adv::verify_hosted_key_index_list(bytes.as_slice()).is_some());
     adv_wire_response_with_hosting(user, bytes, 2, true)
 }
 
@@ -1742,6 +1745,7 @@ async fn cold_fetch_shares_the_dm_claim_and_scopes_refusals_to_the_remaining_use
             None,
             None,
             &mut devices,
+            None,
         ));
         let iq = tokio::select! {
             _ = &mut fetch => panic!("fetch completed before the reply"),

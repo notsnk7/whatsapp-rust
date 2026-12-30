@@ -47,7 +47,13 @@ Use `ProtocolNode::try_from_node_ref` as the parser and `IqSpec` to pair a
 request with its response. Constructors borrow `&Jid`; SDK callers use
 `client.execute(Spec::new(&jid))`. Node helpers in `wacore/src/iq/node.rs`
 keep missing-field errors consistent. See `groups.rs` and `blocklist.rs` for
-complete implementations. Child-bearing nodes need explicit implementations.
+complete implementations. Every `ProtocolNode` impl derives: the derive
+spells each child rule at the field (`lenient` skipping, `container`,
+`requires` sibling gates, `presence_pair` enums, bounded/strict attributes,
+tag aliases), field declaration order is wire and validation order, and an
+unannotated field is a compile error, so no decision is encoded silently.
+A shape with no generic form uses the named `with_parse`/`with_emit` codec
+at the field instead of a hand-written impl.
 Streaming responses implement `IqStreamSpec`; their streaming and tree parsers
 must agree. Extend the existing encode fast path instead of adding another.
 
@@ -133,6 +139,33 @@ open implementation points. Required trait methods and tighter thread bounds
 break implementers. Add defaults only when absence has an honest, safe meaning;
 never replace atomic persistence with sequential writes or silently accept an
 unsupported capability. Batch overrides inherit the owning method's contracts.
+
+## Dynamic dispatch boundaries
+
+Trait objects exist only where the implementer is not known at compile time
+or where erasure is the measured size win. Everything else is a closed enum
+or a generic parameter:
+
+- Host/plugin boundary (open by design): `Runtime`, `Transport` and its
+  factory, `HttpClient`, storage `Backend` and the Signal stores,
+  `EventHandler`, admission/durability hooks, plugin interceptors, and the
+  VoIP media/backend/codec ports. A host supplies these; the core cannot
+  enumerate them.
+- Measured erasure: `CloneableSessionStore`/`CloneableIdentityStore` in the
+  send fan-out keep the encrypt tree to a single instantiation instead of
+  one copy per concrete adapter set. `ReceivePlaintextCommit` stays erased
+  for the same reason: an associated type would force every erased store to
+  name the host commit type and monomorphize that tree per commit.
+- Closed internal sets: the SDK's send observers are the
+  `InternalSendObserver` enum, coerced to `dyn SendObserver` only at the
+  `wacore` socket job that cannot name the SDK's types; STUN transaction ids
+  are the `TxIdSource` enum (host RNG function or deterministic counter);
+  the app-state mutation-persistence hook is the `AppStateProcessor<P>`
+  generic parameter.
+
+Adding a `dyn` inside the SDK or core needs one of the first two reasons,
+named at the definition site. A finite internal set gets an enum; a single
+known implementer gets a generic or the concrete type.
 
 ## Session transitions and host completions
 

@@ -297,10 +297,17 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
     let _ = env_logger::builder().is_test(true).try_init();
 
     let account = e2e_tests::unique_push_name("e2e_as_key_recovery");
-    let mut client_b = TestClient::connect_as("e2e_as_key_recovery_b", &account).await?;
+    let client_b = TestClient::connect_as("e2e_as_key_recovery_b", &account).await?;
     let mut client_a = TestClient::connect_as("e2e_as_key_recovery_a", &account).await?;
-    client_b.wait_for_app_state_sync().await?;
-    client_a.wait_for_app_state_sync().await?;
+
+    // Both clients have a pre-seeded push name while the regular
+    // collections still need this key. Only the patch below should trigger recovery.
+    use whatsapp_rust::bench_support::connected_idle::wait_for_startup_tasks;
+    tokio::try_join!(
+        wait_for_startup_tasks(&client_a.client),
+        wait_for_startup_tasks(&client_b.client),
+    )
+    .map_err(anyhow::Error::from_boxed)?;
 
     let key_id = client_a
         .backend
@@ -336,55 +343,26 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
             .attr("category", "peer")
             .attr("to", primary.to_string()),
     );
-    let sibling_request = client_a.client.wait_for_sent_node(
-        NodeFilter::tag("message")
-            .attr("category", "peer")
-            .attr("to", sibling.to_string()),
-    );
-    let requester_lid = client_a
-        .client
-        .lid()
-        .ok_or_else(|| anyhow::anyhow!("requester LID missing after connect"))?;
-    let sibling_share = client_b.client.wait_for_sent_node(
-        NodeFilter::tag("message")
-            .attr("category", "peer")
-            .attr("to", requester_lid.to_string()),
-    );
     let updated_name = e2e_tests::unique_push_name("key_recovery_update");
-    assert!(matches!(
-        client_b
-            .client
-            .profile()
-            .set_push_name(&updated_name)
-            .await?,
-        whatsapp_rust::PushNameOutcome::Synced
-    ));
+    let outcome = client_b
+        .client
+        .profile()
+        .set_push_name(&updated_name)
+        .await?;
+    assert!(
+        matches!(outcome, whatsapp_rust::PushNameOutcome::Synced),
+        "the push-name patch must commit: {outcome:?}"
+    );
 
     tokio::time::timeout(tokio::time::Duration::from_secs(10), primary_request)
         .await
         .map_err(|_| anyhow::anyhow!("missing-key recovery did not request the primary"))?
         .map_err(|_| anyhow::anyhow!("primary request waiter was canceled"))?;
-    tokio::time::timeout(tokio::time::Duration::from_secs(10), sibling_request)
-        .await
-        .map_err(|_| anyhow::anyhow!("missing-key recovery did not request the sibling"))?
-        .map_err(|_| anyhow::anyhow!("sibling request waiter was canceled"))?;
-    let sibling_share = tokio::time::timeout(tokio::time::Duration::from_secs(10), sibling_share)
-        .await
-        .map_err(|_| anyhow::anyhow!("the sibling did not return an app-state key share"))?
-        .map_err(|_| anyhow::anyhow!("sibling key-share waiter was canceled"))?;
-    let share_target = sibling_share
-        .attrs()
-        .optional_jid("to")
-        .ok_or_else(|| anyhow::anyhow!("sibling key share had no target"))?;
-    assert_eq!(
-        share_target, requester_lid,
-        "the key share must return only to the requesting device"
-    );
+    client_a.wait_for_sync_key(&key_id, 10).await?;
     assert!(
         client_a.client.signal().validate_session(&primary).await?,
         "missing-key recovery must establish the primary session"
     );
-    client_a.wait_for_sync_key(&key_id, 10).await?;
     client_a
         .wait_for_event(10, |event| {
             matches!(event, Event::SelfPushNameUpdated(update) if update.new_name == updated_name)

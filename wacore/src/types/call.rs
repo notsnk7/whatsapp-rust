@@ -133,6 +133,36 @@ impl VideoState {
     }
 }
 
+/// Whether a call carries video from the start or is audio-only. The
+/// stanza builders take this instead of a bare `video` bool so an
+/// audio/video swap cannot hide among the other builder flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CallMedia {
+    Audio,
+    Video,
+}
+
+impl CallMedia {
+    pub fn is_video(self) -> bool {
+        self == Self::Video
+    }
+
+    /// Boundary conversion for parsed stanza facts and session state,
+    /// which still spell this as a bool.
+    pub fn from_is_video(is_video: bool) -> Self {
+        if is_video { Self::Video } else { Self::Audio }
+    }
+}
+
+/// Whether an answer targets the peer directly or the group call node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnswerScope {
+    Direct,
+    Group,
+}
+
 /// Fields kept per-variant (not a shared `BasicCallMeta`) so the `serde` shape
 /// mirrors the stanza 1:1 for downstream JS consumers.
 ///
@@ -301,61 +331,84 @@ impl CallAction {
     }
 }
 
-#[derive(Debug, Clone, Serialize, bon::Builder)]
+/// Whether an `<offer>` is live or the server's record of a call that has
+/// already ended (`is_call_ended="1"`). WA Web routes an ended offer as
+/// stale and never rings it (`WAWebVoipIncomingOfferRoute`).
+///
+/// The terminate reason exists only on the ended form, so a live offer
+/// cannot carry one: `accepted_elsewhere`/`rejected_elsewhere` mean another
+/// of this account's devices dealt with the call, so ingress surfaces
+/// [`CallEndedElsewhere`] instead of a missed call -- the same outcome the
+/// live `<terminate reason=...>` form produces.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum OfferState {
+    #[default]
+    Live,
+    Ended {
+        /// The `<offer>`'s `terminate_reason`, or the one on its
+        /// `<terminate_hint>` child when present (WA Web's offer parser
+        /// reads the hint first). `None` when the server attached no reason.
+        terminate_reason: Option<String>,
+    },
+}
+
+impl OfferState {
+    #[inline]
+    pub fn is_ended(&self) -> bool {
+        matches!(self, Self::Ended { .. })
+    }
+
+    #[inline]
+    pub fn terminate_reason(&self) -> Option<&str> {
+        match self {
+            Self::Live => None,
+            Self::Ended { terminate_reason } => terminate_reason.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, bon::Builder)]
 #[non_exhaustive]
 pub struct IncomingCall {
     pub from: Jid,
     /// Stanza id; distinct from `CallAction::call_id`.
     pub stanza_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// Companion-routing metadata copied from the outer `<call>` wrapper.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub participant: Option<Jid>,
     /// Companion recipient metadata copied from the outer `<call>` wrapper.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient: Option<Jid>,
     /// Server timestamp, absent on mid-call `enc_rekey` stanzas that omit `t`.
     /// Key rotation is ordered by its transaction id and does not need a date.
-    #[serde(
-        with = "crate::time::serde_seconds_option",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub timestamp: Option<Timestamp>,
     pub offline: bool,
-    /// The `<offer>` carried `is_call_ended="1"`: the server's record of a call that has already
-    /// ended, not a live one. WA Web routes it as stale and never rings it
-    /// (`WAWebVoipIncomingOfferRoute`).
+    /// Whether this offer is live or already ended; see [`OfferState`].
+    /// Serializes as the historical `call_ended` / `terminate_reason` keys
+    /// (see the manual `Serialize` impl below).
     #[builder(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub call_ended: bool,
-    /// Why the already-ended offer ended: the `<offer>`'s `terminate_reason`, or the one on its
-    /// `<terminate_hint>` child when present (WA Web's offer parser reads the hint first).
-    /// `accepted_elsewhere`/`rejected_elsewhere` mean another of this account's devices dealt
-    /// with the call, so ingress surfaces [`CallEndedElsewhere`] instead of a missed call --
-    /// the same outcome the live `<terminate reason=...>` form produces. `None` on a live
-    /// offer and when the server attached no reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminate_reason: Option<String>,
+    pub offer_state: OfferState,
     /// Seconds the stanza waited in the server's offline queue: the `<call>`
     /// wrapper's `e` attribute. WA Web reads it as a time and names the parsed
     /// value `queuedMs` (`WAWebVoipCallOfferStanzaParser`); it is not a
     /// timestamp. `None` when absent, which WA Web treats as zero.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_secs: Option<u64>,
     pub action: CallAction,
     /// Peer measurements retained as metadata, never as trusted transport destinations.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_latency: Option<Box<super::relay_latency::RelayLatencyReport>>,
     /// The offer's `username` attribute, used to enforce calling phone-number
     /// privacy before learning a LID/PN mapping. Kept on this extensible payload
     /// rather than adding a field to the public `CallAction::Offer` variant.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_username: Option<String>,
+    /// Lightweight group audio offer (WAWebVoipCallOfferStanzaParser).
+    /// Check [`Self::is_voice_chat_announcement`] before showing answer controls.
+    /// Human-readable events include this flag and any silence reason for lightweight
+    /// offers. Positional binary formats keep the original field sequence.
+    #[builder(default)]
+    pub is_lightweight: bool,
+    pub silence_reason: Option<String>,
     /// The rotation the sending device announced on this stanza's `<video>`
     /// child, in `0..=3`. Only an `<offer>` and an `<accept>` carry one; `None`
     /// everywhere else, and for a stanza whose value was out of range.
@@ -372,14 +425,11 @@ pub struct IncomingCall {
     /// `Event` stability policy reserves for a payload that has to grow.
     ///
     /// [`Accept`]: CallAction::Accept
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_orientation: Option<u8>,
     /// Group snapshot embedded in an initial offer or active-call invitation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<Box<GroupCallUpdate>>,
     /// Registry generation assigned before the offer is dispatched. This is internal routing
     /// metadata, not part of the serialized event payload.
-    #[serde(skip)]
     #[builder(skip)]
     pub(crate) ringing_generation: Option<u64>,
     /// Media material from an `<offer>` (the encrypted callKey + parsed relay), captured by the
@@ -395,9 +445,93 @@ pub struct IncomingCall {
     /// alternative -- the type carries a parsed `RelayData`, so making it always present would
     /// link the relay parser into every build.
     #[cfg(feature = "voip-control")]
-    #[serde(skip)]
     #[builder(skip)]
     pub(crate) media: Option<Box<MediaOffer>>,
+}
+
+/// Manual so `offer_state` expands to the historical `call_ended` /
+/// `terminate_reason` keys inside a struct of known length. A
+/// `#[serde(flatten)]` field would turn the payload into a map of unknown
+/// length (`serialize_map(None)`), which the non-self-describing formats
+/// the event API supports (bincode, postcard) reject outright -- every
+/// incoming call would fail to serialize there. Field order, the
+/// skip-if-absent set and the `Some` markers on present optional fields
+/// match the derived form this replaces, so both the JSON keys and the
+/// positional binary sequence are unchanged.
+impl Serialize for IncomingCall {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let terminate_reason = self.offer_state.terminate_reason();
+        let voice = serializer.is_human_readable() && self.is_lightweight;
+        let len = 4
+            + usize::from(voice)
+            + usize::from(voice && self.silence_reason.is_some())
+            + usize::from(self.notify.is_some())
+            + usize::from(self.platform.is_some())
+            + usize::from(self.version.is_some())
+            + usize::from(self.participant.is_some())
+            + usize::from(self.recipient.is_some())
+            + usize::from(self.timestamp.is_some())
+            + usize::from(self.offer_state.is_ended())
+            + usize::from(terminate_reason.is_some())
+            + usize::from(self.queued_secs.is_some())
+            + usize::from(self.relay_latency.is_some())
+            + usize::from(self.caller_username.is_some())
+            + usize::from(self.video_orientation.is_some())
+            + usize::from(self.group.is_some());
+        let mut state = serializer.serialize_struct("IncomingCall", len)?;
+        state.serialize_field("from", &self.from)?;
+        state.serialize_field("stanza_id", &self.stanza_id)?;
+        if self.notify.is_some() {
+            state.serialize_field("notify", &self.notify)?;
+        }
+        if self.platform.is_some() {
+            state.serialize_field("platform", &self.platform)?;
+        }
+        if self.version.is_some() {
+            state.serialize_field("version", &self.version)?;
+        }
+        if self.participant.is_some() {
+            state.serialize_field("participant", &self.participant)?;
+        }
+        if self.recipient.is_some() {
+            state.serialize_field("recipient", &self.recipient)?;
+        }
+        if let Some(timestamp) = self.timestamp {
+            state.serialize_field("timestamp", &Some(timestamp.as_secs()))?;
+        }
+        state.serialize_field("offline", &self.offline)?;
+        if self.offer_state.is_ended() {
+            state.serialize_field("call_ended", &true)?;
+            if let Some(reason) = terminate_reason {
+                state.serialize_field("terminate_reason", &Some(reason))?;
+            }
+        }
+        if self.queued_secs.is_some() {
+            state.serialize_field("queued_secs", &self.queued_secs)?;
+        }
+        state.serialize_field("action", &self.action)?;
+        if self.relay_latency.is_some() {
+            state.serialize_field("relay_latency", &self.relay_latency)?;
+        }
+        if self.caller_username.is_some() {
+            state.serialize_field("caller_username", &self.caller_username)?;
+        }
+        if self.video_orientation.is_some() {
+            state.serialize_field("video_orientation", &self.video_orientation)?;
+        }
+        if self.group.is_some() {
+            state.serialize_field("group", &self.group)?;
+        }
+        if voice {
+            state.serialize_field("is_lightweight", &true)?;
+            if let Some(reason) = &self.silence_reason {
+                state.serialize_field("silence_reason", reason)?;
+            }
+        }
+        state.end()
+    }
 }
 
 /// A call that must NOT ring: surfaced instead of [`IncomingCall`] so a consumer cannot auto-accept
@@ -500,6 +634,30 @@ pub enum ElsewhereOutcome {
 const STALE_OFFER_QUEUED_SECS: u64 = 30;
 
 impl IncomingCall {
+    /// A silent announcement must never replace an answerable offer with the same id.
+    pub fn is_voice_chat_announcement(&self) -> bool {
+        let CallAction::Offer { joinable, .. } = &self.action else {
+            return false;
+        };
+        self.is_lightweight
+            && (!joinable
+                || self.group.is_none()
+                || matches!(
+                    self.silence_reason.as_deref(),
+                    Some("vc_init" | "vc_wave" | "vc_wave_all" | "lightweight" | "wave")
+                ))
+    }
+
+    /// Whether the server marked this offer already ended.
+    pub fn is_call_ended(&self) -> bool {
+        self.offer_state.is_ended()
+    }
+
+    /// Why an already-ended offer ended; `None` on a live offer.
+    pub fn terminate_reason(&self) -> Option<&str> {
+        self.offer_state.terminate_reason()
+    }
+
     /// Whether this offer sat in the offline queue too long to ring. This is
     /// the queued-time half of WA Web's freshness test; the server's
     /// `offline` flag alone does not decide it, so an offer replayed a few
@@ -513,7 +671,7 @@ impl IncomingCall {
     /// `is_call_ended`, or it waited too long in the offline queue
     /// ([`Self::queued_too_long`]).
     pub fn is_stale_offer(&self) -> bool {
-        self.call_ended || self.queued_too_long()
+        self.offer_state.is_ended() || self.queued_too_long()
     }
 
     /// Attach the exact ringing generation to a dispatched offer.
@@ -579,5 +737,45 @@ impl IncomingCall {
             .offline(false)
             .action(action)
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn incoming(offer_state: OfferState) -> IncomingCall {
+        IncomingCall::builder()
+            .from("5511999999999@s.whatsapp.net".parse().unwrap())
+            .stanza_id("STANZA".to_string())
+            .timestamp(Timestamp::from_secs(1_700_000_000).unwrap())
+            .offline(false)
+            .offer_state(offer_state)
+            .action(CallAction::RelayLatency {
+                call_id: "CALL".to_string(),
+                call_creator: "5511999999999@s.whatsapp.net".parse().unwrap(),
+            })
+            .build()
+    }
+
+    #[test]
+    fn live_offer_serializes_without_ended_keys() {
+        let json = serde_json::to_value(incoming(OfferState::Live)).unwrap();
+        assert!(json.get("call_ended").is_none());
+        assert!(json.get("terminate_reason").is_none());
+        assert!(json.get("offer_state").is_none());
+        assert_eq!(json["timestamp"], serde_json::json!(1_700_000_000_i64));
+        assert_eq!(json["offline"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn ended_offer_serializes_historical_ended_keys() {
+        let json = serde_json::to_value(incoming(OfferState::Ended {
+            terminate_reason: Some("timeout".to_string()),
+        }))
+        .unwrap();
+        assert_eq!(json["call_ended"], serde_json::json!(true));
+        assert_eq!(json["terminate_reason"], serde_json::json!("timeout"));
+        assert!(json.get("offer_state").is_none());
     }
 }

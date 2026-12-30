@@ -55,9 +55,9 @@ fn encrypt_snapshot_fixture(bytes: &[u8]) -> (wa::ExternalBlobReference, Vec<u8>
     let encrypted = wacore::upload::encrypt_media(bytes, MediaType::AppState).unwrap();
     let mut reference = wa::ExternalBlobReference::default();
     reference.direct_path = Some("/synthetic-snapshot".into());
-    reference.media_key = Some(encrypted.media_key.to_vec());
-    reference.file_sha256 = Some(encrypted.file_sha256.to_vec());
-    reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    reference.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+    reference.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+    reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
     reference.file_size_bytes = Some(bytes.len() as u64);
     (reference, encrypted.data_to_upload)
 }
@@ -122,7 +122,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
     use waproto::protobuf::Message as _;
 
     let name = WAPatchName::Regular;
-    let key_id = b"snapshot-key";
+    let key_id = crate::AppStateKeyId::from_vec(b"snapshot-key".to_vec());
     let key_data = [5; 32];
     let keys = wacore::appstate::keys::expand_app_state_keys(&key_data);
     for snapshot_version in [42, 43] {
@@ -132,8 +132,9 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
         };
         let mut snapshot = wa::SyncdSnapshot::default();
         snapshot.version.get_or_insert_default().version = Some(snapshot_version);
-        snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
-        snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+        snapshot.key_id.get_or_insert_default().id = Some(key_id.as_slice().to_vec());
+        snapshot.mac =
+            Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
         let (reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
@@ -156,8 +157,8 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
                 name.as_str(),
                 HashState {
                     version: 42,
-                    hash: [7; 128],
-                    bootstrapped: true,
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -165,9 +166,9 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
             .unwrap();
         backend
             .set_sync_key(
-                key_id,
+                &key_id,
                 AppStateSyncKey {
-                    key_data: key_data.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
                 },
             )
@@ -381,7 +382,11 @@ async fn oversized_declared_blob_fails_before_http_with_either_adapter() {
         let processor = client.get_app_state_processor();
         let resolve = external_blob_resolver(&blobs);
         let error = processor
-            .process_parsed_patch_list(list(reference), &resolve, true)
+            .process_parsed_patch_list(
+                list(reference),
+                &resolve,
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .expect_err("resource failure must reach the processor");
         assert!(error_sources(&error).any(|cause| matches!(
@@ -487,6 +492,11 @@ async fn cancelling_active_prefetch_stops_io_and_releases_its_reservation() {
     struct ObservedRuntime(mpsc::Sender<()>);
     #[async_trait::async_trait]
     impl Runtime for ObservedRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn yield_now(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
             crate::TokioRuntime.yield_now()
         }
@@ -610,6 +620,9 @@ fn blob_budget_is_lazy_and_shared_between_callers() {
     assert_eq!(first.used(), 0);
 }
 
+#[path = "download_memory_tests/bootstrap.rs"]
+mod bootstrap;
+
 struct RoutedBlobHttp {
     routes: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
 }
@@ -647,7 +660,7 @@ fn signed_snapshot_fixture(
     let mut snapshot = wa::SyncdSnapshot::default();
     snapshot.version.get_or_insert_default().version = Some(version);
     snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
-    snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+    snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
     let (mut reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
     reference.direct_path = Some(format!("/blob-{}", name.as_str()));
     (reference, body)
@@ -697,9 +710,9 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     ] {
         backend
             .set_sync_key(
-                key_id,
+                &crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 AppStateSyncKey {
-                    key_data: key_data.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
                 },
             )
@@ -711,41 +724,15 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
             WAPatchName::RegularHigh.as_str(),
             HashState {
                 version: 3,
-                hash: [7; 128],
-                bootstrapped: true,
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )
         .await
         .unwrap();
 
-    async fn answer_sync(
-        client: &Arc<Client>,
-        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
-        frame: usize,
-        collections: &[(WAPatchName, Vec<u8>)],
-    ) {
-        let request = crate::test_utils::decode_sent_iq(transport, frame).await;
-        let id = request.get().attrs().optional_string("id").unwrap();
-        let children: Vec<_> = collections
-            .iter()
-            .map(|(name, reference)| {
-                NodeBuilder::new("collection")
-                    .attr("name", name.as_str())
-                    .children([NodeBuilder::new("snapshot")
-                        .bytes(reference.clone())
-                        .build()])
-                    .build()
-            })
-            .collect();
-        let response = NodeBuilder::new("iq")
-            .attr("type", "result")
-            .attr("id", id.as_ref())
-            .attr("from", "s.whatsapp.net")
-            .children([NodeBuilder::new("sync").children(children).build()])
-            .build();
-        crate::test_utils::answer_iq(client, &id, &response).await;
-    }
+    use bootstrap::answer_sync;
 
     // The refused collection answers first, so applying the valid sibling
     // proves the round continued past it.
@@ -753,7 +740,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     let round = Box::pin(client.sync_collections_batched_inner(
         vec![WAPatchName::RegularHigh, WAPatchName::RegularLow],
         client.sync_scope(None),
-        false,
+        Default::default(),
         &mut outcome,
         None,
         false,
@@ -798,9 +785,9 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     }
     backend
         .set_sync_key(
-            b"high-key-2",
+            &crate::AppStateKeyId::from_vec(b"high-key-2".to_vec()),
             AppStateSyncKey {
-                key_data: [9; 32].to_vec(),
+                key_data: crate::AppStateKeyData::from_vec(vec![9; 32]),
                 ..Default::default()
             },
         )
@@ -810,7 +797,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     let round = Box::pin(client.sync_collections_batched_inner(
         vec![WAPatchName::RegularHigh],
         client.sync_scope(None),
-        false,
+        Default::default(),
         &mut outcome,
         None,
         false,
@@ -903,9 +890,9 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
     ] {
         backend
             .set_sync_key(
-                key_id,
+                &crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 AppStateSyncKey {
-                    key_data: key_data.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
                 },
             )
@@ -917,8 +904,8 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
             WAPatchName::RegularHigh.as_str(),
             HashState {
                 version: 3,
-                hash: [7; 128],
-                bootstrapped: true,
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )
@@ -937,7 +924,7 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
                     WAPatchName::Regular,
                 ],
                 scope,
-                false,
+                Default::default(),
                 &mut outcome,
                 None,
                 true,

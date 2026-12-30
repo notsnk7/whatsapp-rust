@@ -285,7 +285,7 @@ pub fn needs_device_identity_for_role(
     includes_prekey: bool,
     account: Option<&wa::ADVSignedDeviceIdentity>,
     role: SenderIdentityRole,
-) -> Result<Option<Vec<u8>>, DeviceIdentityError> {
+) -> Result<Option<crate::types::byte_roles::DeviceIdentityBytes>, DeviceIdentityError> {
     role.validate()?;
     if !includes_prekey {
         return Ok(None);
@@ -293,11 +293,19 @@ pub fn needs_device_identity_for_role(
     match role {
         SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit) => Ok(None),
         SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::AttachWhenAvailable) => {
-            Ok(account.map(waproto::codec::adv_signed_device_identity_to_vec))
+            Ok(account.map(|account| {
+                crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                    waproto::codec::adv_signed_device_identity_to_vec(account),
+                )
+            }))
         }
         SenderIdentityRole::Companion => {
             let acc = account.ok_or(DeviceIdentityError::MissingAccount)?;
-            Ok(Some(waproto::codec::adv_signed_device_identity_to_vec(acc)))
+            Ok(Some(
+                crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                    waproto::codec::adv_signed_device_identity_to_vec(acc),
+                ),
+            ))
         }
         SenderIdentityRole::Unknown => unreachable!("validated above"),
     }
@@ -313,7 +321,7 @@ pub fn needs_device_identity_for_role(
 pub fn needs_device_identity(
     includes_prekey: bool,
     account: Option<&wa::ADVSignedDeviceIdentity>,
-) -> Result<Option<Vec<u8>>, DeviceIdentityError> {
+) -> Result<Option<crate::types::byte_roles::DeviceIdentityBytes>, DeviceIdentityError> {
     needs_device_identity_for_role(includes_prekey, account, SenderIdentityRole::Companion)
 }
 
@@ -539,7 +547,7 @@ fn push_raw_result(
 fn encrypted_device_to_participant_node(
     one: EncryptedDevice,
     mediatype: Option<&str>,
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
 ) -> Node {
     // Built without `NodeBuilder` because the keys here are four distinct
     // literals fixed at compile time, and `attr` cannot know that: every
@@ -551,7 +559,9 @@ fn encrypted_device_to_participant_node(
     // still needs is made once, at the right size.
     let pq = one.pq_session;
     let mut enc_attrs = AttrsVec::with_capacity(
-        2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail) + usize::from(pq),
+        2 + usize::from(mediatype.is_some())
+            + usize::from(decrypt_fail.is_hidden())
+            + usize::from(pq),
     );
     enc_attrs.push((Cow::Borrowed("v"), stanza::ENC_VERSION.into()));
     enc_attrs.push((Cow::Borrowed("type"), one.enc_type.into()));
@@ -560,7 +570,7 @@ fn encrypted_device_to_participant_node(
     if let Some(mt) = mediatype {
         enc_attrs.push((Cow::Borrowed("mediatype"), mt.into()));
     }
-    if hide_decrypt_fail {
+    if decrypt_fail.is_hidden() {
         enc_attrs.push((Cow::Borrowed("decrypt-fail"), "hide".into()));
     }
     if pq {
@@ -603,16 +613,51 @@ pub async fn encrypt_for_devices(
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
 ) -> Result<EncryptResult, SessionSetupError> {
-    let plan = ensure_sessions_for_devices(runtime, stores, resolver, devices).await?;
+    encrypt_for_devices_guarded(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        plaintext_to_encrypt,
+        decrypt_fail,
+        mediatype,
+        crate::client::context::SessionLockGuard::none(),
+    )
+    .await
+}
+
+/// [`encrypt_for_devices`] bound to the caller's session locks: a cold
+/// companion's bundle is validated against the alias those locks fence,
+/// not whichever alias is current when the fetch returns.
+#[allow(clippy::too_many_arguments)]
+pub async fn encrypt_for_devices_guarded(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    devices: &[Jid],
+    plaintext_to_encrypt: &[u8],
+    decrypt_fail: DecryptFailVisibility,
+    mediatype: Option<&str>,
+    session_guard: crate::client::context::SessionLockGuard,
+) -> Result<EncryptResult, SessionSetupError> {
+    let plan = ensure_sessions_for_devices_guarded(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        SessionSignalAddressing::Lookup,
+        session_guard,
+    )
+    .await?;
     let attempt = encrypt_for_devices_with_sessions_detailed(
         runtime,
         stores,
         devices,
         plaintext_to_encrypt,
-        hide_decrypt_fail,
+        decrypt_fail,
         mediatype,
         plan,
     )
@@ -682,11 +727,12 @@ pub async fn encrypt_for_devices_into(
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     participant_nodes: &mut Vec<Node>,
     signal_addresses: Option<&[Jid]>,
-    pq_fanout: bool,
+    pq_fanout: PqFanout,
+    session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<EncryptFanoutSummary, SessionSetupError> {
     let plan = ensure_sessions_for_devices_scoped(
         runtime,
@@ -697,7 +743,7 @@ pub async fn encrypt_for_devices_into(
             Some(addresses) => SessionSignalAddressing::Parallel(addresses),
             None => SessionSignalAddressing::Lookup,
         },
-        crate::client::context::SessionLockGuard::none(),
+        session_guard,
         pq_fanout,
     )
     .await?;
@@ -734,7 +780,7 @@ pub async fn encrypt_for_devices_into(
         participant_nodes.push(encrypted_device_to_participant_node(
             one,
             mediatype,
-            hide_decrypt_fail,
+            decrypt_fail,
         ));
     }
 
@@ -988,13 +1034,13 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
         devices,
         signal_addressing,
         session_guard,
-        false,
+        PqFanout::ClassicOnly,
     )
     .await
 }
 
 /// [`ensure_sessions_for_devices_guarded`] for a 1:1 fan-out that may use
-/// PQ sessions. With `pq_fanout`, a device's existing PQ session wins over
+/// PQ sessions. With [`PqFanout::AllowPq`], a device's existing PQ session wins over
 /// its classic one (`WAWebPQSessionScope.resolvePqSendScope`). Sessions this
 /// fan-out creates itself stay classic: the host builds PQ sessions before
 /// the fan-out, from bundles fetched with `pqsupport`.
@@ -1005,7 +1051,7 @@ async fn ensure_sessions_for_devices_scoped(
     devices: &[Jid],
     signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
-    pq_fanout: bool,
+    pq_fanout: PqFanout,
 ) -> Result<SessionPlan, SessionSetupError> {
     // A parallel list that is not parallel to `devices` cannot be indexed by
     // device; resolving per device is always correct, so that is the fallback
@@ -1110,7 +1156,7 @@ async fn ensure_sessions_for_devices_scoped(
     let mut effective_addresses = SmallVec::with_capacity(devices.len());
 
     for (idx, device_jid) in devices.iter().enumerate() {
-        if pq_fanout {
+        if pq_fanout.allows_pq() {
             let encryption_jid = lid_upgrades[idx].as_deref().unwrap_or(device_jid);
             if let Some(pq_address) = crate::types::jid::pq_send_address(encryption_jid)
                 && has_session_or_report(stores.session_store, &pq_address, resolver, devices)
@@ -1168,11 +1214,8 @@ async fn ensure_sessions_for_devices_scoped(
             continue;
         }
 
-        // No session found - need to fetch prekeys and create session. The
-        // fetch names the frozen address for a frozen device (below), so the
-        // bundle the server returns is that account's by construction; other
-        // devices fetch by their wire JID and normalize to LID for session
-        // creation.
+        // No session found - need to fetch prekeys and create session, naming
+        // the planned Signal address below (see `jids_for_fetch`).
         if let (Some(lid_jid), Some(lid_addr_idx)) = (
             lid_upgrades[idx].clone().map(Cow::into_owned),
             lid_addr_of[idx],
@@ -1198,16 +1241,15 @@ async fn ensure_sessions_for_devices_scoped(
         // Materialize the Jid slice for the resolver call. fetch_prekeys
         // wants &[Jid]; same per-device clone count as the previous Vec
         // model, just sourced from the indices.
-        // Fetch identities, parallel to `indices_needing_prekeys`: the frozen
-        // address where one is frozen, the wire device otherwise. Naming the
-        // wire PN for a frozen device would let a post-verification remap
-        // hand back another account's bundle to install under the frozen
-        // address; naming the frozen address binds the fetched key material,
-        // its account check and its installation to the verified account.
-        // The wire device stays the reported identity for drops/rejections.
+        // Fetch identities, parallel to `indices_needing_prekeys`: the planned
+        // Signal address (frozen or LID-upgraded where planning chose one, the
+        // wire device otherwise). Naming the wire PN would let a remap learned
+        // after planning hand back another account's bundle, certified against
+        // that account's key, to install under the planned LID. The wire device
+        // stays the reported identity for drops/rejections.
         let jids_for_fetch: Vec<Jid> = indices_needing_prekeys
             .iter()
-            .map(|&i| frozen_for(&devices[i]).unwrap_or(&devices[i]).clone())
+            .map(|&i| lid_upgrades[i].as_deref().unwrap_or(&devices[i]).clone())
             .collect();
         // Devices whose drop the fetch already counted, so the per-device
         // branch below does not report one drop twice: a rejection *is* the
@@ -1224,7 +1266,7 @@ async fn ensure_sessions_for_devices_scoped(
         // condemning the rest of the batch.
         let mut prekey_bundles =
             match resolver
-                .fetch_prekeys_for_identity_check(&jids_for_fetch)
+                .fetch_prekeys_for_identity_check_guarded(&jids_for_fetch, &session_guard)
                 .await
             {
                 Ok(outcome) => {
@@ -1337,11 +1379,13 @@ async fn ensure_sessions_for_devices_scoped(
 
         // Account locks owned by the host cover this recheck and every spawned
         // installation. A bundle authenticated before a rotation is discarded.
-        // `jid` is the fetch identity, so a frozen device's bundle is checked
-        // against the frozen account, never the wire identity.
+        // `jid` is the fetch identity, so a planned LID's bundle is checked
+        // against that account, never the wire identity's current mapping.
         for jid in &jids_for_fetch {
             if let Some(bundle) = prekey_bundles.get(jid)
-                && let Err(error) = resolver.validate_prekey_account_identity(jid, bundle).await
+                && let Err(error) = resolver
+                    .validate_prekey_account_identity(jid, bundle, &session_guard)
+                    .await
             {
                 log::warn!(
                     "Discarding stale prekey bundle for {}: {error}",
@@ -1544,7 +1588,7 @@ pub async fn encrypt_for_devices_with_sessions(
     stores: &mut SignalStores<'_>,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     plan: SessionPlan,
 ) -> EncryptResult {
@@ -1553,7 +1597,7 @@ pub async fn encrypt_for_devices_with_sessions(
         stores,
         devices,
         plaintext_to_encrypt,
-        hide_decrypt_fail,
+        decrypt_fail,
         mediatype,
         plan,
     )
@@ -1567,7 +1611,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
     stores: &mut SignalStores<'_>,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     plan: SessionPlan,
 ) -> EncryptAttempt {
@@ -1600,7 +1644,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
         participant_nodes.push(encrypted_device_to_participant_node(
             one,
             mediatype,
-            hide_decrypt_fail,
+            decrypt_fail,
         ));
     }
 
@@ -1821,7 +1865,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
 
 #[cfg(test)]
 mod participant_node_tests {
-    use super::{EncryptedDevice, encrypted_device_to_participant_node};
+    use super::{DecryptFailVisibility, EncryptedDevice, encrypted_device_to_participant_node};
     use wacore_binary::Jid;
     use wacore_binary::node::NodeContent;
 
@@ -1838,7 +1882,11 @@ mod participant_node_tests {
                 pq_session,
                 ciphertext,
             };
-            let to_node = encrypted_device_to_participant_node(one, Some("image"), true);
+            let to_node = encrypted_device_to_participant_node(
+                one,
+                Some("image"),
+                DecryptFailVisibility::Hidden,
+            );
             let Some(NodeContent::Nodes(children)) = to_node.content else {
                 panic!("a `<to>` node carries its `<enc>` child");
             };
@@ -1871,7 +1919,8 @@ mod participant_node_tests {
             ciphertext,
         };
 
-        let to_node = encrypted_device_to_participant_node(one, None, false);
+        let to_node =
+            encrypted_device_to_participant_node(one, None, DecryptFailVisibility::Visible);
         let Some(NodeContent::Nodes(children)) = to_node.content else {
             panic!("a `<to>` node carries its `<enc>` child");
         };
@@ -1890,6 +1939,11 @@ mod cancellation_lock_tests {
 
     struct TokioRuntime;
     impl Runtime for TokioRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let task = tokio::spawn(future);
             AbortHandle::new(move || task.abort())

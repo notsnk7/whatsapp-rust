@@ -403,8 +403,10 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
 
@@ -434,12 +436,16 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::encode_own_device_plaintext_with_mci_len(
-                content,
-                extra_context,
-                mci_field_len,
-                destination_jid,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(
+                Self::encode_own_device_plaintext_with_mci_len(
+                    content,
+                    extra_context,
+                    mci_field_len,
+                    destination_jid,
+                ),
             ),
         }
     }
@@ -477,8 +483,10 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
 
@@ -1213,10 +1221,10 @@ pub fn has_only_sender_key_distribution_top_level_fields(
 /// shared message content. See [`MessageUtils::encode_dm_plaintexts`].
 pub struct DmPlaintexts {
     /// Plaintext encrypted to the recipient's devices (the message itself).
-    pub recipient: Vec<u8>,
+    pub recipient: crate::types::byte_roles::RecipientPlaintext,
     /// Plaintext encrypted to our own other devices (the message wrapped in a
     /// DeviceSentMessage), equivalent to `encode_and_pad(wrap_device_sent(..))`.
-    pub own_devices: Vec<u8>,
+    pub own_devices: crate::types::byte_roles::OwnDevicesPlaintext,
 }
 
 // Protobuf field numbers spliced by `encode_dm_plaintexts`, sourced from the
@@ -1620,6 +1628,28 @@ impl<'a> MessageAttrs<'a> {
     }
 }
 
+/// Whether `jid` is one of our own addresses.
+///
+/// Phone numbers and LIDs are separate namespaces, so the user part alone is
+/// not enough: a phone number that shares digits with our LID, or a LID that
+/// shares digits with our phone number, belongs to someone else. Compare a LID
+/// only against our LID and any other address only against our phone number.
+fn is_own_user_in_same_namespace(
+    jid: &wacore_binary::Jid,
+    own_jid: &wacore_binary::Jid,
+    own_lid: Option<&wacore_binary::Jid>,
+) -> bool {
+    use wacore_binary::JidExt as _;
+    if jid.user.is_empty() {
+        return false;
+    }
+    if jid.server.is_lid_family() {
+        own_lid.is_some_and(|lid| !lid.user.is_empty() && jid.user == lid.user)
+    } else {
+        jid.is_same_user_as(own_jid)
+    }
+}
+
 /// Parse a message stanza into a `MessageInfo` struct.
 ///
 /// This is a pure function that extracts message metadata from a node's
@@ -1651,7 +1681,7 @@ pub fn parse_message_info(
 
     let mut source = if from.server == Server::Broadcast {
         let participant = attrs.required_jid(MessageAttr::Participant)?;
-        let is_from_me = participant.matches_user_or_lid(own_jid, own_lid);
+        let is_from_me = is_own_user_in_same_namespace(&participant, own_jid, own_lid);
 
         // Match WAWebMsgParser: read participant_lid/_pn unconditionally so
         // the LID-PN cache can re-warm from the stanza.
@@ -1684,7 +1714,7 @@ pub fn parse_message_info(
             None => None,
         };
 
-        let is_from_me = sender.matches_user_or_lid(own_jid, own_lid);
+        let is_from_me = is_own_user_in_same_namespace(&sender, own_jid, own_lid);
 
         MessageSource {
             chat: from.clone(),
@@ -1694,7 +1724,7 @@ pub fn parse_message_info(
             sender_alt,
             ..Default::default()
         }
-    } else if from.matches_user_or_lid(own_jid, own_lid) {
+    } else if is_own_user_in_same_namespace(&from, own_jid, own_lid) {
         let recipient = attrs.optional_jid_result(MessageAttr::Recipient)?;
         // The peer PN names the explicit LID recipient, never the own sender
         // or a recipient-less self-note. Keep the wire chat for routing; an
@@ -1743,6 +1773,20 @@ pub fn parse_message_info(
             ..Default::default()
         }
     };
+
+    // `sender_alt` claims the sender's identity in the other namespace.
+    // Drop the claim when the alt attr is spelled in the sender's own
+    // namespace, in a non-user namespace, or with an empty user. The
+    // primary sender stays: it is the identity decryption opened for.
+    let sender_alt_is_opposite = source.sender_alt.as_ref().is_some_and(|alt| {
+        !source.sender.user.is_empty()
+            && !alt.user.is_empty()
+            && ((source.sender.server.is_pn_family() && alt.server.is_lid_family())
+                || (source.sender.server.is_lid_family() && alt.server.is_pn_family()))
+    });
+    if source.sender_alt.is_some() && !sender_alt_is_opposite {
+        source.sender_alt = None;
+    }
 
     source.addressing_mode = addressing_mode;
 
@@ -1874,13 +1918,14 @@ pub fn parse_message_info(
                 .and_then(|s| PollType::try_from(s.as_ref()).ok());
         }
     }
-    if let Some(reporting) = node.get_optional_child("reporting")
+    let reporting = node.get_optional_child("reporting");
+    if let Some(reporting) = reporting
         && let Some(tag) = reporting.get_optional_child("reporting_tag")
     {
         let meta_info = meta_info.get_or_insert_with(Default::default);
         meta_info.reporting_tag = tag.content_bytes().map(ReportingBytes::from_slice);
     }
-    if let Some(reporting) = node.get_optional_child("reporting")
+    if let Some(reporting) = reporting
         && let Some(token) = reporting.get_optional_child("reporting_token")
     {
         let meta_info = meta_info.get_or_insert_with(Default::default);
@@ -1894,6 +1939,12 @@ pub fn parse_message_info(
                 .and_then(|v| i64::try_from(v).ok())
                 .unwrap_or(1),
         );
+    }
+    if let Some(reporting) = reporting
+        && let Some(policy) = reporting.attrs().optional_string("validation_policy")
+    {
+        let meta_info = meta_info.get_or_insert_with(Default::default);
+        meta_info.reporting_validation_policy = Some(CompactString::from(policy));
     }
 
     // <bot edit="..."> child. Mirror WA Web `f()`: read `edit_target_id`
@@ -1964,243 +2015,7 @@ pub fn parse_message_info(
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod plaintext_view_tests {
-    use super::*;
-
-    #[test]
-    fn padding_errors_distinguish_invalid_frames() {
-        assert_eq!(
-            MessageUtils::unpadded_message_len(&[], 2),
-            Err(PaddingError::Empty)
-        );
-        assert_eq!(
-            MessageUtils::unpadded_message_len(&[0], 2),
-            Err(PaddingError::InvalidLength(0))
-        );
-        assert_eq!(
-            MessageUtils::unpadded_message_len(&[1, 2], 2),
-            Err(PaddingError::InvalidBytes)
-        );
-        assert_eq!(MessageUtils::unpadded_message_len(&[], 3), Ok(0));
-    }
-
-    #[test]
-    fn plaintext_decode_retains_protobuf_error() {
-        use std::error::Error;
-        let error = decode_plaintext(&[0x80], 3).unwrap_err();
-        assert!(matches!(error, PlaintextDecodeError::Decode(_)));
-        assert!(
-            error
-                .source()
-                .is_some_and(|source| source.is::<waproto::protobuf::DecodeError>())
-        );
-    }
-
-    fn padded(msg: &wa::Message) -> Vec<u8> {
-        MessageUtils::pad_message_v2(msg.encode_to_vec())
-    }
-
-    fn skdm(bytes: &[u8]) -> wa::message::SenderKeyDistributionMessage {
-        {
-            let mut proto = wa::message::SenderKeyDistributionMessage::default();
-            proto.group_id = Some("120000000000000000@g.us".to_string());
-            proto.axolotl_sender_key_distribution_message = Some(bytes.to_vec());
-            proto
-        }
-    }
-
-    fn history_notification(payload: Vec<u8>) -> wa::message::HistorySyncNotification {
-        {
-            let mut proto = wa::message::HistorySyncNotification::default();
-            proto.file_length = Some(payload.len() as u64);
-            proto.sync_type = Some(wa::message::HistorySyncType::INITIAL_BOOTSTRAP);
-            proto.initial_hist_bootstrap_inline_payload = Some(payload);
-            proto.progress = Some(73);
-            proto
-        }
-    }
-
-    fn message_with_history(payload: Vec<u8>, text: &str) -> wa::Message {
-        {
-            let mut proto_ = wa::Message::default();
-            proto_.conversation = Some(text.to_owned());
-            proto_.protocol_message = waproto::protobuf::MessageField::some({
-                let mut proto = wa::message::ProtocolMessage::default();
-                proto.history_sync_notification =
-                    waproto::protobuf::MessageField::some(history_notification(payload));
-                proto
-            });
-            proto_
-        }
-    }
-
-    #[test]
-    fn decode_plaintext_view_borrows_message_fields() {
-        let msg = {
-            let mut proto = wa::Message::default();
-            proto.conversation = Some("hello".to_string());
-            proto
-        };
-        let padded = padded(&msg);
-
-        let view = decode_plaintext_view(&padded, 2).expect("view decode should succeed");
-
-        assert_eq!(view.conversation, Some("hello"));
-    }
-
-    #[test]
-    fn decode_plaintext_owned_view_keeps_unpadded_bytes() {
-        let msg = {
-            let mut proto = wa::Message::default();
-            proto.conversation = Some("hello".to_string());
-            proto
-        };
-        let padded = padded(&msg);
-        let padded_len = padded.len();
-
-        let view =
-            decode_plaintext_owned_view(padded, 2).expect("owned view decode should succeed");
-
-        assert_eq!(view.conversation(), Some("hello"));
-        assert!(view.bytes().len() < padded_len);
-    }
-
-    #[test]
-    fn detached_history_payload_shares_plaintext_and_preserves_message() {
-        let inline_payload = vec![0xA5; 1024];
-        let padded = padded(&message_with_history(inline_payload.clone(), "preserved"));
-        let plaintext_start = padded.as_ptr() as usize;
-        let plaintext_end = plaintext_start + padded.len();
-
-        let (decoded, detached) = decode_plaintext_detached_history_sync(padded, 2)
-            .expect("owned view decode should succeed");
-        let detached = detached.expect("history notification should be detached");
-        let payload = detached
-            .inline_payload
-            .expect("inline history payload should be detached");
-
-        assert_eq!(decoded.conversation.as_deref(), Some("preserved"));
-        assert!(
-            decoded
-                .protocol_message
-                .as_option()
-                .is_some_and(|protocol| !protocol.history_sync_notification.is_set()),
-            "only the detached history field should be cleared"
-        );
-        assert_eq!(detached.notification.file_length, Some(1024));
-        assert_eq!(detached.notification.progress, Some(73));
-        assert_eq!(payload.as_ref(), inline_payload);
-        assert!(
-            (plaintext_start..plaintext_end).contains(&(payload.as_ptr() as usize)),
-            "the detached payload must remain a slice of the original decrypt buffer"
-        );
-    }
-
-    #[test]
-    fn detached_payload_above_the_copy_cap_stays_a_slice() {
-        let inline_payload = vec![0xA5; 64 * 1024 + 1];
-        let padded = padded(&message_with_history(
-            inline_payload.clone(),
-            &"x".repeat(320 * 1024),
-        ));
-        let plaintext_start = padded.as_ptr() as usize;
-        let plaintext_end = plaintext_start + padded.len();
-
-        let (_, detached) = decode_plaintext_detached_history_sync(padded, 2)
-            .expect("owned view decode should succeed");
-        let payload = detached
-            .expect("history notification should be detached")
-            .inline_payload
-            .expect("inline history payload should be detached");
-
-        assert_eq!(payload.as_ref(), inline_payload);
-        assert!(
-            (plaintext_start..plaintext_end).contains(&(payload.as_ptr() as usize)),
-            "a payload above the copy cap must remain a slice of the original decrypt buffer"
-        );
-    }
-
-    #[test]
-    fn detached_history_follows_device_sent_unwrap_semantics() {
-        let inner_payload = vec![0x11; 64];
-        let inner = message_with_history(inner_payload.clone(), "inner");
-        let mut wrapped = wrap_device_sent(inner, "1@s.whatsapp.net".into());
-        wrapped.protocol_message = waproto::protobuf::MessageField::some({
-            let mut proto = wa::message::ProtocolMessage::default();
-            proto.history_sync_notification =
-                waproto::protobuf::MessageField::some(history_notification(vec![0x22; 32]));
-            proto
-        });
-
-        let (decoded, detached) = decode_plaintext_detached_history_sync(padded(&wrapped), 2)
-            .expect("device-sent message should decode");
-        let decoded = unwrap_device_sent(decoded);
-        let detached = detached.expect("inner history notification should be detached");
-
-        assert_eq!(decoded.conversation.as_deref(), Some("inner"));
-        assert!(
-            decoded
-                .protocol_message
-                .as_option()
-                .is_some_and(|protocol| !protocol.history_sync_notification.is_set())
-        );
-        assert_eq!(detached.inline_payload.as_deref(), Some(&inner_payload[..]));
-    }
-
-    #[test]
-    fn sender_key_distribution_only_plaintext_returns_borrowed_axolotl() {
-        let msg = {
-            let mut proto = wa::Message::default();
-            proto.sender_key_distribution_message =
-                waproto::protobuf::MessageField::some(skdm(&[1, 2, 3]));
-            proto
-        };
-        let padded = padded(&msg);
-
-        let found = sender_key_distribution_only_plaintext(&padded, 2)
-            .expect("view decode should succeed")
-            .expect("SKDM-only plaintext should be detected");
-
-        assert_eq!(
-            found.axolotl_sender_key_distribution_message,
-            Some(&[1, 2, 3][..])
-        );
-    }
-
-    #[test]
-    fn sender_key_distribution_only_plaintext_rejects_user_content() {
-        let msg = {
-            let mut proto = wa::Message::default();
-            proto.conversation = Some("hello".to_string());
-            proto.sender_key_distribution_message =
-                waproto::protobuf::MessageField::some(skdm(&[1, 2, 3]));
-            proto
-        };
-        let padded = padded(&msg);
-
-        let found =
-            sender_key_distribution_only_plaintext(&padded, 2).expect("view scan should succeed");
-
-        assert!(found.is_none());
-    }
-
-    #[test]
-    fn sender_key_distribution_only_plaintext_allows_fast_ratchet_only() {
-        let msg = {
-            let mut proto = wa::Message::default();
-            proto.fast_ratchet_key_sender_key_distribution_message =
-                waproto::protobuf::MessageField::some(skdm(&[4, 5, 6]));
-            proto
-        };
-        let padded = padded(&msg);
-
-        let found = sender_key_distribution_only_plaintext(&padded, 2)
-            .expect("view decode should succeed")
-            .expect("fast-ratchet SKDM-only plaintext should be detected");
-
-        assert_eq!(found.axolotl_sender_key_distribution_message, None);
-    }
-}
+mod plaintext_view_tests;
 
 #[cfg(test)]
 mod parse_message_info_tests {
@@ -2419,6 +2234,167 @@ mod parse_message_info_tests {
             assert!(!info.source.is_from_me);
             assert_eq!(info.source.chat, from.to_non_ad());
             assert_eq!(info.source.sender, from);
+        }
+    }
+
+    /// A `sender_alt` spelled in the sender's own namespace, in a non-user
+    /// namespace, or with an empty user names no alternate identity. The
+    /// claim is dropped while the proven primary sender stays untouched.
+    #[test]
+    fn sender_alt_outside_the_sender_namespace_is_dropped() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let pn = "15550000002@s.whatsapp.net";
+        let other_pn = "15550000003@s.whatsapp.net";
+        let lid = "100000000000002@lid";
+        let other_lid = "100000000000003@lid";
+        let group = "120363000000000001@g.us";
+        // (from, participant, addressing_mode, alt attr, alt value, expected)
+        let cases = [
+            // DM: the alt attr spelled in the sender's own namespace.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                other_pn,
+                None,
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                other_lid,
+                None,
+            ),
+            // DM: the alt attr with an empty user.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                "@lid",
+                None,
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                "@s.whatsapp.net",
+                None,
+            ),
+            // DM: a non-user sender has no PN/LID alternate identity.
+            (
+                "100000000000003@newsletter",
+                None,
+                None,
+                "sender_lid",
+                lid,
+                None,
+            ),
+            // Group: the alt attr spelled in the participant's own namespace.
+            (
+                group,
+                Some("15550000002:3@s.whatsapp.net"),
+                Some("lid"),
+                "participant_pn",
+                other_pn,
+                None,
+            ),
+            (
+                group,
+                Some("100000000000002:3@lid"),
+                Some("pn"),
+                "participant_lid",
+                other_lid,
+                None,
+            ),
+            // Broadcast: the alt attr spelled in the participant's own namespace.
+            (
+                "status@broadcast",
+                Some(pn),
+                None,
+                "participant_lid",
+                other_pn,
+                None,
+            ),
+            (
+                "status@broadcast",
+                Some(lid),
+                None,
+                "participant_pn",
+                other_lid,
+                None,
+            ),
+            // Controls: a valid opposite-namespace alt survives on each shape.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                lid,
+                Some(lid),
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                pn,
+                Some(pn),
+            ),
+            (
+                group,
+                Some("15550000002:3@s.whatsapp.net"),
+                Some("pn"),
+                "participant_lid",
+                lid,
+                Some(lid),
+            ),
+            (
+                group,
+                Some("100000000000002:3@lid"),
+                Some("lid"),
+                "participant_pn",
+                pn,
+                Some(pn),
+            ),
+            (
+                "status@broadcast",
+                Some(lid),
+                None,
+                "participant_pn",
+                pn,
+                Some(pn),
+            ),
+        ];
+        for (from, participant, addressing_mode, alt_attr, alt_value, expected) in cases {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "SENDER-ALT-NAMESPACE")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000")
+                .attr(alt_attr, alt_value);
+            if let Some(participant) = participant {
+                node = node.attr("participant", participant);
+            }
+            if let Some(addressing_mode) = addressing_mode {
+                node = node.attr("addressing_mode", addressing_mode);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            let expected_sender: Jid = participant.unwrap_or(from).parse().unwrap();
+            assert_eq!(
+                info.source.sender_alt,
+                expected.map(|alt| alt.parse().unwrap()),
+                "{from} {participant:?} {alt_attr}={alt_value}"
+            );
+            assert_eq!(
+                info.source.sender, expected_sender,
+                "{from} {participant:?}"
+            );
         }
     }
 
@@ -2789,6 +2765,31 @@ mod parse_message_info_tests {
         assert!(info.meta().reporting_tag.is_some());
         assert!(info.meta().reporting_token.is_none());
         assert!(info.meta().reporting_token_version.is_none());
+        assert!(info.meta().reporting_validation_policy.is_none());
+    }
+
+    /// The policy sits on `<reporting>` itself and arrives with or without a
+    /// token; `reject` is a value the pinned catalog does not list yet.
+    #[test]
+    fn reporting_validation_policy_is_kept_verbatim() {
+        let own_pn = Jid::from_str("559900000000@s.whatsapp.net").unwrap();
+        for policy in ["log_missing_reporting_token", "reject"] {
+            let node = NodeBuilder::new("message")
+                .attr("from", "99000000000001@s.whatsapp.net")
+                .attr("type", "text")
+                .attr("id", "MSG-REP-P")
+                .attr("t", "1777415965")
+                .children([NodeBuilder::new("reporting")
+                    .attr("validation_policy", policy)
+                    .build()])
+                .build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, None).unwrap();
+            assert_eq!(
+                info.meta().reporting_validation_policy.as_deref(),
+                Some(policy)
+            );
+            assert!(info.meta().reporting_token.is_none());
+        }
     }
 
     /// Message with no `<meta>` and no `<reporting>` leaves all the new
@@ -3169,6 +3170,48 @@ mod parse_message_info_tests {
             Some("559980000002")
         );
     }
+
+    #[test]
+    fn from_me_compares_phone_numbers_and_lids_in_their_own_namespace() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let group = "120363000000000001@g.us";
+
+        // (from, participant, expected is_from_me)
+        let cases: [(&str, Option<&str>, bool); 12] = [
+            // Another user whose phone number or LID shares digits with ours.
+            (group, Some("100000000000001@s.whatsapp.net"), false),
+            (group, Some("15550000001@lid"), false),
+            ("100000000000001@s.whatsapp.net", None, false),
+            ("15550000001@lid", None, false),
+            (group, Some("100000000000001:4@hosted"), false),
+            (group, Some("15550000001:4@hosted.lid"), false),
+            // Our own phone number and LID, including hosted devices.
+            (group, Some("15550000001:2@s.whatsapp.net"), true),
+            (group, Some("100000000000001:2@lid"), true),
+            ("15550000001:3@s.whatsapp.net", None, true),
+            ("100000000000001:3@lid", None, true),
+            ("15550000001@hosted", None, true),
+            ("100000000000001@hosted.lid", None, true),
+        ];
+
+        for (from, participant, expected) in cases {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "FROM-ME-NAMESPACE")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000");
+            if let Some(participant) = participant {
+                node = node.attr("participant", participant);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            assert_eq!(
+                info.source.is_from_me, expected,
+                "from={from} participant={participant:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3234,8 +3277,8 @@ mod device_sent_tests {
         // field contributes lands before it.
         let prefix = by_jid.own_devices.len().min(by_string.own_devices.len()) - 16;
         assert_eq!(
-            by_jid.own_devices[..prefix],
-            by_string.own_devices[..prefix],
+            by_jid.own_devices.as_slice()[..prefix],
+            by_string.own_devices.as_slice()[..prefix],
             "the DSM bytes must not depend on how the destination was named"
         );
     }
@@ -3326,21 +3369,21 @@ mod device_sent_tests {
             ),
         ] {
             assert_eq!(
-                produced.own_devices[..prefix],
-                reference.own_devices[..prefix],
+                produced.own_devices.as_slice()[..prefix],
+                reference.own_devices.as_slice()[..prefix],
                 "a destination held in {name} must name itself exactly as &str does"
             );
         }
     }
     use super::*;
 
-    fn msg_with_secret(secret: &[u8]) -> wa::Message {
+    fn msg_with_secret(secret: &crate::types::message_secret::MessageSecret) -> wa::Message {
         {
             let mut proto = wa::Message::default();
             proto.conversation = Some("hi".into());
             proto.message_context_info = {
                 let mut proto = wa::MessageContextInfo::default();
-                proto.message_secret = Some(secret.to_vec());
+                proto.message_secret = Some(secret.as_bytes().to_vec());
                 proto
             }
             .into();
@@ -3350,7 +3393,7 @@ mod device_sent_tests {
 
     #[test]
     fn wrap_hoists_context_to_outer_on_wire() {
-        let secret = [7u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([7u8; 32]);
         let wrapped = wrap_device_sent(msg_with_secret(&secret), "1@s.whatsapp.net".into());
 
         let bytes = wrapped.encode_to_vec();
@@ -3361,7 +3404,7 @@ mod device_sent_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(secret.as_slice())
+            Some(secret.as_bytes().as_slice())
         );
         let inner = decoded
             .device_sent_message
@@ -3419,7 +3462,7 @@ mod device_sent_tests {
 
     #[test]
     fn wrap_then_unwrap_round_trips_secret() {
-        let secret = [9u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([9u8; 32]);
         let wrapped = wrap_device_sent(msg_with_secret(&secret), "1@s.whatsapp.net".into());
         let unwrapped = unwrap_device_sent(wrapped);
 
@@ -3429,7 +3472,7 @@ mod device_sent_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(secret.as_slice())
+            Some(secret.as_bytes().as_slice())
         );
     }
 
@@ -3455,12 +3498,12 @@ mod device_sent_tests {
         } = MessageUtils::encode_dm_plaintexts(&message, None, dest);
 
         assert_eq!(
-            decode_padded(&recipient),
+            decode_padded(recipient.as_slice()),
             recipient_old,
             "recipient mismatch"
         );
         assert_eq!(
-            decode_padded(&own_devices),
+            decode_padded(own_devices.as_slice()),
             dsm_old,
             "own-device DSM mismatch"
         );
@@ -3489,7 +3532,12 @@ mod device_sent_tests {
             dest,
         );
         // with message_context_info (reporting-token path: secret hoisted to wrapper)
-        assert_splice_matches(msg_with_secret(&[42u8; 32]), dest);
+        assert_splice_matches(
+            msg_with_secret(&crate::types::message_secret::MessageSecret::from_bytes(
+                [42u8; 32],
+            )),
+            dest,
+        );
         // extended text + nested context_info (forwarded) AND top-level mci
         assert_splice_matches(
             {
@@ -3739,10 +3787,12 @@ mod device_sent_tests {
 
     /// The reporting context the send path injects (message_secret +
     /// reporting_token_version), matching `prepare_message_with_context`.
-    fn reporting_context(secret: &[u8; 32]) -> wa::MessageContextInfo {
+    fn reporting_context(
+        secret: &crate::types::message_secret::MessageSecret,
+    ) -> wa::MessageContextInfo {
         {
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(secret.to_vec());
+            proto.message_secret = Some(secret.as_bytes().to_vec());
             proto.reporting_token_version = Some(crate::reporting_token::REPORTING_TOKEN_VERSION);
             proto
         }
@@ -3756,7 +3806,7 @@ mod device_sent_tests {
     #[test]
     fn splice_with_reporting_context_matches_prepare() {
         let dest = "5511999998888:3@s.whatsapp.net";
-        let secret = [0x5Au8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x5Au8; 32]);
         let extra = reporting_context(&secret);
 
         for message in context_test_shapes() {
@@ -3773,12 +3823,12 @@ mod device_sent_tests {
             } = MessageUtils::encode_dm_plaintexts(&message, Some(&extra), dest);
 
             assert_eq!(
-                decode_padded(&recipient),
+                decode_padded(recipient.as_slice()),
                 recipient_ref,
                 "recipient mismatch for {message:?}"
             );
             assert_eq!(
-                decode_padded(&own_devices),
+                decode_padded(own_devices.as_slice()),
                 dsm_ref,
                 "own-device DSM mismatch for {message:?}"
             );
@@ -3795,7 +3845,9 @@ mod device_sent_tests {
     #[test]
     fn recipient_only_encode_matches_dm_recipient_without_top_level_mci() {
         let dest = "5511999998888:3@s.whatsapp.net";
-        let reporting_ctx = reporting_context(&[0x5Au8; 32]);
+        let reporting_ctx = reporting_context(
+            &crate::types::message_secret::MessageSecret::from_bytes([0x5Au8; 32]),
+        );
 
         let shapes = [
             {
@@ -3827,7 +3879,7 @@ mod device_sent_tests {
                     MessageUtils::encode_dm_plaintexts(&message, extra, dest).recipient;
                 assert_eq!(
                     decode_padded(&recipient_only),
-                    decode_padded(&dm_recipient),
+                    decode_padded(dm_recipient.as_slice()),
                     "recipient-only encode diverged from encode_dm_plaintexts ({message:?}, extra={extra:?})"
                 );
             }
@@ -3842,7 +3894,9 @@ mod device_sent_tests {
     #[test]
     fn from_encoded_encoders_match_reencoding_without_top_level_mci() {
         let dest = "5511999998888:3@s.whatsapp.net";
-        let reporting_ctx = reporting_context(&[0x5Au8; 32]);
+        let reporting_ctx = reporting_context(
+            &crate::types::message_secret::MessageSecret::from_bytes([0x5Au8; 32]),
+        );
 
         let unpad = |b: &[u8]| MessageUtils::unpad_message_ref(b, 2).unwrap().to_vec();
 
@@ -3888,13 +3942,13 @@ mod device_sent_tests {
                 let from_encoded = MessageUtils::dm_plaintexts_from_encoded(&content, extra, dest);
                 let reencoded = MessageUtils::encode_dm_plaintexts(&message, extra, dest);
                 assert_eq!(
-                    unpad(&from_encoded.recipient),
-                    unpad(&reencoded.recipient),
+                    unpad(from_encoded.recipient.as_slice()),
+                    unpad(reencoded.recipient.as_slice()),
                     "dm_plaintexts_from_encoded recipient diverged ({message:?}, extra={extra:?})"
                 );
                 assert_eq!(
-                    unpad(&from_encoded.own_devices),
-                    unpad(&reencoded.own_devices),
+                    unpad(from_encoded.own_devices.as_slice()),
+                    unpad(reencoded.own_devices.as_slice()),
                     "dm_plaintexts_from_encoded own_devices diverged ({message:?}, extra={extra:?})"
                 );
             }
@@ -3906,7 +3960,7 @@ mod device_sent_tests {
     /// `None` it must equal plain `encode_and_pad`.
     #[test]
     fn group_encode_with_context_matches_prepare() {
-        let secret = [0x33u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x33u8; 32]);
         let extra = reporting_context(&secret);
 
         for message in context_test_shapes() {

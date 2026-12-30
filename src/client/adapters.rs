@@ -74,7 +74,7 @@ impl SignalMaintenance<'_> {
     pub(crate) fn clear_device_record_for_lookup<'a>(
         &'a self,
         user: &'a str,
-        lookup: &'a device_registry::UserLookupKeys,
+        lookup: &'a UserLookupKeys,
         record: &'a wacore::store::traits::DeviceListRecord,
     ) -> wacore::runtime::BoxFuture<'a, Result<(), SignalMaintenanceError>> {
         Box::pin(async move {
@@ -118,6 +118,14 @@ impl Client {
     pub(crate) fn begin_signal_maintenance(
         self: &Arc<Self>,
     ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
+        self.begin_signal_maintenance_in_scope(None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn begin_signal_maintenance_in_scope<'a>(
+        self: &'a Arc<Self>,
+        scope: Option<&'a crate::usync::DeviceRefreshScope>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<SignalMaintenance<'a>, SignalMaintenanceError>> {
         // Share this state machine across recovery, refresh and notification
         // callers instead of duplicating the commit/permit polling branches.
         Box::pin(async move {
@@ -125,7 +133,16 @@ impl Client {
             let connection_generation = self.connection_generation.load(Ordering::Acquire);
             loop {
                 let (semaphore_generation, _) = self.read_message_semaphore();
-                let permits = self.acquire_message_quiescence().await;
+                let admission = self.acquire_message_quiescence();
+                // A retired caller may drop its partial permit collection.
+                // Once the drain takes buffered rows, finish its commit.
+                let permits = match scope {
+                    Some(scope) => self
+                        .wait_in_refresh_scope(scope, admission)
+                        .await
+                        .map_err(|_| SignalMaintenanceError::ConnectionChanged)?,
+                    None => admission.await,
+                };
                 if self.connection_generation.load(Ordering::Acquire) != connection_generation {
                     return Err(SignalMaintenanceError::ConnectionChanged);
                 }
@@ -167,16 +184,16 @@ impl Client {
     /// the hook scope carries no permits and its flush is the raw
     /// cache flush that permit-holding paths already use. Outside
     /// the hook this is exactly [`Self::begin_signal_maintenance`].
-    /// `in_hook` carries the context across the detached mapping
+    /// `hook` carries the context across the detached mapping
     /// worker, which loses the hook's poll-scoped marker.
     #[inline(never)]
     pub(crate) fn begin_signal_maintenance_for_migration(
         self: &Arc<Self>,
-        in_hook: bool,
+        hook: HookContext,
     ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
         Box::pin(async move {
             let context = self.ensure_signal_maintenance_context();
-            if in_hook
+            if hook.is_in_hook()
                 || matches!(
                     context,
                     Err(SignalMaintenanceError::InInboundDurabilityHook)

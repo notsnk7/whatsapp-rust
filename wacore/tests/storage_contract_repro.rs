@@ -95,9 +95,9 @@ macro_rules! forward_domains {
     ($owner:ty) => {
         impl SignalStore for $owner {
             forward_methods! {
-                fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: [u8; 32]) -> Result<()>;
-                fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, [u8; 32])]) -> Result<()>;
-                fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<[u8; 32]>>;
+                fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: wacore::types::byte_roles::IdentityKeyBytes) -> Result<()>;
+                fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, wacore::types::byte_roles::IdentityKeyBytes)]) -> Result<()>;
+                fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<wacore::types::byte_roles::IdentityKeyBytes>>;
                 fn delete_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_identities_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
                 fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;
@@ -108,8 +108,8 @@ macro_rules! forward_domains {
                 fn delete_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
                 fn has_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<bool>;
                 fn has_signal_state_for_user<'s, 'a>(this: &'s Self, user: &'a str) -> Result<bool>;
-                fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: bool) -> Result<()>;
-                fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: bool) -> Result<()>;
+                fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: PreKeyUploadState) -> Result<()>;
+                fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: PreKeyUploadState) -> Result<()>;
                 fn load_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<Bytes>>;
                 fn load_prekeys_batch<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<Vec<(u32, Bytes)>>;
                 fn mark_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
@@ -130,7 +130,7 @@ macro_rules! forward_domains {
         impl AppSyncStore for $owner {
             fn commit_patch<'s, 'a, 'b, 'c, 'async_trait>(
                 &'s self, name: &'a str, state: HashState,
-                removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC],
+                removed_index_macs: &'b [wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC],
             ) -> BoxFuture<'async_trait, Result<()>>
             where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, Self: 'async_trait {
                 Box::pin(async move {
@@ -158,17 +158,17 @@ macro_rules! forward_domains {
             }
 
             forward_methods! {
-                fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8]) -> Result<Option<AppStateSyncKey>>;
-                fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8], key: AppStateSyncKey) -> Result<()>;
+                fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a wacore::types::byte_roles::AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
+                fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a wacore::types::byte_roles::AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
                 fn get_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<Option<HashState>>;
                 fn delete_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
                 fn set_version<'s, 'a>(this: &'s Self, name: &'a str, state: HashState) -> Result<()>;
                 fn put_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, version: u64, mutations: &'b [AppStateMutationMAC]) -> Result<()>;
-                fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b [u8]) -> Result<Option<Vec<u8>>>;
-                fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>>;
-                fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [Vec<u8>]) -> Result<()>;
+                fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b wacore::appstate::processor::AppStateIndexMac) -> Result<Option<wacore::appstate::processor::AppStateValueMac>>;
+                fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>;
+                fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [wacore::appstate::processor::AppStateIndexMac]) -> Result<()>;
                 fn clear_mutation_macs<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
-                fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<Vec<u8>>>;
+                fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<wacore::types::byte_roles::AppStateKeyId>>;
                 fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
                 fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
@@ -176,7 +176,7 @@ macro_rules! forward_domains {
             }
             fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd, 'async_trait>(
                 &'s self, name: &'a str, state: HashState,
-                removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC],
+                removed_index_macs: &'b [wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC],
                 label_commit: Option<wacore::types::labels::LabelCommit<'d>>,
             ) -> BoxFuture<'async_trait, Result<()>>
             where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, 'd: 'async_trait, Self: 'async_trait {
@@ -216,7 +216,7 @@ macro_rules! forward_domains {
                 ..existing
             },
             None => TcTokenEntry {
-                token: Vec::new(),
+                token: wacore::types::byte_roles::TcToken::from_vec(Vec::new()),
                 token_timestamp: sender_timestamp,
                 sender_timestamp: Some(sender_timestamp),
             },
@@ -225,7 +225,7 @@ macro_rules! forward_domains {
                 })
             }
             fn store_received_tc_token<'s, 'a, 'b, 'async_trait>(
-                &'s self, jid: &'a str, token: &'b [u8], token_timestamp: i64,
+                &'s self, jid: &'a str, token: &'b wacore::types::byte_roles::TcToken, token_timestamp: i64,
             ) -> BoxFuture<'async_trait, Result<()>>
             where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, Self: 'async_trait {
                 Box::pin(async move {
@@ -246,7 +246,7 @@ macro_rules! forward_domains {
         self.put_tc_token(
             jid,
             &TcTokenEntry {
-                token: token.to_vec(),
+                token: token.clone(),
                 token_timestamp,
                 sender_timestamp,
             },
@@ -308,9 +308,9 @@ macro_rules! forward_domains {
         }
         impl MsgSecretStore for $owner {
             forward_methods! {
-                fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecretBytes) -> Result<()>;
+                fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecret) -> Result<()>;
                 fn put_msg_secrets<'s>(this: &'s Self, entries: Vec<MsgSecretEntry>) -> Result<usize>;
-                fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
+                fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<wacore::types::message_secret::MessageSecret>>;
                 fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;
                 fn delete_expired_msg_secrets<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
             }
@@ -342,7 +342,11 @@ async fn legacy_sender_write_loses_concurrent_real_token() {
     let mut sender = Box::pin(p.touch_tc_token_sender_timestamp("100001@lid", 5000));
     assert!(futures::poll!(sender.as_mut()).is_pending());
     p.backend
-        .store_received_tc_token("100001@lid", b"real", 4000)
+        .store_received_tc_token(
+            "100001@lid",
+            &wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec()),
+            4000,
+        )
         .await
         .unwrap();
     p.resume_tx.send(()).await.unwrap();
@@ -359,7 +363,8 @@ async fn legacy_sender_write_loses_concurrent_real_token() {
 async fn legacy_received_write_loses_concurrent_sender_timestamp() {
     let p = Probe::new();
     p.park_read.store(true, Ordering::SeqCst);
-    let mut received = Box::pin(p.store_received_tc_token("100001@lid", b"real", 4000));
+    let token = wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec());
+    let mut received = Box::pin(p.store_received_tc_token("100001@lid", &token, 4000));
     assert!(futures::poll!(received.as_mut()).is_pending());
     p.backend
         .touch_tc_token_sender_timestamp("100001@lid", 5000)
@@ -368,7 +373,7 @@ async fn legacy_received_write_loses_concurrent_sender_timestamp() {
     p.resume_tx.send(()).await.unwrap();
     received.await.unwrap();
     let row = p.backend.get_tc_token("100001@lid").await.unwrap().unwrap();
-    assert_eq!(row.token, b"real");
+    assert_eq!(row.token.as_slice(), b"real");
     assert_eq!(
         row.sender_timestamp, None,
         "reproduces loss of confirmed issuance"
@@ -379,21 +384,35 @@ async fn legacy_received_write_loses_concurrent_sender_timestamp() {
 async fn legacy_received_write_regresses_newer_token() {
     let p = Probe::new();
     p.park_read.store(true, Ordering::SeqCst);
-    let mut stale = Box::pin(p.store_received_tc_token("100001@lid", b"old", 3000));
+    let token = wacore::types::byte_roles::TcToken::from_vec(b"old".to_vec());
+    let mut stale = Box::pin(p.store_received_tc_token("100001@lid", &token, 3000));
     assert!(futures::poll!(stale.as_mut()).is_pending());
     p.backend
-        .store_received_tc_token("100001@lid", b"new", 6000)
+        .store_received_tc_token(
+            "100001@lid",
+            &wacore::types::byte_roles::TcToken::from_vec(b"new".to_vec()),
+            6000,
+        )
         .await
         .unwrap();
     p.resume_tx.send(()).await.unwrap();
     stale.await.unwrap();
     let row = p.backend.get_tc_token("100001@lid").await.unwrap().unwrap();
-    assert_eq!(row.token, b"old", "reproduces violation of newer-wins");
+    assert_eq!(
+        row.token.as_slice(),
+        b"old",
+        "reproduces violation of newer-wins"
+    );
     assert_eq!(row.token_timestamp, 3000);
 }
 
 struct InlineRuntime;
 impl wacore::runtime::Runtime for InlineRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, _: BoxFuture<'static, ()>) -> wacore::runtime::AbortHandle {
         panic!("unexpected spawn")
     }
@@ -460,8 +479,13 @@ async fn patch(p: &AppStateProcessor, mutations: Vec<wa::SyncdMutation>) -> wa::
 }
 const OLD: &[u8] = b"[\"synthetic-old\"]";
 const NEW: &[u8] = b"[\"synthetic-new\"]";
-fn index_mac(index: &[u8]) -> Vec<u8> {
-    wacore::appstate::hash::generate_index_mac(index, &expand_app_state_keys(&[7; 32]).index)
+fn index_mac(index: &[u8]) -> wacore::appstate::processor::AppStateIndexMac {
+    wacore::appstate::processor::AppStateIndexMac::from_vec(
+        wacore::appstate::hash::generate_index_mac(
+            index,
+            expand_app_state_keys(&[7; 32]).index.as_bytes(),
+        ),
+    )
 }
 async fn seeded() -> Arc<Probe> {
     seed(Arc::new(Probe::new())).await
@@ -469,9 +493,9 @@ async fn seeded() -> Arc<Probe> {
 async fn seed(p: Arc<Probe>) -> Arc<Probe> {
     p.backend
         .set_sync_key(
-            b"synthetic-key",
+            &wacore::types::byte_roles::AppStateKeyId::from_vec(b"synthetic-key".to_vec()),
             AppStateSyncKey {
-                key_data: vec![7; 32],
+                key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7; 32]),
                 ..Default::default()
             },
         )
@@ -480,7 +504,7 @@ async fn seed(p: Arc<Probe>) -> Arc<Probe> {
     let proc = processor(p.clone());
     let first = patch(&proc, vec![mutation(OLD, false, 1)]).await;
     let (mutations, state, _) = proc
-        .process_patch_list(list(vec![first]), true)
+        .process_patch_list(list(vec![first]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     assert_eq!(state.version, 1);
@@ -499,14 +523,20 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
         let reference = seeded().await;
         let reference_proc = processor(reference);
         reference_proc
-            .process_patch_list(list(vec![second.clone()]), true)
+            .process_patch_list(
+                list(vec![second.clone()]),
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .unwrap();
         let third = patch(&reference_proc, vec![mutation(NEW, false, 3)]).await;
 
         p.fail_write.store(fail_at, Ordering::SeqCst);
         let err = proc
-            .process_patch_list(list(vec![second.clone()]), true)
+            .process_patch_list(
+                list(vec![second.clone()]),
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -537,13 +567,15 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
         drop(proc);
         p.fail_write.store(0, Ordering::SeqCst);
         let restarted = processor(p.clone());
-        let replay = restarted.process_patch_list(list(vec![second]), true).await;
+        let replay = restarted
+            .process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled)
+            .await;
         if fail_at == 1 {
             let (mutations, state, _) = replay.unwrap();
             assert_eq!(mutations.len(), 2);
             assert_eq!(state.version, 2);
             restarted
-                .process_patch_list(list(vec![third]), true)
+                .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap();
         } else {
@@ -551,7 +583,10 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
             // The current processor formats AppStateError into anyhow at this boundary.
             assert_eq!(err.to_string(), "patch version mismatch: expected 3, got 2");
             let (mutations, advanced, _) = restarted
-                .process_patch_list(list(vec![third.clone()]), true)
+                .process_patch_list(
+                    list(vec![third.clone()]),
+                    wacore::appstate::MacValidation::Enabled,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -560,14 +595,14 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
                 "failed patch's two mutations were never returned"
             );
             assert!(
-                advanced.mac_mismatch_fatal,
+                advanced.mac_trust.is_mismatch_fatal(),
                 "partial MAC persistence caused aggregate divergence"
             );
             let (_, consistent, _) = reference_proc
-                .process_patch_list(list(vec![third]), true)
+                .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap();
-            assert!(!consistent.mac_mismatch_fatal);
+            assert!(!consistent.mac_trust.is_mismatch_fatal());
             assert_ne!(advanced.hash, consistent.hash);
             eprintln!(
                 "failed write {fail_at}: cursor={}, replay refused; valid next patch accepted with divergent aggregate hash",
@@ -585,14 +620,20 @@ async fn legacy_commit_failure_preserves_earlier_result_but_persisted_cursor_can
     let reference = seeded().await;
     let reference_proc = processor(reference);
     reference_proc
-        .process_patch_list(list(vec![second.clone()]), true)
+        .process_patch_list(
+            list(vec![second.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap();
     let third = patch(&reference_proc, vec![mutation(NEW, false, 3)]).await;
     // Second patch writes version/delete/add. Third writes version then fails adding MACs.
     p.fail_write.store(5, Ordering::SeqCst);
     let err = proc
-        .process_patch_list(list(vec![second, third]), true)
+        .process_patch_list(
+            list(vec![second, third]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap_err();
     let AppStateProcessingErrorKind::CommittedMutations(committed) = err.into_kind() else {
@@ -619,16 +660,22 @@ async fn atomic_token_merges_preserve_interleaved_updates() {
     for operation in 0..3 {
         let p = Probe::atomic();
         p.park_read.store(true, Ordering::SeqCst);
+        let real = wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec());
+        let old = wacore::types::byte_roles::TcToken::from_vec(b"old".to_vec());
         let mut pending = match operation {
             0 => p.touch_tc_token_sender_timestamp("100001@lid", 5000),
-            1 => p.store_received_tc_token("100001@lid", b"real", 4000),
-            _ => p.store_received_tc_token("100001@lid", b"old", 3000),
+            1 => p.store_received_tc_token("100001@lid", &real, 4000),
+            _ => p.store_received_tc_token("100001@lid", &old, 3000),
         };
         assert!(futures::poll!(pending.as_mut()).is_pending());
         match operation {
             0 => p
                 .backend
-                .store_received_tc_token("100001@lid", b"real", 4000)
+                .store_received_tc_token(
+                    "100001@lid",
+                    &wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec()),
+                    4000,
+                )
                 .await
                 .unwrap(),
             1 => p
@@ -638,7 +685,11 @@ async fn atomic_token_merges_preserve_interleaved_updates() {
                 .unwrap(),
             _ => p
                 .backend
-                .store_received_tc_token("100001@lid", b"new", 6000)
+                .store_received_tc_token(
+                    "100001@lid",
+                    &wacore::types::byte_roles::TcToken::from_vec(b"new".to_vec()),
+                    6000,
+                )
                 .await
                 .unwrap(),
         }
@@ -646,11 +697,11 @@ async fn atomic_token_merges_preserve_interleaved_updates() {
         pending.await.unwrap();
         let row = p.get_tc_token("100001@lid").await.unwrap().unwrap();
         if operation == 2 {
-            assert_eq!(row.token, b"new");
+            assert_eq!(row.token.as_slice(), b"new");
             assert_eq!(row.token_timestamp, 6000);
             assert_eq!(row.sender_timestamp, None);
         } else {
-            assert_eq!(row.token, b"real");
+            assert_eq!(row.token.as_slice(), b"real");
             assert_eq!(row.token_timestamp, 4000);
             assert_eq!(row.sender_timestamp, Some(5000));
         }
@@ -670,7 +721,10 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
         p.fail_write.store(fail_at, Ordering::SeqCst);
         let error = proc
-            .process_patch_list(list(vec![second.clone()]), true)
+            .process_patch_list(
+                list(vec![second.clone()]),
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -696,12 +750,12 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         p.fail_write.store(0, Ordering::SeqCst);
         let restarted = processor(p.clone());
         let (mutations, state, _) = restarted
-            .process_patch_list(list(vec![second]), true)
+            .process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap();
         assert_eq!(mutations.len(), 2);
         assert_eq!(state.version, 2);
-        assert!(!state.mac_mismatch_fatal);
+        assert!(!state.mac_trust.is_mismatch_fatal());
         assert!(
             p.get_mutation_mac("regular", &index_mac(OLD))
                 .await
@@ -716,11 +770,11 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         );
         let third = patch(&restarted, vec![mutation(NEW, false, 3)]).await;
         let (_, state, _) = restarted
-            .process_patch_list(list(vec![third]), true)
+            .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap();
         assert_eq!(state.version, 3);
-        assert!(!state.mac_mismatch_fatal);
+        assert!(!state.mac_trust.is_mismatch_fatal());
     }
 }
 
@@ -731,13 +785,19 @@ async fn atomic_commit_error_reports_exactly_the_persisted_partial_result() {
     let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
     let reference = processor(seeded().await);
     reference
-        .process_patch_list(list(vec![second.clone()]), true)
+        .process_patch_list(
+            list(vec![second.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap();
     let third = patch(&reference, vec![mutation(NEW, false, 3)]).await;
     p.fail_write.store(5, Ordering::SeqCst);
     let error = proc
-        .process_patch_list(list(vec![second, third.clone()]), true)
+        .process_patch_list(
+            list(vec![second, third.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap_err();
     let AppStateProcessingErrorKind::CommittedMutations(committed) = error.into_kind() else {
@@ -757,12 +817,12 @@ async fn atomic_commit_error_reports_exactly_the_persisted_partial_result() {
     drop(proc);
     p.fail_write.store(0, Ordering::SeqCst);
     let (mutations, state, _) = processor(p)
-        .process_patch_list(list(vec![third]), true)
+        .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     assert_eq!(mutations.len(), 1);
     assert_eq!(state.version, 3);
-    assert!(!state.mac_mismatch_fatal);
+    assert!(!state.mac_trust.is_mismatch_fatal());
 }
 
 /// Atomicity prevents torn MAC state; it cannot promise delivery after a later
@@ -774,7 +834,10 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
     p.fail_after_commit.store(true, Ordering::SeqCst);
     let error = proc
-        .process_patch_list(list(vec![second.clone()]), true)
+        .process_patch_list(
+            list(vec![second.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap_err();
     assert!(!matches!(
@@ -802,7 +865,7 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     p.fail_after_commit.store(false, Ordering::SeqCst);
     let restarted = processor(p);
     let error = restarted
-        .process_patch_list(list(vec![second]), true)
+        .process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap_err();
     assert_eq!(
@@ -811,11 +874,11 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     );
     let third = patch(&restarted, vec![mutation(NEW, false, 3)]).await;
     let (_, state, _) = restarted
-        .process_patch_list(list(vec![third]), true)
+        .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     assert!(
-        !state.mac_mismatch_fatal,
+        !state.mac_trust.is_mismatch_fatal(),
         "the complete MAC set survived the error"
     );
 }

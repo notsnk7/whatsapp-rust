@@ -11,11 +11,50 @@ use wacore_binary::{Jid, Node, Server};
 
 use super::direct::{
     CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys, DirectCallState, GroupCallHost,
+    GroupLeave,
 };
 use super::facade::{drop_hosted_devices, keep_non_pkmsg_devices};
 use crate::client::{CallError, Client};
+use crate::send_observer::InternalSendObserver;
+
+pub(crate) enum LeaveObserver {
+    Required {
+        _reservation: GroupLeave,
+    },
+    Revocable {
+        queued: Arc<std::sync::Mutex<Option<GroupLeave>>>,
+        writing: std::sync::OnceLock<GroupLeave>,
+    },
+}
+
+impl wacore::socket::noise_socket::SendObserver for LeaveObserver {
+    fn should_discard(&self) -> bool {
+        // The producer can revoke a queued frame only until the writer claims it
+        // before sealing. A claimed frame owns its reservation through transport completion.
+        let Self::Revocable { queued, writing } = self else {
+            return false;
+        };
+        let Some(leave) = queued.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return true;
+        };
+        writing.set(leave).is_err()
+    }
+
+    fn sending(&self) {}
+    fn sent(&self) {}
+}
 
 impl Client {
+    pub(super) async fn would_emit_pkmsg(
+        &self,
+        jid: &Jid,
+    ) -> Result<bool, wacore::send::SessionPreflightError> {
+        use wacore::types::jid::JidExt;
+        let mut adapter = self.signal_adapter_from(self.persistence_manager.clone());
+        wacore::send::pkmsg_would_be_emitted(&mut adapter.session_store, &jid.to_protocol_address())
+            .await
+    }
+
     pub(crate) fn direct_host(&self) -> Result<Arc<dyn DirectCallHost>, CallError> {
         self.self_weak
             .get()
@@ -52,13 +91,13 @@ impl DirectCallHost for Client {
         &self,
         lid: &Jid,
         pn: &Jid,
-        cache_only: bool,
-        has_username: bool,
+        learning: super::direct::IdentityLearning,
+        username: super::direct::CallerUsername,
     ) -> Result<(), CallError> {
         use crate::lid_pn_cache::LearningSource;
         use wacore::iq::abprops::web;
 
-        if has_username {
+        if username == super::direct::CallerUsername::Present {
             let privacy = self.ab_props.snapshot().await;
             if (self.ab_props_fetch_enabled() && !privacy.applied_in_generation())
                 || (privacy.is_enabled(web::USERNAME_CONTACT_DISPLAY)
@@ -67,7 +106,7 @@ impl DirectCallHost for Client {
                 return Ok(());
             }
         }
-        if cache_only {
+        if learning == super::direct::IdentityLearning::CacheOnly {
             let client = self
                 .self_weak
                 .get()
@@ -153,7 +192,10 @@ impl DirectCallHost for Client {
             })
     }
 
-    async fn read_token(&self, peer: &Jid) -> Result<Option<Vec<u8>>, CallError> {
+    async fn read_token(
+        &self,
+        peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError> {
         Ok(self.lookup_tc_token_for_jid(peer).await)
     }
 
@@ -165,6 +207,65 @@ impl DirectCallHost for Client {
 
     async fn send_node(&self, node: Node) -> Result<(), CallError> {
         Client::send_node(self, node).await.map_err(Into::into)
+    }
+
+    async fn send_node_in_epoch(&self, node: Node, epoch: u64) -> Result<(), CallError> {
+        let socket = self.get_noise_socket()?;
+        self.call_state().ensure_epoch(epoch)?;
+        self.send_node_on_socket_observed(node, None, socket)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
+        use crate::client::ClientError;
+        use wacore::socket::noise_socket::NoiseSocket;
+        let plaintext = self.marshal_checked_node(node)?;
+        let socket = self.get_noise_socket()?;
+        self.call_state().ensure_epoch(reservation.epoch())?;
+        if reservation.is_required() {
+            // The writer owns a required leave even if the caller's deadline expires.
+            // If the queue itself is full, keep the same admission future alive.
+            let mut admission = Box::pin(async move {
+                let observer = InternalSendObserver::GroupLeave(LeaveObserver::Required {
+                    _reservation: reservation,
+                });
+                socket
+                    .enqueue_send_observed(plaintext.into(), Some(Box::new(observer)))
+                    .await
+            });
+            let receiver = match futures::poll!(&mut admission) {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        let _ = tx.send(admission.await);
+                    }));
+                    rx.await.map_err(|_| CallError::CallEndedDuringSetup)?
+                }
+            }
+            .map_err(ClientError::from)?;
+            return NoiseSocket::await_send(receiver)
+                .await
+                .map_err(ClientError::from)
+                .map_err(Into::into);
+        }
+        let queued = Arc::new(std::sync::Mutex::new(Some(reservation)));
+        let observer = InternalSendObserver::GroupLeave(LeaveObserver::Revocable {
+            queued: queued.clone(),
+            writing: std::sync::OnceLock::new(),
+        });
+        let _revoke = scopeguard::guard(queued, |slot| {
+            slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+        });
+        let receiver = socket
+            .enqueue_send_observed(plaintext.into(), Some(Box::new(observer)))
+            .await
+            .map_err(ClientError::from)?;
+        NoiseSocket::await_send(receiver)
+            .await
+            .map_err(ClientError::from)?;
+        Ok(())
     }
 
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError> {
@@ -217,6 +318,14 @@ impl GroupCallHost for Client {
     async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
         self.groups()
             .routing_info(group)
+            .await
+            .map(|info| info.participants.clone())
+            .map_err(|error| CallError::Setup(error.to_string()))
+    }
+
+    async fn voice_chat_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        self.groups()
+            .routing_info_with_freshness(group, crate::cache::Freshness::Refresh)
             .await
             .map(|info| info.participants.clone())
             .map_err(|error| CallError::Setup(error.to_string()))

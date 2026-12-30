@@ -60,7 +60,7 @@ const OUTPUT_BUFFER_BYTES: u64 = 16 * 1024;
 const MAX_IDLE_CONNECTIONS: u64 = 3;
 
 /// HTTP client implementation using `ureq` for synchronous HTTP requests.
-/// Since `ureq` is blocking, all requests are wrapped in `tokio::task::spawn_blocking`.
+/// Buffered network requests run in `tokio::task::spawn_blocking`.
 #[derive(Clone)]
 pub struct UreqHttpClient {
     agent: ureq::Agent,
@@ -212,6 +212,62 @@ impl UreqHttpClient {
         self
     }
 
+    /// Typed dispatch entry point for the same exchange the
+    /// [`HttpClient::execute`] impl performs, without the trait-object future
+    /// box. Closed-dispatch holders (`AnyHttpClient` in the SDK crate) call
+    /// this directly; the trait impl below forwards here so both paths share
+    /// one body and cannot drift.
+    pub async fn execute_typed(&self, request: HttpRequest) -> Result<HttpResponse> {
+        enum Method {
+            Get,
+            Post,
+        }
+        let method = match request.method.as_str() {
+            "GET" => Method::Get,
+            "POST" => Method::Post,
+            _ => return Err(UreqHttpError::UnsupportedMethod(request.method).into()),
+        };
+        let agent = self.agent.clone();
+        let max_body_bytes = self.max_body_bytes;
+        let requested = self.requested.clone();
+        // Since ureq is blocking, we must use spawn_blocking
+        let result = tokio::task::spawn_blocking(
+            move || -> std::result::Result<HttpResponse, UreqHttpError> {
+                let response = match method {
+                    Method::Get => {
+                        let mut req = status_as_response(agent.get(&request.url));
+                        for (key, value) in &request.headers {
+                            req = req.header(key, value);
+                        }
+                        mark_if_dispatchable(&requested, &req, &request.url);
+                        req.call()?
+                    }
+                    Method::Post => {
+                        let mut req = status_as_response(agent.post(&request.url));
+                        for (key, value) in &request.headers {
+                            req = req.header(key, value);
+                        }
+                        mark_if_dispatchable(&requested, &req, &request.url);
+                        if let Some(body) = request.body {
+                            req.send(&body[..])?
+                        } else {
+                            req.send(&[])?
+                        }
+                    }
+                };
+
+                let status_code = response.status().as_u16();
+                let body = read_body(response, max_body_bytes)?;
+
+                Ok(HttpResponse::new(status_code, body))
+            },
+        )
+        .await
+        .map_err(UreqHttpError::Join)??;
+
+        Ok(result)
+    }
+
     /// The constant report a stored field used to hold: the default agent's
     /// pool footprint, or `None` for a caller-supplied agent whose buffer/pool
     /// config is opaque to us.
@@ -337,48 +393,7 @@ fn read_body(
 #[async_trait]
 impl HttpClient for UreqHttpClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse> {
-        let agent = self.agent.clone();
-        let max_body_bytes = self.max_body_bytes;
-        let requested = self.requested.clone();
-        // Since ureq is blocking, we must use spawn_blocking
-        let result = tokio::task::spawn_blocking(
-            move || -> std::result::Result<HttpResponse, UreqHttpError> {
-                let response = match request.method.as_str() {
-                    "GET" => {
-                        let mut req = status_as_response(agent.get(&request.url));
-                        for (key, value) in &request.headers {
-                            req = req.header(key, value);
-                        }
-                        mark_if_dispatchable(&requested, &req, &request.url);
-                        req.call()?
-                    }
-                    "POST" => {
-                        let mut req = status_as_response(agent.post(&request.url));
-                        for (key, value) in &request.headers {
-                            req = req.header(key, value);
-                        }
-                        mark_if_dispatchable(&requested, &req, &request.url);
-                        if let Some(body) = request.body {
-                            req.send(&body[..])?
-                        } else {
-                            req.send(&[])?
-                        }
-                    }
-                    method => {
-                        return Err(UreqHttpError::UnsupportedMethod(method.to_string()));
-                    }
-                };
-
-                let status_code = response.status().as_u16();
-                let body = read_body(response, max_body_bytes)?;
-
-                Ok(HttpResponse::new(status_code, body))
-            },
-        )
-        .await
-        .map_err(UreqHttpError::Join)??;
-
-        Ok(result)
+        self.execute_typed(request).await
     }
 
     fn supports_streaming(&self) -> bool {
@@ -487,6 +502,8 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
+
+    mod rejection;
 
     #[test]
     fn maps_ureq_timeouts_to_the_portable_http_error() {
@@ -1052,34 +1069,6 @@ mod tests {
             client.resource_report().and_then(|r| r.pool_connections),
             Some(MAX_IDLE_CONNECTIONS),
             "the original shares the clone's pool, so it must share its estimate"
-        );
-    }
-
-    /// A request that never reaches the wire must not move the report: an
-    /// unsupported method is rejected before any connection is attempted.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_rejected_request_leaves_the_pool_reported_empty() {
-        let client = UreqHttpClient::new();
-        client
-            .execute({
-                let mut request = HttpRequest::get("http://127.0.0.1:0/never");
-                request.method = "PATCH".into();
-                request
-            })
-            .await
-            .expect_err("PATCH is not supported");
-        client
-            .execute_upload(
-                HttpRequest::get("http://127.0.0.1:0/never"),
-                Box::new(std::io::Cursor::new(vec![1u8])),
-                1,
-            )
-            .expect_err("upload streaming is POST-only");
-
-        assert_eq!(
-            client.resource_report().and_then(|r| r.pool_buffer_bytes),
-            Some(0),
-            "nothing connected, so nothing is pooled"
         );
     }
 

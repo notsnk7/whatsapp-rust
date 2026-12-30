@@ -282,7 +282,7 @@ fn selected_root(
     hydrated: &WasaHydratedRoot,
 ) -> Result<(WasaSelectedRoot, MessageSecret), SendError> {
     match (&hydrated.state.active, &hydrated.active_secret) {
-        (Some(active), Some(secret)) => Ok((active.clone(), secret.clone())),
+        (Some(active), Some(secret)) => Ok((active.clone(), *secret)),
         (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
             root_id: active.root_id.clone(),
             bot: bot.observe().to_string(),
@@ -323,11 +323,8 @@ mod tests {
         let is_not_synced = |error: &SendError| {
             matches!(
                 error,
-                SendError::Internal(inner)
-                    if matches!(
-                        inner.downcast_ref::<SendInternalError>(),
-                        Some(SendInternalError::WasaRootNotSynced(_))
-                    )
+                SendError::Preparation(inner)
+                    if matches!(inner.as_ref(), SendInternalError::WasaRootNotSynced(_))
             )
         };
 

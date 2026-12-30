@@ -37,6 +37,7 @@ pub(crate) mod call_link;
 pub(crate) mod call_link_pending;
 pub mod direct;
 mod direct_client;
+pub(crate) use direct_client::LeaveObserver;
 pub(crate) mod direct_control;
 pub mod direct_ingress;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -60,7 +61,8 @@ pub use audio::{AudioSink, AudioSource, EncodedAudioSink, EncodedAudioSource};
 pub use events::CallEvents;
 pub use facade::{
     AcceptCall, CallHandle, CallLinkCall, CallTermination, GroupBoundCall, OutgoingCall,
-    OutgoingGroupCall, VIDEO_UPGRADE_TIMEOUT,
+    OutgoingGroupCall, ReadyAcceptCall, ReadyCallLinkCall, ReadyGroupBoundCall, ReadyOutgoingCall,
+    ReadyOutgoingGroupCall, VIDEO_UPGRADE_TIMEOUT,
 };
 pub use video::{TimedVideoFrame, VideoFrame, VideoOrientation, VideoSink, VideoSource};
 // Surface core types carried by the facade next to the builders and handle that expose them.

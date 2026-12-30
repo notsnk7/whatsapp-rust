@@ -409,6 +409,11 @@ mod tests {
 
         #[async_trait::async_trait]
         impl Runtime for GatedRuntime {
+            #[cfg(not(target_arch = "wasm32"))]
+            fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+                self.spawn_detached(future);
+                true
+            }
             fn spawn(
                 &self,
                 future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -1550,21 +1555,21 @@ mod tests {
     /// A tap wired to a fresh bus, forwarding enabled, plus the observer behind
     /// it and the subscription that has to outlive the test.
     fn watched_tap() -> (
-        Arc<crate::client::SentFrameTap>,
+        Arc<wacore::socket::SentFrameTap>,
         Arc<SentFrameRecorder>,
         wacore::types::events::Subscription,
     ) {
         let bus = wacore::types::events::CoreEventBus::new();
         let observer = Arc::new(SentFrameRecorder::default());
         let subscription = bus.subscribe_handler(observer.clone());
-        let tap = Arc::new(crate::client::SentFrameTap::new(bus));
+        let tap = Arc::new(wacore::socket::SentFrameTap::new(bus));
         tap.acquire();
         (tap, observer, subscription)
     }
 
     fn socket_watched_by(
         transport: Arc<dyn Transport>,
-        tap: Arc<crate::client::SentFrameTap>,
+        tap: Arc<wacore::socket::SentFrameTap>,
     ) -> NoiseSocket {
         let key = [0x9Cu8; 32];
         NoiseSocket::with_observers(
@@ -1610,7 +1615,7 @@ mod tests {
         let bus = wacore::types::events::CoreEventBus::new();
         let observer = Arc::new(SentFrameRecorder::default());
         let _subscription = bus.subscribe_handler(observer.clone());
-        let tap = Arc::new(crate::client::SentFrameTap::new(bus));
+        let tap = Arc::new(wacore::socket::SentFrameTap::new(bus));
         let socket =
             socket_watched_by(Arc::new(crate::transport::mock::MockTransport), tap.clone());
 
@@ -1702,7 +1707,7 @@ mod tests {
 
         let bus = wacore::types::events::CoreEventBus::new();
         let _subscription = bus.subscribe_handler(Arc::new(PanickingObserver));
-        let tap = Arc::new(crate::client::SentFrameTap::new(bus));
+        let tap = Arc::new(wacore::socket::SentFrameTap::new(bus));
         tap.acquire();
         let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
         let socket = socket_watched_by(transport.clone(), tap);
@@ -1744,7 +1749,7 @@ mod tests {
         }
 
         let (tap, _observer, _subscription) = watched_tap();
-        let idle_tap = Arc::new(crate::client::SentFrameTap::new(
+        let idle_tap = Arc::new(wacore::socket::SentFrameTap::new(
             wacore::types::events::CoreEventBus::new(),
         ));
 

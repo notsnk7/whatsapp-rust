@@ -4,9 +4,11 @@
 //! the transport is torn down (issue #571). The decrement runs via a Drop
 //! guard so the counter can't leak if the task future is cancelled mid-await.
 
+use portable_atomic::{AtomicU64, Ordering};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -27,17 +29,55 @@ pub enum DrainOutcome {
 }
 
 /// Bit 0 of [`FlushScope::state`]: the scope is closed to new work.
-const CLOSED: usize = 1;
-/// One tracked unit of work, i.e. one live [`FlushGuard`]; the count lives in
-/// bits 1.. of the same word. Packing the flag next to the counter is what
-/// makes "refuse if closed, otherwise increment" a single read-modify-write,
-/// and that in turn is what upholds the promise `close` makes: once it
-/// returns, nothing further is tracked. Split across two atomics there would
-/// be a window between the two operations, and that window is the whole bug.
-const ONE_TRACKED: usize = 2;
+const CLOSED: u64 = 1;
+/// Bit 1: a drain rendered its `TimedOut` verdict. Children of tracked
+/// parents are admitted only while the drain they belong to is still
+/// undecided; once the deadline wins, admission after the verdict would
+/// queue work the teardown has already reported as not drained — and may
+/// land it on a socket the caller is about to close, or the next
+/// connection after `reopen`. Sealing in the same word makes the verdict
+/// and the refusal one decision point.
+const SEALED: u64 = 2;
+/// One tracked unit of work, i.e. one live [`FlushGuard`]; the count lives
+/// in bits 2..32 of the same word, the connection generation in bits
+/// 32... Packing flags, counter and generation together is what makes
+/// every admission decision a single read-modify-write: "refuse if
+/// closed, otherwise increment" upholds the promise `close` makes, and a
+/// `TimedOut` seal lands only in the generation whose drain rendered it,
+/// so a flush outlived by `reopen` cannot seal the replacement
+/// connection's scope. Split across atomics there would be a window
+/// between the operations, and that window is the whole bug.
+const ONE_TRACKED: u64 = 4;
+const COUNT_MASK: u64 = ((1 << 30) - 1) << 2;
+const GENERATION_SHIFT: u32 = 32;
+
+fn generation(state: u64) -> u64 {
+    state >> GENERATION_SHIFT
+}
+
+fn tracked_count(state: u64) -> u64 {
+    (state & COUNT_MASK) >> 2
+}
+
+thread_local! {
+    /// Scope whose already-tracked parent may spawn child work during a
+    /// synchronous section, even after `close`: the parent guard keeps
+    /// `flush` waiting, so children tracked before it drops are inside
+    /// the drain window the close was meant to bound.
+    static CHILD_SCOPE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Synchronous section where tracked child work may spawn after close.
+pub struct ChildScope(usize);
+
+impl Drop for ChildScope {
+    fn drop(&mut self) {
+        CHILD_SCOPE.set(self.0);
+    }
+}
 
 pub struct FlushScope {
-    state: AtomicUsize,
+    state: AtomicU64,
     idle: event_listener::Event,
     #[cfg(test)]
     track_rejections: AtomicUsize,
@@ -52,7 +92,7 @@ impl Default for FlushScope {
 impl FlushScope {
     pub fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicU64::new(0),
             idle: event_listener::Event::new(),
             #[cfg(test)]
             track_rejections: AtomicUsize::new(0),
@@ -72,7 +112,16 @@ impl FlushScope {
     }
 
     pub fn reopen(&self) {
-        self.state.fetch_and(!CLOSED, Ordering::Relaxed);
+        // A fresh generation: seals and verdicts from before the reopen
+        // name the old connection and must not land in this scope.
+        let _ = self
+            .state
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                Some(
+                    ((generation(state).wrapping_add(1) & 0xffff_ffff) << GENERATION_SHIFT)
+                        | (state & COUNT_MASK),
+                )
+            });
     }
 
     /// Track a unit of outbound work without spawning a task (e.g. an item
@@ -80,18 +129,24 @@ impl FlushScope {
     /// closed — the work must be dropped, mirroring `spawn`. Dropping the
     /// guard marks the work as finished for `flush`.
     pub fn try_track(self: &Arc<Self>) -> Option<FlushGuard> {
-        // `checked_add` rather than a bare add: a wrap would clobber the closed
-        // flag in bit 0. It cannot be reached — the count only rises while a
-        // guard is alive, and usize::MAX/2 live guards is more Arcs than the
-        // address space holds — so refusing to track is a formality, handled
-        // the same way as a closed scope.
+        // Saturation refuses rather than carrying into the generation
+        // field. It cannot be reached — the count only rises while a guard
+        // is alive, and 2^30 live guards is more Arcs than the address
+        // space holds — so refusing is a formality, handled the same way
+        // as a closed scope.
         if self
             .state
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-                if state & CLOSED != 0 {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                if state & CLOSED != 0
+                    && (state & SEALED != 0
+                        || CHILD_SCOPE.get() != std::ptr::from_ref(self.as_ref()) as usize)
+                {
                     return None;
                 }
-                state.checked_add(ONE_TRACKED)
+                if state & COUNT_MASK == COUNT_MASK {
+                    return None;
+                }
+                Some(state + ONE_TRACKED)
             })
             .is_err()
         {
@@ -104,26 +159,36 @@ impl FlushScope {
         })
     }
 
+    /// Allow child tracking from an already-tracked parent for a
+    /// synchronous section. The caller must hold a live guard.
+    pub fn allow_children(self: &Arc<Self>) -> ChildScope {
+        ChildScope(CHILD_SCOPE.replace(std::ptr::from_ref(self.as_ref()) as usize))
+    }
+
     /// Spawn a tracked task. The counter decrements on completion OR if the
     /// future is dropped (e.g. aborted, or dropped before its first poll), so
-    /// `flush` can never deadlock waiting on a cancelled task.
+    /// `flush` can never deadlock waiting on a cancelled task. Returns
+    /// whether the task was tracked; `false` means the scope was already
+    /// closed and the future was dropped unpolled.
     // `Spawnable` (not a hardcoded `Send`) so this compiles on wasm, where the
     // single-threaded runtime accepts !Send futures (see `wacore::runtime`).
-    pub fn spawn<F>(self: &Arc<Self>, rt: &dyn Runtime, fut: F)
+    pub fn spawn<F>(self: &Arc<Self>, rt: &dyn Runtime, fut: F) -> bool
     where
         F: Future<Output = ()> + Spawnable,
     {
         let Some(guard) = self.try_track() else {
-            return;
+            return false;
         };
         // Map owns the guard before the first poll and stores the future once.
         // An async move wrapper reserves space for both the capture and the await.
         rt.spawn(Box::pin(fut.map(move |()| drop(guard)))).detach();
+        true
     }
 
     /// Wait until every tracked task has finished or the timeout elapses.
     /// Emits a warn log on timeout with the number of leaked tasks.
     pub async fn flush(&self, rt: &dyn Runtime, timeout: Duration) -> DrainOutcome {
+        let drain_generation = generation(self.state.load(Ordering::Relaxed));
         let deadline = rt.monotonic_time() + timeout;
         loop {
             let listener = self.idle.listen();
@@ -137,6 +202,19 @@ impl FlushScope {
                     .await
                     .is_err()
             {
+                // The verdict seals child admission before it is reported:
+                // work a tracked parent tries to queue from here on belongs
+                // to a drain that already lost, so it is withheld for
+                // redelivery instead of escaping the reported outcome. The
+                // seal is fenced to this drain's generation and to a scope
+                // still closed: a reopen that outlived this flush owns the
+                // scope now, and its children must not be refused early.
+                let _ = self
+                    .state
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                        (generation(state) == drain_generation && state & CLOSED != 0)
+                            .then_some(state | SEALED)
+                    });
                 log::warn!(
                     "FlushScope timed out with {} pending task(s)",
                     self.tracked()
@@ -150,7 +228,7 @@ impl FlushScope {
     /// caller that tears the transport down once this reads zero has observed
     /// everything the tracked work did.
     fn tracked(&self) -> usize {
-        self.state.load(Ordering::Acquire) >> 1
+        tracked_count(self.state.load(Ordering::Acquire)) as usize
     }
 
     #[cfg(test)]
@@ -182,7 +260,7 @@ impl Drop for FlushGuard {
     fn drop(&mut self) {
         // Release so the finished work is visible to whoever reads the counter
         // down to zero; the flusher's acquire load closes the pair.
-        if self.scope.state.fetch_sub(ONE_TRACKED, Ordering::Release) >> 1 == 1 {
+        if tracked_count(self.scope.state.fetch_sub(ONE_TRACKED, Ordering::Release)) == 1 {
             self.scope.idle.notify(usize::MAX);
         }
     }
@@ -282,6 +360,11 @@ mod tests {
     }
 
     impl Runtime for CaptureRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: wacore::runtime::BoxFuture<'static, ()>,
@@ -350,6 +433,78 @@ mod tests {
         drop(guard);
         assert_eq!(scope.pending(), 0);
         assert_eq!(verdict, DrainOutcome::TimedOut);
+    }
+
+    /// Children belong to the drain only while it is undecided: admitted
+    /// after `close` before the verdict, refused after `TimedOut` even
+    /// under `allow_children`, and admitted again only once `reopen`
+    /// starts a fresh connection's scope.
+    #[tokio::test]
+    async fn timed_out_verdict_seals_child_admission_until_reopen() {
+        let scope = Arc::new(FlushScope::new());
+        let parent = scope.try_track().unwrap();
+        scope.close();
+        {
+            let _children = scope.allow_children();
+            assert!(
+                scope.try_track().is_some(),
+                "child inside the undecided drain must track"
+            );
+        }
+        assert_eq!(
+            scope.flush(&*rt(), Duration::ZERO).await,
+            DrainOutcome::TimedOut
+        );
+        {
+            let _children = scope.allow_children();
+            assert!(
+                scope.try_track().is_none(),
+                "child after the TimedOut verdict must be withheld"
+            );
+        }
+        // A repeated drain keeps the seal; it does not reopen the window.
+        assert_eq!(
+            scope.flush(&*rt(), Duration::ZERO).await,
+            DrainOutcome::TimedOut
+        );
+        {
+            let _children = scope.allow_children();
+            assert!(scope.try_track().is_none());
+        }
+        drop(parent);
+        scope.reopen();
+        assert!(
+            scope.try_track().is_some(),
+            "reopen starts a fresh scope for the next connection"
+        );
+    }
+
+    /// A drain outlived by `reopen` must not seal the replacement
+    /// connection's scope: its verdict names the old generation, even if
+    /// the replacement has already closed for its own teardown.
+    #[tokio::test]
+    async fn stale_drain_verdict_cannot_seal_replacement_scope() {
+        let scope = Arc::new(FlushScope::new());
+        let runtime = rt();
+        let _parent = scope.try_track().unwrap();
+        scope.close();
+        let mut drain = Box::pin(scope.flush(&*runtime, Duration::from_millis(50)));
+        assert!(
+            futures::poll!(drain.as_mut()).is_pending(),
+            "drain parks on the tracked parent"
+        );
+        // Replacement connection installs and later closes for its own
+        // teardown, all before the old drain renders its verdict. No
+        // await between the poll and the reopen, so the deadline cannot
+        // fire first however loaded the runner is.
+        scope.reopen();
+        scope.close();
+        assert_eq!(drain.await, DrainOutcome::TimedOut);
+        let _children = scope.allow_children();
+        assert!(
+            scope.try_track().is_some(),
+            "stale verdict must not refuse the replacement's children early"
+        );
     }
 
     #[tokio::test]
@@ -460,24 +615,25 @@ mod tests {
         }
     }
 
-    /// A saturated counter must refuse rather than wrap into the closed flag.
+    /// A saturated counter must refuse rather than carry into the
+    /// generation field.
     #[tokio::test]
     async fn try_track_refuses_when_the_counter_would_overflow() {
         let scope = Arc::new(FlushScope::new());
-        scope.state.store(usize::MAX & !CLOSED, Ordering::Relaxed);
+        scope.state.store(COUNT_MASK, Ordering::Relaxed);
 
         assert!(scope.try_track().is_none(), "saturated scope must refuse");
         assert_eq!(
-            scope.state.load(Ordering::Relaxed) & CLOSED,
-            0,
-            "a refused track must not corrupt the closed flag"
+            scope.state.load(Ordering::Relaxed),
+            COUNT_MASK,
+            "a refused track must not corrupt flags or generation"
         );
 
         // Room for exactly one more still tracks, so the refusal is the
         // saturation point and not an off-by-one earlier.
         scope
             .state
-            .store((usize::MAX & !CLOSED) - ONE_TRACKED, Ordering::Relaxed);
+            .store(COUNT_MASK - ONE_TRACKED, Ordering::Relaxed);
         assert!(
             scope.try_track().is_some(),
             "one slot left must still track"

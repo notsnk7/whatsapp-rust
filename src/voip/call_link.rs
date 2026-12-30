@@ -12,6 +12,7 @@ use wacore::voip_control::{CallPhase, CallSession, MediaAudioFormat as AudioForm
 use wacore_binary::{Jid, Server};
 
 use super::direct::DirectCallHost;
+use super::direct_control::leave_group_locked;
 use super::group_control::{GroupControl, execute_call_service_request};
 use crate::client::CallError;
 
@@ -21,6 +22,7 @@ pub(crate) struct CallLinkRegistrationGuard {
     call_id: String,
     call_creator: Jid,
     generation: u64,
+    epoch: u64,
     armed: bool,
 }
 
@@ -43,6 +45,7 @@ impl CallLinkRegistrationGuard {
             call_id: call_id.to_string(),
             call_creator,
             generation,
+            epoch: client.call_state().epoch(),
             armed: true,
         }
     }
@@ -66,6 +69,7 @@ impl Drop for CallLinkRegistrationGuard {
         let call_id = self.call_id.clone();
         let call_creator = self.call_creator.clone();
         let generation = self.generation;
+        let epoch = self.epoch;
         let runtime = client.runtime();
         runtime
             .spawn(Box::pin(async move {
@@ -74,35 +78,16 @@ impl Drop for CallLinkRegistrationGuard {
                 // is required; waiting-room cancellation remains local-only. The state's own
                 // lane, not the host-overridable one, so registration and terminal ingress
                 // serialize against this cleanup.
-                let _transition = client.call_state().transition(&call_id).lock_arc().await;
-                let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
-                else {
+                let lane = client.call_state().transition(&call_id).lock_arc().await;
+                let Some(phase) = registry.remove_for_group_leave(&call_id, generation) else {
                     return;
                 };
                 if phase == CallPhase::WaitingRoom {
                     return;
                 }
-                leave_admitted_call(&*client, &call_id, &call_creator).await;
+                leave_group_locked(&*client, &call_id, &call_creator, epoch, lane).await;
             }))
             .detach();
-    }
-}
-
-/// Send the terminate that leaves an admitted call-link call. Callers hold the call-id lane so a
-/// replacement cannot register in between; the deadline keeps a stalled write from holding it.
-async fn leave_admitted_call(client: &dyn DirectCallHost, call_id: &str, call_creator: &Jid) {
-    let target = Jid::new(call_id, Server::Call);
-    let leaving =
-        crate::voip::facade::send_answer_terminate(client, call_id, &target, call_creator);
-    if wacore::runtime::timeout(
-        &*client.runtime(),
-        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-        leaving,
-    )
-    .await
-    .is_err()
-    {
-        log::warn!("voip: terminate for abandoned call-link join {call_id} did not complete");
     }
 }
 
@@ -155,18 +140,22 @@ impl Drop for AdmittedJoinCleanup {
         client
             .runtime()
             .spawn(Box::pin(async move {
-                // Under the call-id lane, a generation that now exists belongs to a later join
-                // or offer for the same call; leaving would end that one too. Same lane as
-                // call-link registration.
-                let _transition = client.call_state().transition(&call_id).lock_arc().await;
-                if client.call_state().ensure_epoch(epoch).is_err()
-                    || client.call_registry().generation_of(&call_id).is_some()
-                {
-                    return;
-                }
-                leave_admitted_call(&*client, &call_id, &call_creator).await;
+                leave_unregistered_link(&*client, &call_id, &call_creator, epoch).await;
             }))
             .detach();
+    }
+}
+
+async fn leave_unregistered_link(client: &dyn DirectCallHost, id: &str, creator: &Jid, epoch: u64) {
+    let registry = client.call_registry();
+    if client.call_state().ensure_epoch(epoch).is_err()
+        || !registry.wait_for_prior_group_leave(id).await
+    {
+        return;
+    }
+    let lane = client.call_state().transition(id).lock_arc().await;
+    if registry.generation_of(id).is_none() {
+        leave_group_locked(client, id, creator, epoch, lane).await;
     }
 }
 
@@ -226,14 +215,24 @@ pub(crate) async fn join_registration(
     let epoch = client.call_state().epoch();
     let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
     let token = normalize_call_link_token(token_or_url, media)?;
-    let capability =
-        crate::voip::facade::offer_capability(media == CallLinkMedia::Video, audio_format);
+    let capability = crate::voip::facade::offer_capability(
+        match media {
+            CallLinkMedia::Video => wacore::types::call::CallMedia::Video,
+            CallLinkMedia::Audio => wacore::types::call::CallMedia::Audio,
+        },
+        audio_format,
+    );
     let pending_join = client.call_state().begin_call_link_join_for(media);
     let mut join = execute_call_link_join_request(client, &token, media, capability, epoch).await?;
     if join.call_id.is_empty() {
         return Err(CallError::EmptyCallId);
     }
     let mut admitted_cleanup = AdmittedJoinCleanup::new(client, &join, epoch);
+    // An ACK that overlaps a reserved leave cannot prove admission after that
+    // write. Waiting for its lane would also block every other link request.
+    if client.call_registry().group_leave_pending(&join.call_id) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
     if join.media != media {
         return Err(CallError::Response(
             "call-link response changed the requested media mode".to_string(),
@@ -274,7 +273,10 @@ pub(crate) async fn join_registration(
         join.call_creator.clone(),
     );
     session.audio_format = Some(audio_format);
-    session.is_video = media == CallLinkMedia::Video;
+    session.media = match media {
+        CallLinkMedia::Video => wacore::types::call::CallMedia::Video,
+        CallLinkMedia::Audio => wacore::types::call::CallMedia::Audio,
+    };
     session.group = join.group.clone();
     let _ = session.transition_to(CallPhase::Calling);
     let _ = session.transition_to(if join.in_waiting_room {
@@ -585,23 +587,7 @@ fn leave_on_late_admission(
             let Some(client) = client.upgrade() else {
                 return;
             };
-            // Behind any join still in flight (a newer join for the same link included), then
-            // under the call-id lane: a generation that exists by then is not this request's.
-            let _pending_join_lane = client.call_state().pending_call_link_join_lane.lock().await;
-            let _transition = client
-                .call_state()
-                .transition(&join.call_id)
-                .lock_arc()
-                .await;
-            if client.call_state().ensure_epoch(epoch).is_err()
-                || client
-                    .call_registry()
-                    .generation_of(&join.call_id)
-                    .is_some()
-            {
-                return;
-            }
-            leave_admitted_call(&*client, &join.call_id, &join.call_creator).await;
+            leave_unregistered_link(&*client, &join.call_id, &join.call_creator, epoch).await;
         }))
         .detach();
 }

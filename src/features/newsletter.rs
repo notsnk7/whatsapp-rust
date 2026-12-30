@@ -3,7 +3,9 @@
 //! Provides methods for listing, fetching, and managing newsletter channels.
 //! Uses MEX (GraphQL) for metadata/management and standard IQ for message operations.
 //! Newsletter messages are plaintext (no Signal E2E encryption).
+use wacore::types::byte_roles::{NewsletterRcat, PollOptionHash};
 
+use std::collections::{HashMap, HashSet};
 use wacore::WireEnum;
 
 use crate::client::{Client, ClientError};
@@ -12,9 +14,9 @@ use crate::request::IqError;
 use thiserror::Error;
 use wacore::iq::mex_operations::{
     change_newsletter_owner, create_newsletter, delete_newsletter, demote_newsletter_admin,
-    fetch_all_newsletters_metadata, fetch_newsletter, fetch_newsletter_admin_info,
-    fetch_newsletter_followers, join_newsletter, leave_newsletter, update_newsletter,
-    update_newsletter_user_setting,
+    fetch_all_newsletters_metadata, fetch_newsletter, fetch_newsletter_admin_capabilities,
+    fetch_newsletter_admin_info, fetch_newsletter_followers, fetch_newsletters_admin_capabilities,
+    join_newsletter, leave_newsletter, update_newsletter, update_newsletter_user_setting,
 };
 use wacore::iq::newsletter::{MyAddOnsSpec, NEWSLETTER_XMLNS};
 pub use wacore::iq::newsletter::{NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction};
@@ -331,7 +333,7 @@ pub struct NewsletterPollVote {
     /// [`wacore::poll::compute_option_hash`] produces. Match it against the
     /// options of the `pollCreationMessage` in
     /// [`NewsletterMessage::message`] to recover which option was voted for.
-    pub option_hash: [u8; 32],
+    pub option_hash: PollOptionHash,
     /// How many followers picked this option.
     pub count: u64,
 }
@@ -433,7 +435,7 @@ pub struct NewsletterMessage {
     /// associates it with `type="media"` and `mediatype="url"` link
     /// previews; this parser intentionally accepts it on any message for
     /// forward compatibility and carries it verbatim without interpreting it.
-    pub rcat: Option<Vec<u8>>,
+    pub rcat: Option<NewsletterRcat>,
 }
 
 impl NewsletterMessage {
@@ -684,6 +686,50 @@ impl<'a> Newsletter<'a> {
             })
     }
 
+    /// Fetch the capabilities available to this account on one channel.
+    /// Names are returned as sent by the server, including unknown capabilities.
+    pub async fn get_admin_capabilities(
+        &self,
+        jid: &Jid,
+    ) -> Result<HashSet<String>, NewsletterError> {
+        if !jid.is_newsletter() || jid.user.is_empty() || jid.device != 0 {
+            return Err(NewsletterError::InvalidRequest(
+                "expected a newsletter JID".into(),
+            ));
+        }
+        let response = self
+            .client
+            .mex()
+            .execute(mex_request!(fetch_newsletter_admin_capabilities {
+                newsletter_id: Some(jid.to_string()),
+            }))
+            .await?;
+        let data = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("xwa2_newsletter_admin"))
+            .ok_or_else(|| NewsletterError::InvalidRequest("missing capabilities data".into()))?;
+        parse_admin_capabilities(data)
+    }
+
+    /// Fetch capabilities for all channels this account administers in one query.
+    /// A channel can be present with an empty set of capabilities.
+    pub async fn list_admin_capabilities(
+        &self,
+    ) -> Result<HashMap<Jid, HashSet<String>>, NewsletterError> {
+        let response = self
+            .client
+            .mex()
+            .execute(mex_request!(fetch_newsletters_admin_capabilities {}))
+            .await?;
+        let data = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("xwa2_newsletters_admin_capabilities"))
+            .ok_or_else(|| NewsletterError::InvalidRequest("missing capabilities data".into()))?;
+        parse_channel_capabilities(data)
+    }
+
     /// Fetch a newsletter's admin-side information, including its admin count.
     ///
     /// The admin count has no query of its own: it rides along with the admin
@@ -885,7 +931,7 @@ impl<'a> Newsletter<'a> {
     pub async fn send_poll_vote(
         &self,
         target: &crate::NewsletterMessageRef<'_>,
-        option_hashes: &[[u8; 32]],
+        option_hashes: &[PollOptionHash],
     ) -> Result<crate::StanzaId, NewsletterError> {
         let server_id = target.require_server_id()?;
         self.send_poll_vote_raw(target.chat(), server_id.get(), option_hashes)
@@ -957,7 +1003,7 @@ impl<'a> Newsletter<'a> {
         &self,
         jid: &Jid,
         server_id: u64,
-        option_hashes: &[[u8; 32]],
+        option_hashes: &[PollOptionHash],
     ) -> Result<crate::StanzaId, NewsletterError> {
         if !jid.is_newsletter() {
             return Err(NewsletterError::InvalidRequest(
@@ -1086,14 +1132,14 @@ const MAX_POLL_VOTE_OPTIONS: usize = 1000;
 /// Refuse a selection WA Web could never send. Its UI produces a set of at
 /// most [`MAX_POLL_VOTE_OPTIONS`] distinct options, and how the server answers
 /// anything else has not been observed, so neither is left for it to decide.
-fn validate_poll_vote(option_hashes: &[[u8; 32]]) -> Result<(), NewsletterError> {
+fn validate_poll_vote(option_hashes: &[PollOptionHash]) -> Result<(), NewsletterError> {
     if option_hashes.len() > MAX_POLL_VOTE_OPTIONS {
         return Err(NewsletterError::InvalidRequest(format!(
             "a poll vote carries at most {MAX_POLL_VOTE_OPTIONS} options, got {}",
             option_hashes.len()
         )));
     }
-    let mut seen = std::collections::HashSet::with_capacity(option_hashes.len());
+    let mut seen = HashSet::with_capacity(option_hashes.len());
     if option_hashes.iter().any(|hash| !seen.insert(hash)) {
         return Err(NewsletterError::InvalidRequest(
             "a poll vote names each option at most once".into(),
@@ -1114,11 +1160,13 @@ fn build_poll_vote_node(
     jid: &Jid,
     id: &str,
     server_id: u64,
-    option_hashes: &[[u8; 32]],
+    option_hashes: &[PollOptionHash],
 ) -> wacore_binary::Node {
-    let votes = option_hashes
-        .iter()
-        .map(|hash| NodeBuilder::new("vote").bytes(hash.as_slice()).build());
+    let votes = option_hashes.iter().map(|hash| {
+        NodeBuilder::new("vote")
+            .bytes(hash.as_bytes().as_slice())
+            .build()
+    });
     NodeBuilder::new("message")
         .attr("to", jid)
         .attr("id", id)
@@ -1244,6 +1292,44 @@ fn parse_admin_profile(value: &serde_json::Value) -> Option<NewsletterAdminProfi
         picture_id: value["picture"]["id"].as_str().map(str::to_string),
         picture_direct_path: value["picture"]["direct_path"].as_str().map(str::to_string),
     })
+}
+
+fn parse_admin_capabilities(admin: &serde_json::Value) -> Result<HashSet<String>, NewsletterError> {
+    if admin.is_null() {
+        return Ok(HashSet::new());
+    }
+    let admin = admin
+        .as_object()
+        .ok_or_else(|| NewsletterError::InvalidRequest("invalid channel admin".into()))?;
+    match admin.get("capabilities") {
+        None | Some(serde_json::Value::Null) => Ok(HashSet::new()),
+        Some(value) => serde::Deserialize::deserialize(value)
+            .map_err(|_| NewsletterError::InvalidRequest("invalid capability list".into())),
+    }
+}
+
+fn parse_channel_capabilities(
+    rows: &serde_json::Value,
+) -> Result<HashMap<Jid, HashSet<String>>, NewsletterError> {
+    if rows.is_null() {
+        return Ok(HashMap::new());
+    }
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| NewsletterError::InvalidRequest("invalid channel capabilities".into()))?;
+    rows.iter()
+        .map(|row| {
+            // WAJids.toNewsletterJid accepts both bare ids and full channel JIDs.
+            let id = row["id"]
+                .as_str()
+                .ok_or_else(|| NewsletterError::InvalidRequest("missing channel id".into()))?;
+            let user = id.strip_suffix("@newsletter").unwrap_or(id);
+            if user.is_empty() || !user.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(NewsletterError::InvalidRequest("invalid channel id".into()));
+            }
+            Ok((Jid::newsletter(user), parse_admin_capabilities(row)?))
+        })
+        .collect()
 }
 
 fn parse_newsletter_admin_info(value: &serde_json::Value) -> NewsletterAdminInfo {
@@ -1485,7 +1571,7 @@ pub(crate) fn parse_poll_votes(node: &NodeRef<'_>) -> Vec<NewsletterPollVote> {
         for v in children.iter().filter(|n| n.tag.as_ref() == "vote") {
             let Some(option_hash) = v
                 .content_bytes()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .and_then(|bytes| PollOptionHash::try_from(bytes).ok())
             else {
                 continue;
             };
@@ -1655,7 +1741,7 @@ fn parse_newsletter_messages_response(
             rcat: msg_node
                 .get_optional_child("rcat")
                 .and_then(|n| n.content_bytes())
-                .map(<[u8]>::to_vec),
+                .map(|bytes| NewsletterRcat::from_vec(bytes.to_vec())),
         });
     }
 
@@ -1922,6 +2008,102 @@ mod tests {
         let off = mute_user_setting_variables(&jid, "MUTE_ADMIN_ACTIVITY", false);
         assert_eq!(off["input"]["type"], "MUTE_ADMIN_ACTIVITY");
         assert_eq!(off["input"]["value"], "OFF");
+    }
+
+    #[tokio::test]
+    async fn capability_queries_use_distinct_documents_and_variables() {
+        for all in [false, true] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let task = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let api = client.newsletter();
+                    if all {
+                        api.list_admin_capabilities().await.unwrap()
+                    } else {
+                        let caps = api
+                            .get_admin_capabilities(&Jid::newsletter("123"))
+                            .await
+                            .unwrap();
+                        HashMap::from([(Jid::newsletter("123"), caps)])
+                    }
+                })
+            };
+            let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let sent = sent.get();
+            let query = sent.get_optional_child("query").unwrap();
+            let variables: serde_json::Value =
+                serde_json::from_slice(query.content_bytes().unwrap()).unwrap();
+            let caps = json!(["QUIZ", "FUTURE_CAPABILITY", "QUIZ"]);
+            let data = if all {
+                assert_eq!(
+                    query.attrs().optional_string("query_id").as_deref(),
+                    Some("29854140540934001")
+                );
+                assert_eq!(variables, json!({"variables": {}}));
+                json!({"xwa2_newsletters_admin_capabilities": [
+                    {"id": "123", "capabilities": caps}, {"id": "456@newsletter", "capabilities": null}
+                ]})
+            } else {
+                assert_eq!(
+                    query.attrs().optional_string("query_id").as_deref(),
+                    Some("9801384413216421")
+                );
+                assert_eq!(
+                    variables,
+                    json!({"variables": {"newsletter_id": "123@newsletter"}})
+                );
+                json!({"xwa2_newsletter_admin": {"capabilities": caps}})
+            };
+            let id = sent.attrs().optional_string("id").unwrap().into_owned();
+            let reply = NodeBuilder::new("iq")
+                .attr("id", &id)
+                .attr("type", "result")
+                .children([NodeBuilder::new("result")
+                    .bytes(json!({"data": data}).to_string().into_bytes())
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &id, &reply).await;
+            let channels = task.await.unwrap();
+            assert_eq!(
+                channels[&Jid::newsletter("123")],
+                HashSet::from(["QUIZ".to_string(), "FUTURE_CAPABILITY".to_string()])
+            );
+            if all {
+                assert!(channels[&Jid::newsletter("456")].is_empty());
+            }
+            assert_eq!(transport.sent_count(), 1);
+        }
+    }
+
+    #[test]
+    fn capability_parsers_distinguish_empty_and_malformed_data() {
+        assert!(parse_admin_capabilities(&json!({})).unwrap().is_empty());
+        assert!(parse_admin_capabilities(&json!(null)).unwrap().is_empty());
+        assert!(parse_channel_capabilities(&json!(null)).unwrap().is_empty());
+        for invalid in [
+            json!({}),
+            json!([{}]),
+            json!([{"id":"1@lid"}]),
+            json!([{"id":"@newsletter"}]),
+            json!([{"id":"1", "capabilities":[3]}]),
+            json!([{"id":"1", "capabilities":"QUIZ"}]),
+        ] {
+            assert!(parse_channel_capabilities(&invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_reject_other_jid_types_locally() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        assert!(matches!(
+            client
+                .newsletter()
+                .get_admin_capabilities(&Jid::group("123"))
+                .await,
+            Err(NewsletterError::InvalidRequest(_))
+        ));
+        assert_eq!(transport.sent_count(), 0);
     }
 
     fn newsletter_jid() -> Jid {
@@ -3043,11 +3225,11 @@ mod tests {
                         .children([
                             NodeBuilder::new("vote")
                                 .attr("count", "7")
-                                .bytes(hash_a.to_vec())
+                                .bytes(hash_a.as_bytes().to_vec())
                                 .build(),
                             NodeBuilder::new("vote")
                                 .attr("count", "3")
-                                .bytes(hash_b.to_vec())
+                                .bytes(hash_b.as_bytes().to_vec())
                                 .build(),
                         ])
                         .build(),
@@ -3081,7 +3263,7 @@ mod tests {
         );
         assert!(msg.is_wamo_sub);
         assert_eq!(msg.media_type, Some(NewsletterMediaType::Image));
-        assert_eq!(msg.rcat.as_ref().map(Vec::len), Some(155));
+        assert_eq!(msg.rcat.as_ref().map(|rcat| rcat.len()), Some(155));
         assert_eq!(
             msg.votes,
             vec![
@@ -3342,14 +3524,16 @@ mod tests {
                             .attr("count", "2")
                             .bytes(vec![0x01, 0x02, 0x03])
                             .build(),
-                        NodeBuilder::new("vote").bytes(good.to_vec()).build(),
+                        NodeBuilder::new("vote")
+                            .bytes(good.as_bytes().to_vec())
+                            .build(),
                         NodeBuilder::new("vote")
                             .attr("count", "many")
-                            .bytes(good.to_vec())
+                            .bytes(good.as_bytes().to_vec())
                             .build(),
                         NodeBuilder::new("vote")
                             .attr("count", "9")
-                            .bytes(good.to_vec())
+                            .bytes(good.as_bytes().to_vec())
                             .build(),
                     ])
                     .build()])
@@ -3413,7 +3597,7 @@ mod tests {
                     NodeBuilder::new("votes")
                         .children([NodeBuilder::new("vote")
                             .attr("count", "2")
-                            .bytes(hash.to_vec())
+                            .bytes(hash.as_bytes().to_vec())
                             .build()])
                         .build(),
                     NodeBuilder::new("plaintext").bytes(Vec::new()).build(),
@@ -3568,7 +3752,7 @@ mod tests {
             NodeBuilder::new("votes")
                 .children([NodeBuilder::new("vote")
                     .attr("count", "3")
-                    .bytes(hash.to_vec())
+                    .bytes(hash.as_bytes().to_vec())
                     .build()])
                 .build(),
             NodeBuilder::new("reactions")
@@ -3711,11 +3895,13 @@ mod tests {
     const MONDAYS: &str = "😶‍🌫️ Mondays should be illegal.";
     const MONDAYS_HASH: &str = "ea53ff01672231aa49905b2a74164330b2a006d6f731d1227171fd92d3779322";
 
-    fn option_hash(hex_digest: &str) -> [u8; 32] {
-        hex::decode(hex_digest)
-            .expect("hex")
-            .try_into()
-            .expect("32 bytes")
+    fn option_hash(hex_digest: &str) -> PollOptionHash {
+        PollOptionHash::from_bytes(
+            hex::decode(hex_digest)
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes"),
+        )
     }
 
     fn vote_bytes(node: &wacore_binary::Node) -> Vec<Vec<u8>> {
@@ -3797,7 +3983,10 @@ mod tests {
         assert_eq!(meta.attrs.len(), 1, "a vote's meta carries no contenttype");
         assert!(meta.content.is_none());
 
-        assert_eq!(vote_bytes(&node), [option_hash(JUST_THIS_HASH).to_vec()]);
+        assert_eq!(
+            vote_bytes(&node),
+            [option_hash(JUST_THIS_HASH).as_bytes().to_vec()]
+        );
     }
 
     /// A multi-select vote is one stanza with a `<vote>` per option, in the
@@ -3812,7 +4001,10 @@ mod tests {
             let node = build_poll_vote_node(&newsletter_jid(), "3EB0", 777, &hashes);
             assert_eq!(
                 vote_bytes(&node),
-                hashes.iter().map(|hash| hash.to_vec()).collect::<Vec<_>>()
+                hashes
+                    .iter()
+                    .map(|hash| hash.as_bytes().to_vec())
+                    .collect::<Vec<_>>()
             );
         }
     }
@@ -3833,7 +4025,7 @@ mod tests {
 
     #[test]
     fn a_poll_vote_is_refused_past_the_option_cap_or_with_a_repeat() {
-        let distinct: Vec<[u8; 32]> = (0..=MAX_POLL_VOTE_OPTIONS)
+        let distinct: Vec<PollOptionHash> = (0..=MAX_POLL_VOTE_OPTIONS)
             .map(|i| wacore::poll::compute_option_hash(&i.to_string()))
             .collect();
 

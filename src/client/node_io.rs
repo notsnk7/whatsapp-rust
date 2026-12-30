@@ -21,6 +21,12 @@ pub(crate) enum PermitSuspension {
     Reconnected,
 }
 
+#[derive(Default)]
+struct PhashAudience {
+    group: Option<crate::send::group_repair::GroupSendSnapshot>,
+    primary: Option<crate::send::DmSentPrimary>,
+}
+
 /// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
 /// routine reconnect path out of `Err`, so severity consumers (logs, error
 /// trackers) only fire for genuine failures.
@@ -526,6 +532,7 @@ impl Client {
                         self.stats
                             .mark_recv_activity_at(self.runtime.monotonic_time());
                     }
+                    // Ack-bearing stanzas never wait on this reader.
                     if self.processes_inline(node.get()) {
                         self.process_decrypted_node_scoped(node, shutdown).await;
                     } else {
@@ -803,8 +810,8 @@ impl Client {
                 let count: usize = preview
                     .get_attr("count")
                     .map(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
 
                 if !offline_resume::completion_started(self, generation) {
                     if count == 0 {
@@ -819,15 +826,11 @@ impl Client {
                         }
                     } else {
                         // The coordinator owns the announcement. The first preview
-                        // of a generation starts the counts, an early repeat adds
-                        // to the total without touching processed work, and a
-                        // late repeat is dropped. Use stronger memory ordering
-                        // for these state transitions.
-                        match self.offline_batch.note_preview(
-                            generation,
-                            count,
-                            self.runtime.monotonic_time(),
-                        ) {
+                        // of a generation starts the counts and a repeat adds
+                        // to the total without touching processed work, however
+                        // late it lands. Use stronger memory ordering for these
+                        // state transitions.
+                        match self.offline_batch.note_preview(generation, count) {
                             offline_resume::PreviewNote::Started { announced } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -849,6 +852,7 @@ impl Client {
                             offline_resume::PreviewNote::Accumulated {
                                 announced,
                                 schedule_continuation,
+                                retry_failed_pull,
                             } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -859,6 +863,12 @@ impl Client {
                                     // the backlog. Spawn its debounced task. No
                                     // first batch is claimed here.
                                     offline_resume::spawn_scheduled_continuation(
+                                        Arc::clone(self),
+                                        generation,
+                                    );
+                                }
+                                if retry_failed_pull {
+                                    offline_resume::spawn_failed_pull_retry(
                                         Arc::clone(self),
                                         generation,
                                     );
@@ -877,8 +887,7 @@ impl Client {
                                         .store(true, Ordering::Release);
                                 }
                             }
-                            offline_resume::PreviewNote::RejectedLate
-                            | offline_resume::PreviewNote::Stale => {}
+                            offline_resume::PreviewNote::Stale => {}
                         }
                     }
                 }
@@ -1013,6 +1022,7 @@ impl Client {
                     sink(StreamedResponse::Node(&node));
                 }
                 ResponseWaiter::Phash(_)
+                | ResponseWaiter::PhonePhash(_)
                 | ResponseWaiter::GroupPhash(_, _)
                 | ResponseWaiter::TimedAck(_)
                 | ResponseWaiter::StatusSkdm(_) => {
@@ -1046,6 +1056,76 @@ impl Client {
             .await;
     }
 
+    /// Drain a receipt section and ack off the socket reader. The stanza
+    /// itself was already intercepted/handled inline in arrival order;
+    /// only acceptance waiting moves to a task.
+    fn spawn_receipt_section_ack(
+        self: &Arc<Self>,
+        section: wacore::types::events::GuaranteedSection,
+        generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+        ack: Option<Arc<wacore_binary::OwnedNodeRef>>,
+        offline: Option<offline_resume::OfflinePendingGuard>,
+    ) {
+        let client = Arc::clone(self);
+        let guard = self.outbound_flush.try_track();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let mut section = section;
+            let outcome = client
+                .drain_guaranteed_section_outcome(
+                    &mut section,
+                    Some(generation),
+                    false,
+                    guard.is_some(),
+                )
+                .await;
+            // Once teardown closes the scope, release its guard so the
+            // flush is not held behind a full mailbox, then keep draining
+            // detached: delivery can still land, only the ack is withheld
+            // for redelivery.
+            if outcome == wacore::types::events::SectionDrain::Waiting
+                && guard.is_some()
+                && client.outbound_flush.is_closed()
+            {
+                drop(guard);
+                // Weak from here: a paused client whose host drops its last
+                // handle must still reach terminal shutdown instead of
+                // being kept alive by this drain.
+                let runtime = client.runtime.clone();
+                let terminal = client.shutdown_signal();
+                let weak = Arc::downgrade(&client);
+                drop(client);
+                loop {
+                    if weak.upgrade().is_none() || terminal.is_fired() {
+                        return;
+                    }
+                    match Self::drain_section_without_client(
+                        &runtime,
+                        &terminal,
+                        &mut section,
+                        Duration::from_secs(5),
+                        false,
+                    )
+                    .await
+                    {
+                        wacore::types::events::SectionDrain::Waiting => {
+                            runtime.sleep(Duration::from_millis(50)).await;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            let accepted = outcome == wacore::types::events::SectionDrain::Accepted;
+            if accepted
+                && !shutdown.is_fired()
+                && !client.outbound_flush.is_closed()
+                && let Some(node) = ack
+            {
+                client.maybe_deferred_ack(node, &shutdown, offline).await;
+            }
+        }));
+    }
+
     async fn dispatch_node_scoped(
         self: &Arc<Self>,
         node: Arc<wacore_binary::OwnedNodeRef>,
@@ -1068,6 +1148,18 @@ impl Client {
         // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
+        // An inline receipt (nothing observes it) emits no event, so a
+        // section here would only let an unrelated retained event park
+        // the socket reader behind a full mailbox.
+        let mut section = (should_ack
+            && matches!(
+                tag,
+                Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call)
+            )
+            && !(tag == Some(StanzaTag::Receipt)
+                && !self.has_stanza_interceptors()
+                && self.processes_inline(nr)))
+        .then(|| self.core.event_bus.begin_guaranteed_section());
 
         // A claimed group notification still owes an ACK, so persistence must
         // precede both interceptors and the built-in group effects.
@@ -1116,7 +1208,27 @@ impl Client {
             if reaches_message_handler(tag, nr) {
                 *offline = self.offline_batch.admit(generation, &node);
             }
-            if !shutdown.is_fired()
+            if tag == Some(StanzaTag::Receipt)
+                && let Some(section) = section.take()
+            {
+                self.spawn_receipt_section_ack(
+                    section,
+                    generation,
+                    shutdown.clone(),
+                    ack,
+                    offline.take(),
+                );
+                return;
+            }
+            let accepted = match section.take() {
+                Some(section) => {
+                    self.drain_guaranteed_section_in_generation(section, Some(generation))
+                        .await
+                }
+                None => true,
+            };
+            if accepted
+                && !shutdown.is_fired()
                 && let Some(node) = ack
                 && group_capture_generation.is_none_or(|generation| {
                     self.connection_generation.load(Ordering::Acquire) == generation
@@ -1209,7 +1321,31 @@ impl Client {
             }
         }
 
-        if !cancelled
+        if tag == Some(StanzaTag::Receipt)
+            && self.has_stanza_interceptors()
+            && let Some(section) = section.take()
+        {
+            self.spawn_receipt_section_ack(
+                section,
+                generation,
+                shutdown.clone(),
+                (!cancelled).then_some(deferred_ack_node).flatten(),
+                offline.take(),
+            );
+            return;
+        }
+        // Drain even when the handler cancelled its ack: events it already
+        // dispatched are still owed acceptance. The ack itself additionally
+        // requires the drain to have completed.
+        let accepted = match section.take() {
+            Some(section) => {
+                self.drain_guaranteed_section_in_generation(section, Some(generation))
+                    .await
+            }
+            None => true,
+        };
+        if accepted
+            && !cancelled
             && !shutdown.is_fired()
             && group_capture_generation.is_none_or(|generation| {
                 self.connection_generation.load(Ordering::Acquire) == generation
@@ -1787,13 +1923,15 @@ impl Client {
                     .map(|bytes| {
                         let device = self.persistence_manager.get_device_snapshot();
                         let own = device.pn.as_ref().ok_or("missing primary account")?;
-                        let identity: &[u8; 32] = device.identity_key.public_key.public_key_bytes();
+                        let identity = wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                            *device.identity_key.public_key.public_key_bytes(),
+                        );
                         let profile = self
                             .primary_mobile_session()
                             .ok_or("missing primary session profile")?
                             .self_identity_profile();
                         wacore::mobile::primary::validate_primary_account_identity_with_profile(
-                            bytes, identity, own, profile,
+                            bytes, &identity, own, profile,
                         )
                         .map(Box::new)
                         .map_err(|_| "invalid primary success device identity")
@@ -1968,19 +2106,6 @@ impl Client {
                     if key_client.connection_generation.load(Ordering::SeqCst) != key_generation {
                         return;
                     }
-
-                    // Diagnostics only — it reads two session rows and logs what it
-                    // found, establishing nothing (the PN→LID migration is lazy, on
-                    // the first message). It used to sit between `<success>` and the
-                    // `set_passive(false)` that gates offline delivery, where its two
-                    // serial DB reads delayed the backlog for a log line.
-                    if !key_client.is_mobile_primary()
-                        && let Err(e) = key_client.log_primary_phone_session_state().await
-                        && !key_client.is_shutting_down()
-                    {
-                        warn!(target: "Client/PDO", "Failed to check the primary-phone session on login: {e:?}");
-                    }
-
                     match key_client.upload_pre_keys_at_login().await {
                         // WAWebRegisterPassiveTasks runs the Kyber upload
                         // after the classic one, and skips it when that failed.
@@ -2062,6 +2187,20 @@ impl Client {
                 return;
             }
 
+            let flag_set = client_clone.needs_initial_full_sync.is_armed();
+            // The authoritative profile owns its baseline; the explicit
+            // SnapshotCompatible profile retains the shared bootstrap exchange.
+            // Peer snapshot recovery still rejects a primary asking itself.
+            #[cfg(feature = "mobile-core")]
+            let snapshot_bootstrap = client_clone.primary_mobile_session().is_some_and(|session| {
+                session.app_state_policy()
+                    == Some(crate::MobileAppStatePolicy::SnapshotCompatible)
+            });
+            #[cfg(not(feature = "mobile-core"))]
+            let snapshot_bootstrap = false;
+            let needs_initial_sync =
+                (!mobile_primary || snapshot_bootstrap) && (flag_set || needs_pushname_from_sync);
+
             // Background initialization queries (can run in parallel, non-blocking)
             let bg_client = client_clone.clone();
             let bg_generation = task_generation;
@@ -2101,11 +2240,14 @@ impl Client {
                 };
                 let privacy_fut = bg_client.refresh_privacy_settings(bg_generation);
                 let digest_fut = bg_client.validate_digest_key();
-                // Off the pre-active critical path: WA Web's passive tasks don't
-                // include an own-device usync (it resolves device lists on demand
-                // at send time), so syncing here instead of before the active IQ
-                // starts offline delivery one round-trip sooner.
-                let device_list_fut = bg_client.sync_own_device_list();
+                // Fresh pairing owns this query in syncCriticalData. On resume
+                // it can run alongside the other post-active queries.
+                let device_list_fut = async {
+                    if needs_initial_sync {
+                        return Ok(());
+                    }
+                    bg_client.sync_own_device_list().await
+                };
 
                 let (r_props, r_block, r_priv, r_digest, r_devices) = futures::join!(
                     props_fut,
@@ -2167,79 +2309,9 @@ impl Client {
                     warn!("Background init: Failed to prune expired tc_tokens: {e:?}");
                 }
 
-                // One-time backfill for accounts that synced `regular`
-                // before the persisted link-preview settings existed.
-                // Their saved cursor means incremental sync will never
-                // redeliver the unchanged setting or flag list, so replay
-                // the collection snapshot once. Eligibility is the
-                // bootstrapped marker alone: a partially populated record
-                // (flags synced, preference never toggled, or a replay
-                // that failed halfway) still needs the replay, and the
-                // marker stops accounts whose setting was never toggled
-                // from resyncing on every startup.
-                if bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
-                    && bg_client.is_socket_connected()
-                {
-                    let settings = bg_client
-                        .persistence_manager
-                        .link_preview_settings_snapshot();
-                    if !settings
-                        .as_deref()
-                        .is_some_and(|settings| settings.link_preview_bootstrapped())
-                    {
-                        let has_regular_version = bg_client
-                            .persistence_manager
-                            .backend_lease()
-                            .get_version("regular")
-                            .await
-                            .map(|version| version.is_some())
-                            .unwrap_or(false);
-                        if has_regular_version
-                            && bg_client.connection_generation.load(Ordering::SeqCst)
-                                == bg_generation
-                        {
-                            match bg_client
-                                .resync_app_state_collection(WAPatchName::Regular)
-                                .await
-                            {
-                                Ok(report) if report.all_synced() => {
-                                    if let Err(e) = bg_client
-                                        .persistence_manager
-                                        .mark_link_preview_settings_bootstrapped()
-                                        .await
-                                    {
-                                        debug!(
-                                            "Link-preview settings backfill marker failed; will retry next startup: {e}"
-                                        );
-                                    }
-                                }
-                                Ok(_) => debug!(
-                                    "Link-preview settings backfill still stale; will retry next startup"
-                                ),
-                                Err(e) => debug!(
-                                    "Link-preview settings backfill failed; will retry next startup: {e}"
-                                ),
-                            }
-                        }
-                    }
-                }
             }));
 
             check_generation!();
-
-            let flag_set = client_clone.needs_initial_full_sync.is_armed();
-            // The authoritative profile owns its baseline; the explicit
-            // SnapshotCompatible profile retains the shared bootstrap exchange.
-            // Peer snapshot recovery still rejects a primary asking itself.
-            #[cfg(feature = "mobile-core")]
-            let snapshot_bootstrap = client_clone.primary_mobile_session().is_some_and(|session| {
-                session.app_state_policy()
-                    == Some(crate::MobileAppStatePolicy::SnapshotCompatible)
-            });
-            #[cfg(not(feature = "mobile-core"))]
-            let snapshot_bootstrap = false;
-            let needs_initial_sync =
-                (!mobile_primary || snapshot_bootstrap) && (flag_set || needs_pushname_from_sync);
 
             if needs_initial_sync {
                 // Boxed, and the arm behind its own `async fn`, because a Rust
@@ -2385,18 +2457,6 @@ impl Client {
         needs_pushname_from_sync: bool,
         #[cfg(feature = "bench-harness")] startup_task: &bench_startup::StartupTask,
     ) {
-        macro_rules! check_generation {
-            () => {
-                if self.connection_generation.load(Ordering::SeqCst) != task_generation {
-                    debug!("Post-login task cancelled: connection generation changed");
-                    return;
-                }
-            };
-        }
-
-        // === Fresh pairing path ===
-        // Like WhatsApp Web's syncCriticalData(): await critical collections before
-        // dispatching Connected, so blocklist/privacy settings are applied first.
         debug!(
             target: "Client/AppState",
             "Starting Initial App State Sync (flag_set={flag_set}, needs_pushname={needs_pushname_from_sync})"
@@ -2404,13 +2464,23 @@ impl Client {
 
         const CRITICAL_COLLECTIONS: [WAPatchName; 2] =
             [WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow];
-        // Single deadline for the whole critical path (key-share grace + batched
-        // IQ + missing-key fallback). Matches WhatsApp Web's WAWebSyncBootstrap
-        // 180s critical-data deadline. Armed before the wait so every step below
-        // is bounded by the same clock.
-        const CRITICAL_SYNC_TIMEOUT_SECS: u64 = 180;
-        let critical_deadline =
-            self.runtime.monotonic_time() + Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS);
+        // A shutdown can retire the connection without advancing the generation.
+        let critical_signal = self.connection_shutdown_signal();
+        if critical_signal.is_fired()
+            || self.connection_generation.load(Ordering::SeqCst) != task_generation
+        {
+            return;
+        }
+        // WAWebSyncBootstrap gives the entire critical path one 180s deadline.
+        let critical_scope = SyncScope {
+            generation: task_generation,
+            deadline: Some(self.runtime.monotonic_time() + Self::CRITICAL_SYNC_TIMEOUT),
+        };
+        // Stored keys can apply setting_pushName before a new share. Preserve
+        // the regular collections across reconnect before that signal is lost.
+        if !self.update_bootstrap_gate(critical_scope, true) {
+            return;
+        }
         // Claimed by whichever of the sync and the watchdog gets there
         // first, and never by both. A plain "the sync finished" flag is not
         // enough: `reconnect_immediately` sets `expected_disconnect` and
@@ -2418,10 +2488,7 @@ impl Client {
         // socket, so a sync landing in that window would abort the
         // watchdog mid-teardown and leave the connection up, flagged for a
         // disconnect that never comes, with `dispatch_connected` declining
-        // to announce it. The claim is also not a push_name check, which
-        // was never a reliable proxy: a business account gets push_name
-        // set from business_name at pairing (src/pair.rs) while still
-        // needing the full sync.
+        // to announce it. Business accounts can already have a name at pairing.
         let critical_sync_settled = Arc::new(AtomicBool::new(false));
         let timeout_client = self.clone();
         let timeout_generation = task_generation;
@@ -2432,11 +2499,12 @@ impl Client {
         let critical_sync_timeout_handle = timeout_rt.spawn(Box::pin(async move {
             #[cfg(feature = "bench-harness")]
             let _startup_task = timeout_startup;
-            timeout_client.runtime.sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS)).await;
+            timeout_client
+                .runtime
+                .sleep(Self::CRITICAL_SYNC_TIMEOUT)
+                .await;
             // Check generation — if connection was replaced, this timeout is stale
-            if timeout_client.connection_generation.load(Ordering::SeqCst)
-                != timeout_generation
-            {
+            if timeout_client.connection_generation.load(Ordering::SeqCst) != timeout_generation {
                 return;
             }
             if timeout_settled.swap(true, Ordering::SeqCst) {
@@ -2447,8 +2515,8 @@ impl Client {
             } else {
                 warn!(
                     target: "Client/AppState",
-                    "Critical app state sync produced no answer within {CRITICAL_SYNC_TIMEOUT_SECS}s. \
-                     Reconnecting to retry."
+                    "Critical app state sync produced no answer within {}s. Reconnecting to retry.",
+                    Self::CRITICAL_SYNC_TIMEOUT.as_secs()
                 );
                 // WhatsApp Web does socketLogout here which clears device identity.
                 // We reconnect instead — preserving credentials and keeping the
@@ -2457,42 +2525,15 @@ impl Client {
             }
         }));
 
-        // Brief grace for the auto-shared key that the primary sends at pairing
-        // (the WA Web primary path). The listener is registered before the flag
-        // check because the notifier is not sticky — a key-share landing in the
-        // load→listen gap would otherwise be missed. This wait is only an
-        // optimization to avoid a redundant explicit key request in the common
-        // fast case; if the key is late (heavy history sync) or never
-        // auto-shared, the batched sync below falls back to an explicit
-        // AppStateSyncKeyRequest bounded by `critical_deadline`, so correctness
-        // does not depend on this grace.
-        const KEY_SHARE_GRACE_SECS: u64 = 10;
-        let key_share_listener = self.initial_keys_synced_notifier.listen();
-        if !self.initial_app_state_keys_received.load(Ordering::Relaxed) {
-            debug!(
-                target: "Client/AppState",
-                "Waiting up to {KEY_SHARE_GRACE_SECS}s for the auto-shared app state key..."
-            );
-            let _ = rt_timeout(
-                &*self.runtime,
-                Duration::from_secs(KEY_SHARE_GRACE_SECS),
-                key_share_listener,
-            )
-            .await;
-
-            // Check if connection was replaced while waiting
-            check_generation!();
+        // WAWebSyncBootstrap starts the critical fetch after syncMyDeviceListJob.
+        // The snapshot request and encrypted downloads need no app-state key.
+        if let Err(e) = Box::pin(self.sync_own_device_list()).await
+            && !self.is_shutting_down()
+        {
+            self.log_sync_error("sync own device list", &e);
         }
 
-        // Await critical collections via batched IQ before dispatching Connected.
-        // The deadline lets the missing-key fallback recover a late/never-shared
-        // key on this connection instead of stalling to the watchdog.
-        check_generation!();
-        // Captured before the fetch: a shutdown firing during it can
-        // leave the generation unchanged, and the scope check below
-        // cannot see that retirement.
-        let critical_signal = self.connection_shutdown_signal();
-        let critical_scope = self.sync_scope(Some(critical_deadline));
+        // The batch binds to the original generation even if discovery raced a reconnect.
         let result = self
             .sync_collections_batched_attempt(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
             .await;
@@ -2593,10 +2634,18 @@ impl Client {
             );
             return;
         }
-        if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
-            self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
-        }
+        let retry_at = if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
+            self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor)
+        } else {
+            None
+        };
 
+        // Empty or refused batches can finish without reaching key recovery.
+        // Publish any backoff to competing owners before waiting for the share.
+        self.wait_for_initial_share(critical_scope).await;
+        if critical_signal.is_fired() {
+            return;
+        }
         if !self
             .finish_critical_bootstrap(critical_scope, &plan, &outcome)
             .await
@@ -2615,25 +2664,16 @@ impl Client {
         // background slice below. Everything else in the background
         // sync is unrelated first-sync work and goes out immediately
         // instead of waiting out a detached sleep behind it.
-        let mut settlement = None;
-        let mut routed_refused = false;
-        if !critical_retry_floor.is_zero() {
-            // Only the collections sent on the refused page wait out
-            // the floor. An earlier page's retryable sibling stays on
-            // its ordinary background schedule below.
-            let refused = &refused_floored;
-            if !refused.is_empty() {
-                routed_refused = true;
-                settlement = self.schedule_refused_critical_floor(
-                    refused.clone(),
-                    critical_scope,
-                    critical_retry_floor,
-                    critical_refused,
-                );
-                critical_retry.retain(|name| !refused.contains(name));
-            }
-        }
-        let background_refused = critical_refused || routed_refused;
+        let settlement = retry_at.and_then(|deadline| {
+            critical_retry.retain(|name| !refused_floored.contains(name));
+            self.schedule_refused_critical_floor(
+                refused_floored,
+                critical_scope,
+                deadline,
+                critical_refused,
+            )
+        });
+        let background_refused = critical_refused || retry_at.is_some();
 
         // Spawn remaining non-critical collections in background
         let sync_client = self.clone();
@@ -2843,13 +2883,37 @@ impl Client {
                 subsystem::on_response(self, node.get());
             }
             ResponseWaiter::Phash(waiter) => {
-                let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience::default(),
+                    None,
+                    None,
+                    false,
+                );
+            }
+            ResponseWaiter::PhonePhash(saved) => {
+                let PhonePhashWaiter { waiter, primary } = *saved;
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience {
+                        primary: Some(primary),
+                        group: None,
+                    },
+                    None,
+                    None,
+                    false,
+                );
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
-                    Some(*devices),
+                    PhashAudience {
+                        group: Some(*devices),
+                        primary: None,
+                    },
                     None,
                     None,
                     false,
@@ -2888,13 +2952,37 @@ impl Client {
                 subsystem::on_response(self, node.get());
             }
             ResponseWaiter::Phash(waiter) => {
-                let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience::default(),
+                    None,
+                    None,
+                    false,
+                );
+            }
+            ResponseWaiter::PhonePhash(saved) => {
+                let PhonePhashWaiter { waiter, primary } = *saved;
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience {
+                        primary: Some(primary),
+                        group: None,
+                    },
+                    None,
+                    None,
+                    false,
+                );
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
-                    Some(*devices),
+                    PhashAudience {
+                        group: Some(*devices),
+                        primary: None,
+                    },
                     None,
                     None,
                     false,
@@ -3118,6 +3206,7 @@ impl Client {
             {
                 self.spawn_scheduled_dm_repair(
                     repair.waiter,
+                    repair.dm_primary,
                     id.into_owned(),
                     phash.into_owned(),
                     scheduled,
@@ -3128,7 +3217,10 @@ impl Client {
             self.check_phash_against_ack(
                 node,
                 repair.waiter,
-                repair.group,
+                PhashAudience {
+                    group: repair.group,
+                    primary: repair.dm_primary.map(|proof| *proof),
+                },
                 repair.resend_payload,
                 repair.marked_devices,
                 true,
@@ -3143,11 +3235,15 @@ impl Client {
         self: &Arc<Self>,
         node: &wacore_binary::NodeRef<'_>,
         waiter: PhashWaiter,
-        group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
+        audience: PhashAudience,
         resend_payload: Option<Arc<Vec<u8>>>,
         marked_devices: Option<crate::send::MarkedDevicesRecord>,
         scheduled: bool,
     ) -> crate::send::GroupRollbackCompletion {
+        let PhashAudience {
+            group: group_devices,
+            primary,
+        } = audience;
         // Same precedence as the scheduled path's `parse_ack`.
         let rejected_group_code = node
             .get_attr("code")
@@ -3186,24 +3282,31 @@ impl Client {
                 crate::send::GroupRollbackCompletion::Waiting,
             );
         }
-        let Some(server) = node.get_attr("phash") else {
-            return crate::send::GroupRollbackCompletion::NotRequired;
-        };
-        // An acked group stanza confirms the SKDM delivery its
-        // marking recorded, match or mismatch alike; that is the
-        // settlement an older owed cleanup waits for. A nack code
-        // confirms nothing.
-        if group_devices.is_some()
+        // Acceptance, not phash agreement, admits the addressed
+        // devices for this exact message: the ack's phash only says
+        // whether the server knows of other devices, and WA Web
+        // reads it as optional, so a missing or disagreeing value
+        // must not leave an addressed member unable to retry. The
+        // same ack confirms the SKDM delivery its marking recorded,
+        // the settlement an older owed cleanup waits for. A nack
+        // code confirms and binds nothing.
+        if let Some(sent) = group_devices.as_ref()
             && node.get_attr("code").is_none()
             && node.get_attr("error").is_none()
         {
             self.confirm_sender_key_delivery(
                 &waiter.jid.to_string(),
                 &waiter.ack_devices,
-                group_devices.as_ref().and_then(|group| group.chain),
-                group_devices.as_ref().map_or(0, |group| group.pending_seq),
+                sent.chain,
+                sent.pending_seq,
             );
+            if let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string()) {
+                self.spawn_audience_bind(sent, &waiter.jid, &id);
+            }
         }
+        let Some(server) = node.get_attr("phash") else {
+            return crate::send::GroupRollbackCompletion::NotRequired;
+        };
         if server.as_str() == waiter.expected {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
@@ -3215,6 +3318,13 @@ impl Client {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let ack_at = self.runtime.monotonic_time();
+        // The record write races this repair, so it falls back to
+        // the payload retained in the snapshot.
+        let resend_payload = resend_payload.or_else(|| {
+            group_devices
+                .as_ref()
+                .and_then(|sent| sent.retry_payload.clone())
+        });
         let client = Arc::clone(self);
         let server = server.as_str().to_string();
         // Read off the ack rather than stored on the waiter: the id is only
@@ -3275,9 +3385,9 @@ impl Client {
                     return;
                 }
                 let resend = match (message_id.as_deref(), waiter.dm_devices) {
-                    (Some(message_id), Some(addressed)) => Some(crate::send::DmDeltaResend {
+                    (Some(message_id), Some(devices)) => Some(crate::send::DmDeltaResend {
                         message_id,
-                        addressed,
+                        addressed: crate::send::DmSentFanout { devices, primary },
                         unreached,
                     }),
                     _ => None,
@@ -3612,9 +3722,11 @@ impl Client {
 
         // Whether to proactively disconnect the transport after handling.
         let mut should_disconnect = false;
-        // CLOSE_SOCKET closes that are not expected disconnects (5xx,
-        // xml-not-well-formed) still owe the consumer a Disconnected event.
-        let mut close_cause = wacore::session_engine::lifecycle::CloseCause::Unmarked;
+        // CLOSE_SOCKET closes that are not expected disconnects (429, 5xx,
+        // xml-not-well-formed) still owe the consumer a Disconnected event
+        // carrying the stream error code. Outer None: no such close; inner
+        // None: the stanza carried no code (xml-not-well-formed).
+        let mut stream_error_close: Option<Option<u16>> = None;
 
         if !conflict_type.is_empty() {
             let kind = match conflict_type.as_str() {
@@ -3732,7 +3844,7 @@ impl Client {
                     // that backoff after this connection ends, exactly as
                     // for 503. Not expected, so no immediate redial.
                     should_disconnect = true;
-                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                    stream_error_close = Some(Some(429));
                 }
                 "503" => {
                     // Server is going down/restarting: mark logged-out so sends
@@ -3742,8 +3854,14 @@ impl Client {
                     // an expected disconnect: the reconnect owes its backoff.
                     info!("Got 503 service unavailable, closing socket to auto-reconnect.");
                     self.invalidate_session_authentication();
+                    self.core.event_bus.dispatch(Event::StreamError(
+                        crate::types::events::StreamError::builder()
+                            .code(code.to_string())
+                            .raw(node.to_owned())
+                            .build(),
+                    ));
                     should_disconnect = true;
-                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                    stream_error_close = Some(Some(503));
                 }
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
@@ -3755,9 +3873,8 @@ impl Client {
                     // WA Web (StreamError.js) knows <stream:error><ack/> (type "ack");
                     // name it instead of "Unknown". Root cause is usually an un-acked
                     // offline stanza; the server's <xmlstreamend/> drives the reconnect.
-                    if code
-                        .parse::<u32>()
-                        .is_ok_and(|code| (500..600).contains(&code))
+                    if let Ok(parsed) = code.parse::<u16>()
+                        && (500..600).contains(&parsed)
                     {
                         // 515/516 have their own arms above; every other 5xx
                         // is WA Web's CLOSE_SOCKET range. Code-less and
@@ -3767,7 +3884,7 @@ impl Client {
                         warn!("Stream error {code}: closing socket to recycle the stream");
                         self.invalidate_session_authentication();
                         should_disconnect = true;
-                        close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                        stream_error_close = Some(Some(parsed));
                     } else if node.get_optional_child("xml-not-well-formed").is_some() {
                         // WA Web (Handle/StreamError.js): "bad xml, closing socket"
                         // → CLOSE_SOCKET. A malformed frame desyncs the stream, so
@@ -3780,7 +3897,7 @@ impl Client {
                         );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
-                        close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                        stream_error_close = Some(None);
                     } else if let Some(ack) = node.get_optional_child("ack") {
                         warn!(
                             "Stream error carrying {}: the server is \
@@ -3806,8 +3923,8 @@ impl Client {
         // Unknown/ack-shaped errors fall through so the socket layer
         // notices a real teardown without us forcing one.
         if should_disconnect {
-            if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected {
-                self.mark_unexpected_close();
+            if let Some(code) = stream_error_close {
+                self.mark_stream_error_close(code);
             }
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
@@ -3959,6 +4076,9 @@ impl Client {
             .update_server_time_offset_at(node, self.runtime.wall_time_secs());
     }
 }
+
+#[cfg(test)]
+mod bootstrap_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4367,11 +4487,11 @@ mod tests {
                 .persistence_manager
                 .backend()
                 .set_sync_key(
-                    &[0, 0, 0, 0, 0, 1],
+                    &crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
                     crate::store::traits::AppStateSyncKey {
-                        key_data: vec![7; 32],
-                        fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                            &fingerprint,
+                        key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
+                        fingerprint: crate::AppStateKeyFingerprint::from_vec(
+                            waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                         ),
                         timestamp: 1000,
                     },
@@ -4455,7 +4575,7 @@ mod tests {
     #[tokio::test]
     async fn primary_with_a_durable_key_becomes_ready_without_companion_bootstrap() {
         let client = primary_startup_client().await;
-        let key_id = [0, 0, 0, 0, 0, 1];
+        let key_id = crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]);
         let mut fingerprint = waproto::whatsapp::message::AppStateSyncKeyFingerprint::default();
         fingerprint.raw_id = Some(7);
         fingerprint.current_index = Some(0);
@@ -4466,9 +4586,9 @@ mod tests {
             .set_sync_key(
                 &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![7; 32],
-                    fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                        &fingerprint,
+                    key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
+                    fingerprint: crate::AppStateKeyFingerprint::from_vec(
+                        waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                     ),
                     timestamp: 1000,
                 },
@@ -5297,6 +5417,8 @@ mod tests {
             addressing_mode: wacore::types::message::AddressingMode::Pn,
             chain: None,
             pending_seq: 0,
+            retry_payload: None,
+            audience_permit: None,
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")
@@ -5306,7 +5428,10 @@ mod tests {
         let _rollback = client.check_phash_against_ack(
             &ack.as_node_ref(),
             waiter,
-            Some(sent),
+            PhashAudience {
+                group: Some(sent),
+                primary: None,
+            },
             None,
             None,
             false,
@@ -5339,6 +5464,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for SizingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.sizes
                 .lock()

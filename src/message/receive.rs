@@ -1,4 +1,5 @@
 //! Core incoming-message pipeline: classify, decrypt and process.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use super::*;
 use crate::client::PermitSuspension;
@@ -6,6 +7,14 @@ use smallvec::SmallVec;
 use wacore::telemetry::LiveAdmissionRefusal;
 use wacore_binary::diagnostics::{ObservedId, ProtocolText};
 use wacore_binary::jid::ObservedJid;
+
+fn decrypt_fail_hint(node: &NodeRef<'_>) -> Option<crate::types::events::DecryptFailMode> {
+    use crate::types::events::DecryptFailMode;
+    let ValueRef::String(mode) = node.get_attr("decrypt-fail")? else {
+        return None;
+    };
+    (!mode.is_empty()).then(|| DecryptFailMode::try_from(mode.as_ref()).unwrap_or_default())
+}
 
 #[derive(Debug, thiserror::Error)]
 enum CompanionCertificateError {
@@ -354,7 +363,7 @@ impl Client {
         &self,
         sender: &Jid,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
     ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_at_address(
             sender,
@@ -371,7 +380,7 @@ impl Client {
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
     ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_inner(
             sender,
@@ -420,7 +429,9 @@ impl Client {
             let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) else {
                 continue;
             };
-            let identity = *message.identity_key().public_key().public_key_bytes();
+            let identity = IdentityKeyBytes::from_bytes(
+                *message.identity_key().public_key().public_key_bytes(),
+            );
             drop(message);
             let validation = self
                 .validate_incoming_companion_identity_inner(
@@ -443,7 +454,7 @@ impl Client {
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
         account_locked: bool,
     ) -> Result<(), CompanionValidationError> {
         let backend = self
@@ -452,7 +463,7 @@ impl Client {
             .backend
             .clone();
         match self.signal_cache.get_identity(address, &*backend).await? {
-            Some(known) if known.as_ref() == identity => return Ok(()),
+            Some(known) if known.as_ref() == identity.as_bytes() as &[u8] => return Ok(()),
             None => {
                 let ordinary = sender.to_protocol_address();
                 if address != &ordinary
@@ -460,7 +471,7 @@ impl Client {
                         .signal_cache
                         .get_identity(&ordinary, &*backend)
                         .await?
-                        .is_some_and(|known| known.as_ref() == identity)
+                        .is_some_and(|known| known.as_ref() == identity.as_bytes() as &[u8])
                 {
                     return Ok(());
                 }
@@ -532,7 +543,9 @@ impl Client {
             .filter(|payload| payload.enc_type == EncType::PreKeyMessage)
         {
             if let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) {
-                let identity = *message.identity_key().public_key().public_key_bytes();
+                let identity = IdentityKeyBytes::from_bytes(
+                    *message.identity_key().public_key().public_key_bytes(),
+                );
                 let validation = self
                     .validate_incoming_companion_identity_inner(
                         sender,
@@ -678,7 +691,13 @@ impl Client {
         // stanza shapes that actually reach here never spill to the heap.
         let mut all_enc_nodes: SmallVec<[&NodeRef<'_>; 4]> = SmallVec::new();
         let mut media_type: Option<crate::types::message::EncMediaType> = None;
+        let mut enc_mode = None;
         for enc_node in message_enc_nodes_for_device(nr, own_jid.as_ref()) {
+            if enc_mode != Some(crate::types::events::DecryptFailMode::Hide)
+                && let Some(mode) = decrypt_fail_hint(enc_node)
+            {
+                enc_mode = Some(mode);
+            }
             // The declared media type belongs to the message, not to a device
             // copy, so the first `<enc>` carrying one settles it for the whole
             // stanza and a divergent later value is dropped.
@@ -694,18 +713,10 @@ impl Client {
             Ok(mut info) => {
                 info.media_type = media_type;
                 if info.is_status_stanza || info.source.chat.is_status_broadcast() {
-                    let hide = all_enc_nodes.iter().any(|enc| {
-                        enc.attrs().optional_string("decrypt-fail").as_deref() == Some("hide")
-                    });
-                    let mode = if hide {
-                        crate::types::events::DecryptFailMode::Hide
-                    } else {
-                        crate::types::events::DecryptFailMode::Show
-                    };
                     let can_nack = wacore::types::message::envelope_is_coherent(
                         info.r#type.as_ref(),
                         info.meta_info.as_deref().and_then(|meta| meta.poll_type),
-                        mode,
+                        enc_mode.unwrap_or_default(),
                     );
                     info.meta_info
                         .get_or_insert_with(Default::default)
@@ -796,7 +807,7 @@ impl Client {
         // a newsletter only through our own from plus a recipient attr gets
         // no ack, exactly as it got no generic ack before.
         if info.source.chat.is_newsletter() {
-            let acknowledge = self.handle_newsletter_message(nr, &info).await;
+            let acknowledge = self.handle_newsletter_message(nr, &info, &shutdown).await;
             let eligible = Self::should_ack_stanza(
                 wacore::stanza::wire_tags::StanzaTag::try_from(nr.tag.as_ref()).ok(),
                 nr,
@@ -935,7 +946,6 @@ impl Client {
         let mut group_payloads = Vec::new();
         let mut bot_payloads = Vec::new();
         let mut max_sender_retry_count = 0;
-        let mut has_hide_fail = false;
         let mut had_unknown_enc = false;
         let mut had_custom_handler = false;
 
@@ -946,15 +956,6 @@ impl Client {
 
         for (enc_index, enc_node) in all_enc_nodes.iter().enumerate() {
             max_sender_retry_count = max_sender_retry_count.max(sender_retry_count(enc_node));
-
-            // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide")
-            if enc_node
-                .get_attr("decrypt-fail")
-                .map(|v| v.as_str())
-                .is_some_and(|s| s == "hide")
-            {
-                has_hide_fail = true;
-            }
 
             let enc_type = match enc_node.attrs().optional_string("type") {
                 Some(t) => t,
@@ -1102,11 +1103,11 @@ impl Client {
             bot_payloads,
             had_custom_handler,
             max_sender_retry_count,
-            decrypt_fail_mode: if has_hide_fail {
-                crate::types::events::DecryptFailMode::Hide
-            } else {
-                crate::types::events::DecryptFailMode::Show
-            },
+            // WAWebHandleMsgParser checks only selected enc nodes for status coherence.
+            // Match whatsmeow's meta fallback only for the placeholder hint.
+            decrypt_fail_mode: enc_mode
+                .or_else(|| nr.get_optional_child("meta").and_then(decrypt_fail_hint))
+                .unwrap_or_default(),
             ack_recipient,
         })
     }
@@ -1174,12 +1175,7 @@ impl Client {
             } else {
                 EncDecryptFailureReason::NotAttempted
             };
-            self.report_enc_decrypt_failure(
-                info,
-                payload.enc_index,
-                payload.enc_type.as_wire_str(),
-                reason,
-            );
+            self.report_payload_decrypt_failure(info, payload, reason);
         }
     }
 
@@ -1704,10 +1700,9 @@ impl Client {
                 // plaintext on any delivery and there is no earlier success for
                 // the redelivery to stand in for.
                 for payload in &group_payloads {
-                    self.report_enc_decrypt_failure(
+                    self.report_payload_decrypt_failure(
                         &info,
-                        payload.enc_index,
-                        payload.enc_type.as_wire_str(),
+                        payload,
                         EncDecryptFailureReason::NotAttempted,
                     );
                 }
@@ -2323,14 +2318,7 @@ impl Client {
             let decrypt_res = {
                 adapter.session_store.2 = (info.source.is_from_me
                     && self.cache_config.msg_secret_policy.persists())
-                .then(|| {
-                    Arc::new(msg_secret::WasaReceiveCommit::new(
-                        &self,
-                        info,
-                        padding_version,
-                    ))
-                        as Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>
-                });
+                .then(|| Arc::new(WasaReceiveCommit::new(&self, info, padding_version)));
                 let decrypt_res = decrypt_session_message(
                     &mut parsed_message,
                     &signal_address,
@@ -3159,10 +3147,9 @@ impl Client {
             && info.source.chat.server != wacore_binary::Server::Broadcast
         {
             for payload in payloads {
-                self.report_enc_decrypt_failure(
+                self.report_payload_decrypt_failure(
                     info,
-                    payload.enc_index,
-                    payload.enc_type.as_wire_str(),
+                    payload,
                     EncDecryptFailureReason::NotAttempted,
                 );
             }
@@ -3283,10 +3270,9 @@ impl Client {
                             skdm_only = false;
                             plaintext_failed = true;
                             log::warn!("Failed processing group plaintext (batch): {e:?}");
-                            self.report_enc_decrypt_failure(
+                            self.report_payload_decrypt_failure(
                                 info,
-                                enc_index,
-                                enc_type,
+                                payload,
                                 EncDecryptFailureReason::PlaintextUnusable,
                             );
                         }
@@ -3313,10 +3299,9 @@ impl Client {
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         // Expiry deliberately ends recovery for this slot, but
                         // cannot poison a useful sibling's durable receipt.
-                        self.report_raw_enc_decrypt_failure(
+                        self.emit_payload_decrypt_failure(
                             info,
-                            enc_index,
-                            Some(enc_type),
+                            payload,
                             EncDecryptFailureReason::NoSenderKey,
                         );
                         log::debug!(
@@ -3331,10 +3316,9 @@ impl Client {
                     // a protocol-only sibling's successful response.
                     skdm_only = false;
                     expired_only = false;
-                    self.report_enc_decrypt_failure(
+                    self.report_payload_decrypt_failure(
                         info,
-                        enc_index,
-                        enc_type,
+                        payload,
                         EncDecryptFailureReason::NoSenderKey,
                     );
 
@@ -3390,12 +3374,7 @@ impl Client {
                         reason => reason,
                     };
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
-                        self.report_raw_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            Some(enc_type),
-                            reason,
-                        );
+                        self.emit_payload_decrypt_failure(info, payload, reason);
                         log::debug!(
                             "[msg:{}] Ignoring decrypt error for expired status from {}: {:?}",
                             ObservedId::new(info.id.as_str()),
@@ -3406,7 +3385,7 @@ impl Client {
                     }
                     skdm_only = false;
                     expired_only = false;
-                    self.report_enc_decrypt_failure(info, enc_index, enc_type, reason);
+                    self.report_payload_decrypt_failure(info, payload, reason);
 
                     // Recoverable sender-key desync: retry receipt (prompts an SKDM
                     // resend), not a 500 NACK that would drop the message permanently.
@@ -3509,6 +3488,7 @@ impl Client {
     /// the refresh by the whole connection, and a user who added a second
     /// new device weeks later would never get another refresh. WA Web's
     /// `syncDeviceListJob` is likewise keyed only while the job runs.
+    #[cfg(test)]
     pub(crate) async fn schedule_unknown_device_sync(
         self: &Arc<Self>,
         user_jid: Jid,
@@ -3544,6 +3524,14 @@ impl Client {
                 log::debug!(
                     "Queueing {} for pending device sync (offline)",
                     user_jid.observe()
+                );
+            }
+            let generation = self.connection_generation.load(Ordering::Acquire);
+            if self.pending_device_sync.offline_flush_started(generation) {
+                crate::usync::spawn_offline_device_followups(
+                    self.clone(),
+                    vec![user_jid],
+                    (account, account_revision),
                 );
             }
             return;
@@ -3773,37 +3761,20 @@ impl Client {
         let skdm_only = skdm_carrier || wacore::messages::is_sender_key_distribution_only(&mut msg);
 
         if info.source.chat.is_group()
-            && let Some(protocol) = msg.protocol_message.as_option()
-            && protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
-            && let Some(key) = protocol.key.as_option()
-            && let Some(id) = key.id.as_deref().filter(|id| !id.is_empty())
-            && key
-                .remote_jid
-                .as_deref()
-                .and_then(|jid| jid.parse::<Jid>().ok())
-                .is_some_and(|chat| chat == info.source.chat)
+            && edit_revoke::protocol_kind(&msg) == Some(edit_revoke::EditRevokeKind::Revoke)
         {
+            // Only a revoke that the dispatch gate accepts, and that targets our
+            // own message, may stop its pending resend.
             let snapshot = self.persistence_manager.get_device_snapshot();
-            let participant = key
-                .participant
-                .as_deref()
-                .and_then(|jid| jid.parse::<Jid>().ok());
-            let targets_self = participant.as_ref().is_some_and(|participant| {
-                snapshot
-                    .pn
-                    .iter()
-                    .chain(snapshot.lid.iter())
-                    .any(|own| own.is_same_user_as(participant))
-            });
-            // Sender revokes use the authenticated sender's perspective of fromMe.
-            // Admin revokes name the original author explicitly.
-            let own_revoke = info.source.is_from_me
-                && key.from_me == Some(true)
-                && (key.participant.is_none() || targets_self);
-            let admin_revoke =
-                info.edit == wacore::types::message::EditAttribute::AdminRevoke && targets_self;
-            if own_revoke || admin_revoke {
-                self.cancel_group_message_repair(&info.source.chat, id);
+            let own = [snapshot.pn.as_ref(), snapshot.lid.as_ref()];
+            if let edit_revoke::Verdict::Accept(target) =
+                edit_revoke::authorize(&msg, info, info.source.sender_alt.as_ref(), own)
+                && own
+                    .into_iter()
+                    .flatten()
+                    .any(|own| wacore::types::jid::same_account_user(own, &target.author))
+            {
+                self.cancel_group_message_repair(&info.source.chat, target.id);
             }
         }
 
@@ -4038,7 +4009,7 @@ impl Client {
                             app_state_key_share_job.is_some(),
                             decrypted,
                             carrier,
-                            (Some(origin), receipt),
+                            (Some(origin), receipt, None),
                         )
                         .await;
                     (matches!(state, InboundCommitState::Durable), Some(state))
@@ -4235,7 +4206,7 @@ impl Client {
         &self,
         lid: &Jid,
         pn: &str,
-    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, crate::prekeys::CachedAdvIdentityError> {
         if let Some(identity) = self.cached_adv_account_identity(lid).await? {
             return Ok(Some(identity));
         }
@@ -4520,7 +4491,7 @@ mod adv_tests {
 
     /// Real parsable Signal envelopes and a valid ADV certificate; crypto
     /// failure is sufficient for the lock-lifetime test and changes no trust.
-    fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, [u8; 32]) {
+    fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, IdentityKeyBytes) {
         use wacore::libsignal::protocol::{IdentityKey, KeyPair};
         let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         let identity = IdentityKey::new(device.public_key);
@@ -4560,7 +4531,7 @@ mod adv_tests {
                 diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             }],
             certificate,
-            *device.public_key.public_key_bytes(),
+            IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes()),
         )
     }
 
@@ -4575,7 +4546,7 @@ mod adv_tests {
         let (warm_payloads, warm_certificate, warm_identity) = companion_payload_fixture();
         client
             .signal_cache
-            .put_identity(&warm.to_protocol_address(), &warm_identity)
+            .put_identity(&warm.to_protocol_address(), warm_identity.as_bytes())
             .await;
         let generation = client.connection_generation.load(Ordering::Acquire);
         let incoming = {
@@ -4762,7 +4733,9 @@ mod adv_tests {
         );
         assert_eq!(
             client.cached_adv_account_identity(&sender).await.unwrap(),
-            Some(*replacement.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *replacement.public_key.public_key_bytes()
+            ))
         );
         client.signal_shutdown_sync();
     }
@@ -4851,14 +4824,17 @@ mod adv_tests {
         let sender = Jid::pn_device("15550000002", 7);
         let ordinary = sender.to_protocol_address();
         let status = wacore::types::jid::status_session_address(&ordinary).unwrap();
-        let identity = [7; 32];
+        let identity = IdentityKeyBytes::from_bytes([7; 32]);
         assert!(
             client
                 .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
                 .await
                 .is_err()
         );
-        client.signal_cache.put_identity(&ordinary, &identity).await;
+        client
+            .signal_cache
+            .put_identity(&ordinary, identity.as_bytes())
+            .await;
         assert!(
             client
                 .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
@@ -4873,7 +4849,10 @@ mod adv_tests {
                 .is_err(),
             "a conflicting scoped key must not fall back to a stale ordinary key"
         );
-        client.signal_cache.put_identity(&status, &identity).await;
+        client
+            .signal_cache
+            .put_identity(&status, identity.as_bytes())
+            .await;
         client.signal_cache.delete_identity(&ordinary).await;
         assert!(
             client
@@ -4898,7 +4877,7 @@ mod adv_tests {
         let device = wacore::libsignal::protocol::KeyPair::generate(&mut rand::make_rng::<
             rand::rngs::StdRng,
         >());
-        let identity: [u8; 32] = *device.public_key.public_key_bytes();
+        let identity = IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes());
         assert!(
             client
                 .validate_incoming_companion_identity(&sender, None, &identity)
@@ -4923,13 +4902,17 @@ mod adv_tests {
         );
         assert!(
             client
-                .validate_incoming_companion_identity(&sender, Some(&certificate), &[0; 32])
+                .validate_incoming_companion_identity(
+                    &sender,
+                    Some(&certificate),
+                    &IdentityKeyBytes::from_bytes([0; 32])
+                )
                 .await
                 .is_err()
         );
         client
             .signal_cache
-            .put_identity(&sender.to_protocol_address(), &identity)
+            .put_identity(&sender.to_protocol_address(), identity.as_bytes())
             .await;
         assert!(
             client

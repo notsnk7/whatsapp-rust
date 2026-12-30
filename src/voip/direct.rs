@@ -1,4 +1,5 @@
 //! Host capabilities for direct-call control. Signal and connection ownership remain with the host.
+use wacore::types::byte_roles::DeviceIdentityBytes;
 
 use std::sync::Arc;
 
@@ -16,13 +17,32 @@ use wacore_binary::{Jid, Node};
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::StaleOfferClaims;
 
-const ANSWER_TRANSITION_LANES: usize = 16;
+pub(super) mod announcements;
+
+type AnswerTransitions = Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>;
 
 /// Encryption results retain the full rung device set even when some devices cannot be encrypted.
 pub struct DirectCallKeys {
     pub device_keys: Vec<OfferDeviceKey>,
     pub ring_devices: Vec<Jid>,
-    pub device_identity: Option<Vec<u8>>,
+    pub device_identity: Option<DeviceIdentityBytes>,
+}
+
+/// How thoroughly an offered identity is learned. A stale offline replay
+/// never rings, so it stays cache-only; anything answerable needs the
+/// durable mapping and its session migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityLearning {
+    CacheOnly,
+    Durable,
+}
+
+/// Whether the offer carried a caller username, which gates learning
+/// behind the phone-number privacy props.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerUsername {
+    Present,
+    Absent,
 }
 
 /// The host owns its live ratchets, key-store transactions, connection and response correlation.
@@ -44,8 +64,8 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         &self,
         lid: &Jid,
         pn: &Jid,
-        cache_only: bool,
-        has_username: bool,
+        learning: IdentityLearning,
+        username: CallerUsername,
     ) -> Result<(), CallError>;
     fn is_connected(&self) -> bool;
     fn generate_request_id(&self) -> String;
@@ -58,9 +78,36 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         enc_type: EncType,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, CallError>;
-    async fn read_token(&self, peer: &Jid) -> Result<Option<Vec<u8>>, CallError>;
+    async fn read_token(
+        &self,
+        peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError>;
     async fn issue_token(&self, peer: &Jid);
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
+    /// Hosts with replaceable connections must capture their transport before the epoch check.
+    async fn send_node_in_epoch(&self, node: Node, epoch: u64) -> Result<(), CallError> {
+        self.call_state().ensure_epoch(epoch)?;
+        self.send_node(node).await
+    }
+    /// Hosts that queue frames beyond the lifetime of the send future must move
+    /// the reservation into the writer and release it after writing or discarding the frame.
+    /// Capture the transport before checking `self.call_state().ensure_epoch(reservation.epoch())`.
+    async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
+        let send = self.send_node_in_epoch(node, reservation.epoch());
+        let result = if reservation.is_required() {
+            send.await
+        } else {
+            wacore::runtime::timeout(
+                &*self.runtime(),
+                super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+                send,
+            )
+            .await
+            .map_err(|_| CallError::ResponseTimeout)?
+        };
+        drop(reservation);
+        result
+    }
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError>;
     /// The group-call capabilities of this host, when it has them. A host that returns `None`
@@ -102,6 +149,11 @@ pub trait GroupCallHost: DirectCallHost {
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;
     /// The current members of a WhatsApp group, as user JIDs.
     async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError>;
+    /// Current group membership for voice chat hashes and waves. Hosts that cache
+    /// ordinary call routing should revalidate that snapshot here.
+    async fn voice_chat_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        self.group_participants(group).await
+    }
     /// Assert Signal sessions for `devices` ahead of
     /// [`encrypt_for_devices`](Self::encrypt_for_devices), so a caller can recheck its own state
     /// between the two before any ratchet advances. Idempotent; the default leaves assertion to `encrypt_for_devices`.
@@ -119,14 +171,51 @@ pub trait GroupCallHost: DirectCallHost {
     ) -> Result<DirectCallKeys, CallError>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeaveDelivery {
+    Required,
+    LocalOnlyOnCancel,
+}
+
+/// Exclusive ownership of the call ID until the group leave settles.
+#[must_use]
+pub struct GroupLeave {
+    pub(super) registry: Arc<CallRegistry>,
+    pub(super) id: String,
+    pub(super) token: u64,
+    pub(super) epoch: u64,
+    pub(super) delivery: LeaveDelivery,
+}
+
+impl GroupLeave {
+    /// Connection epoch that owns this leave, even if the host has since reconnected.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Queue-backed hosts must retain required leaves after the caller stops waiting.
+    pub fn is_required(&self) -> bool {
+        self.delivery == LeaveDelivery::Required
+    }
+}
+
+impl Drop for GroupLeave {
+    fn drop(&mut self) {
+        self.registry
+            .settle_terminal_ringing_offer(&self.id, self.token);
+    }
+}
+
 pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;
 
 /// Session state shared by call builders and inbound signaling on one host.
 pub struct DirectCallState {
     epoch: portable_atomic::AtomicU64,
+    pub(crate) voice_chats: announcements::Announcements,
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
-    pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
+    pub(crate) answer_transition_locks: OnceLock<Box<AnswerTransitions>>,
     /// Admission snapshots that can race a call-link join ACK before its call id is registered.
     /// Kept beside the registry so `wacore` never has to authorize a call it does not know.
     pub(crate) pending_call_link_joins: Arc<Mutex<super::call_link_pending::PendingCallLinkJoins>>,
@@ -143,6 +232,7 @@ impl DirectCallState {
     pub fn new(registry: Arc<CallRegistry>) -> Self {
         Self {
             epoch: portable_atomic::AtomicU64::new(0),
+            voice_chats: Default::default(),
             call_registry: registry,
             pending_outgoing_calls: Arc::new(Mutex::new(HashMap::new())),
             answer_transition_locks: OnceLock::new(),
@@ -166,7 +256,7 @@ impl DirectCallState {
         self.epoch.load(portable_atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn ensure_epoch(&self, epoch: u64) -> Result<(), CallError> {
+    pub fn ensure_epoch(&self, epoch: u64) -> Result<(), CallError> {
         if self.epoch() == epoch {
             Ok(())
         } else {
@@ -181,13 +271,19 @@ impl DirectCallState {
     }
 
     pub(crate) fn transition(&self, id: &str) -> Arc<AsyncMutex<()>> {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        id.hash(&mut hash);
-        let locks = self
+        // A lane can span an entire transport write. Only the same call may wait for it.
+        let mut locks = self
             .answer_transition_locks
-            .get_or_init(|| std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))));
-        locks[hash.finish() as usize % locks.len()].clone()
+            .get_or_init(Box::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 }
 
@@ -291,6 +387,54 @@ pub async fn group_call_by_id(
     super::facade::call_group_by_id_direct(host, group_jid, audio, video).await
 }
 
+/// Start a lightweight, audio-only voice chat in `group_jid`. The whole-group format is experimental.
+///
+/// When `targets` is `None`, computes `phashV1` over the group's members instead of listing their devices.
+/// When `targets` is `Some(list)`, sends a group-bound lightweight offer targeting those users.
+pub async fn voice_chat(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    targets: Option<&[Jid]>,
+    audio: DirectAudio,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_voice_chat_direct(host, group_jid, targets, audio).await
+}
+
+/// Experimental lobby query. The client exposes the action but delegates encoding to its native stack.
+pub async fn query_lobby(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    call_creator: &Jid,
+) -> Result<Option<wacore::types::group_call::GroupCallUpdate>, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    wacore::runtime::timeout(
+        &*host.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        super::facade::send_lobby_request(host, call_id, call_creator, None),
+    )
+    .await
+    .map_err(|_| CallError::ResponseTimeout)?
+}
+
+/// Experimental join without a ringing invitation. The lobby exchange needs a client fixture.
+pub async fn join_voice_chat(
+    host: Arc<dyn DirectCallHost>,
+    call_id: &str,
+    call_creator: &Jid,
+    group: Option<&Jid>,
+    audio: DirectAudio,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::join_voice_chat_direct(host, call_id, call_creator, group, audio).await
+}
+
 /// Start a direct PCM call using the host's existing connection and Signal sessions.
 pub async fn call_pcm(
     host: Arc<dyn DirectCallHost>,
@@ -331,6 +475,7 @@ pub fn disconnect(host: &dyn DirectCallHost) {
             .epoch
             .fetch_add(1, portable_atomic::Ordering::AcqRel);
     }
+    host.call_state().voice_chats.clear();
     host.call_state().call_registry.abort_all();
     super::facade::drain_direct_pending(host);
 }
@@ -354,6 +499,9 @@ pub async fn reject(
     host: &dyn DirectCallHost,
     incoming: &wacore::types::call::IncomingCall,
 ) -> Result<(), CallError> {
+    if incoming.is_voice_chat_announcement() {
+        return Err(CallError::NotAnOffer);
+    }
     super::direct_control::reject(
         host,
         incoming.action.call_id(),

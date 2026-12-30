@@ -3,10 +3,11 @@
 use super::*;
 use std::future::Future;
 
-fn is_exact_dm_sender_device(device_jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
-    (device_jid.is_same_user_as(own_jid) && device_jid.device == own_jid.device)
-        || own_lid
-            .is_some_and(|lid| device_jid.is_same_user_as(lid) && device_jid.device == lid.device)
+fn dm_sender_address<'a>(jid: &Jid, own_jid: &'a Jid, own_lid: Option<&'a Jid>) -> Option<&'a Jid> {
+    let matches = |own: &&Jid| crate::types::jid::same_account_user(jid, own);
+    Some(own_jid)
+        .filter(matches)
+        .or_else(|| own_lid.filter(matches))
 }
 
 #[cfg_attr(
@@ -25,14 +26,17 @@ pub(crate) fn partition_dm_devices(
     let mut recipient_count = 0;
     let mut device_index = 0;
     while device_index < all_devices.len() {
-        if is_exact_dm_sender_device(&all_devices[device_index], own_jid, own_lid) {
-            all_devices.swap_remove(device_index);
-            continue;
-        }
-
-        if !all_devices[device_index].matches_user_or_lid(own_jid, own_lid) {
-            all_devices.swap(device_index, recipient_count);
-            recipient_count += 1;
+        let device = &all_devices[device_index];
+        match dm_sender_address(device, own_jid, own_lid) {
+            Some(sender) if sender.device == device.device => {
+                all_devices.swap_remove(device_index);
+                continue;
+            }
+            Some(_) => {}
+            None => {
+                all_devices.swap(device_index, recipient_count);
+                recipient_count += 1;
+            }
         }
         device_index += 1;
     }
@@ -203,7 +207,7 @@ pub struct PreparedDmStanza {
     /// `MessageContextInfo.message_secret` generated for this stanza so the
     /// caller can persist it for later addon (msmsg/poll/edit) decryption.
     /// `None` when the message had no reporting token (no secret was used).
-    pub message_secret: Option<[u8; crate::reporting_token::MESSAGE_SECRET_SIZE]>,
+    pub message_secret: Option<crate::types::message_secret::MessageSecret>,
 }
 
 pub struct DmStanzaRequest<'a> {
@@ -231,7 +235,9 @@ pub struct DmStanzaRequest<'a> {
     /// Encrypt each LID device in its PQ session when it has one. Set only
     /// for a 1:1 chat with PQ 1:1 messaging on; the host creates the PQ
     /// sessions before the fan-out.
-    pub pq_fanout: bool,
+    pub pq_fanout: PqFanout,
+    /// Anchor bindings for the caller's DM session locks.
+    pub session_guard: crate::client::context::SessionLockGuard,
 }
 
 pub fn prepare_dm_stanza(
@@ -240,7 +246,14 @@ pub fn prepare_dm_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, false)
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        None,
+        DmAudience::RecipientRequired,
+    )
 }
 
 /// Prepare a DM stanza whose recipient copy uses a dedicated wrapped message
@@ -251,7 +264,7 @@ pub fn prepare_dm_stanza_with_recipient_plaintext(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-    recipient_plaintext: Option<Vec<u8>>,
+    recipient_plaintext: Option<crate::types::byte_roles::RecipientPlaintext>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
     prepare_dm_stanza_inner(
         runtime,
@@ -259,7 +272,7 @@ pub fn prepare_dm_stanza_with_recipient_plaintext(
         resolver,
         request,
         recipient_plaintext,
-        false,
+        DmAudience::RecipientRequired,
     )
 }
 
@@ -272,7 +285,23 @@ pub fn prepare_dm_resend_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, true)
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        None,
+        DmAudience::OwnOnlyAllowed,
+    )
+}
+
+/// Whether a DM stanza may address only the sender's own devices. A resend
+/// repairing a delta of linked devices has no recipient half by design; a
+/// fresh send without one reaches nobody and is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmAudience {
+    RecipientRequired,
+    OwnOnlyAllowed,
 }
 
 #[cfg_attr(
@@ -284,8 +313,8 @@ async fn prepare_dm_stanza_inner(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-    recipient_plaintext_override: Option<Vec<u8>>,
-    allow_own_only: bool,
+    recipient_plaintext_override: Option<crate::types::byte_roles::RecipientPlaintext>,
+    audience: DmAudience,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
     sender_role.validate()?;
@@ -302,6 +331,7 @@ async fn prepare_dm_stanza_inner(
         devices: resolved_devices,
         pre_encoded,
         pq_fanout,
+        session_guard,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -330,9 +360,15 @@ async fn prepare_dm_stanza_inner(
             request_id,
             own_jid,
             to_jid,
-            existing_secret,
+            existing_secret.as_ref(),
         ),
-        None => generate_reporting_token(message, request_id, own_jid, to_jid, existing_secret),
+        None => generate_reporting_token(
+            message,
+            request_id,
+            own_jid,
+            to_jid,
+            existing_secret.as_ref(),
+        ),
     };
 
     // The set arrives partitioned (sender excluded) so phash reflects the actual
@@ -385,17 +421,23 @@ async fn prepare_dm_stanza_inner(
                     )
                 };
                 crate::messages::DmPlaintexts {
-                    recipient: MessageUtils::pad_message_v2(plaintext),
-                    own_devices,
+                    recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                        MessageUtils::pad_message_v2(plaintext.into_vec()),
+                    ),
+                    own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(
+                        own_devices,
+                    ),
                 }
             }
             (None, Some(content)) if own_other_devices.is_empty() => {
                 crate::messages::DmPlaintexts {
-                    recipient: MessageUtils::pad_with_context_from_encoded(
-                        content,
-                        extra_context.as_ref(),
+                    recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                        MessageUtils::pad_with_context_from_encoded(
+                            content,
+                            extra_context.as_ref(),
+                        ),
                     ),
-                    own_devices: Vec::new(),
+                    own_devices: crate::types::byte_roles::OwnDevicesPlaintext::default(),
                 }
             }
             (None, Some(content)) => {
@@ -413,7 +455,7 @@ async fn prepare_dm_stanza_inner(
     let mut recipient_fanout = RecipientFanout::default();
     let mut unreached_devices: Vec<Jid> = Vec::new();
 
-    let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
+    let decrypt_fail = decrypt_fail_visibility_for_send(edit, message);
 
     let mediatype = media_type_from_message(message);
 
@@ -431,12 +473,13 @@ async fn prepare_dm_stanza_inner(
             stores,
             resolver,
             recipient_devices,
-            &recipient_plaintext,
-            hide_decrypt_fail,
+            recipient_plaintext.as_slice(),
+            decrypt_fail,
             mediatype,
             &mut participant_nodes,
             recipient_addresses,
             pq_fanout,
+            session_guard.clone(),
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -458,8 +501,8 @@ async fn prepare_dm_stanza_inner(
             )
             .into());
         }
-    } else if !to_jid.matches_user_or_lid(own_jid, own_lid)
-        && (!allow_own_only || own_other_devices.is_empty())
+    } else if dm_sender_address(to_jid, own_jid, own_lid).is_none()
+        && (audience == DmAudience::RecipientRequired || own_other_devices.is_empty())
     {
         return Err(NoRecipientDeviceError::Unresolved.into());
     }
@@ -470,12 +513,13 @@ async fn prepare_dm_stanza_inner(
             stores,
             resolver,
             own_other_devices,
-            &own_devices_plaintext,
-            hide_decrypt_fail,
+            own_devices_plaintext.as_slice(),
+            decrypt_fail,
             mediatype,
             &mut participant_nodes,
             own_addresses,
             pq_fanout,
+            session_guard,
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -508,7 +552,7 @@ async fn prepare_dm_stanza_inner(
     {
         message_content_nodes.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }
@@ -562,16 +606,10 @@ pub enum SessionPreflightError {
     Restore(#[source] crate::libsignal::protocol::SignalProtocolError),
 }
 
-/// Returns true if `message_encrypt` on `signal_address` would produce
-/// a pkmsg (no session yet, or session with un-acked pre-key still
-/// pending). Used before `message_encrypt` to fail-fast when `account`
-/// is None — pkmsg without `<device-identity>` reproduces the linked
-/// device deadlock.
-///
-/// `SessionStore::load_session` is take-semantics in production
-/// (`SessionAdapter` → `SignalStoreCache::get_session` marks the slot
-/// `CheckedOut`); the checkout guard keeps cancellation from hiding it from
-/// the subsequent `message_encrypt`.
+/// True if encrypting would produce a pkmsg (no session, or un-acked
+/// pre-key pending); fail-fast when `account` is None, since pkmsg
+/// without `<device-identity>` deadlocks linked devices. The checkout
+/// guard keeps take-semantics loading from hiding the session.
 pub async fn pkmsg_would_be_emitted<S>(
     session_store: &mut S,
     signal_address: &ProtocolAddress,
@@ -836,7 +874,7 @@ where
     let (enc_type, is_prekey, serialized) =
         extract_serialized_ciphertext(encrypted).ok_or(PairwiseRetryError::UnexpectedCiphertext)?;
 
-    let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit.as_ref(), message);
+    let decrypt_fail = decrypt_fail_visibility_for_send(edit.as_ref(), message);
     let mut enc_builder = NodeBuilder::new("enc")
         .attr("v", stanza::ENC_VERSION)
         .attr("type", enc_type)
@@ -844,7 +882,7 @@ where
     if let Some(mt) = media_type_from_message(message) {
         enc_builder = enc_builder.attr("mediatype", mt);
     }
-    if hide_decrypt_fail {
+    if decrypt_fail.is_hidden() {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
     }
     if crate::types::jid::is_pq_session_address(&signal_address) {
@@ -860,7 +898,7 @@ where
     if let Some(device_identity_bytes) = needs_device_identity_for_role(is_prekey, account, role)? {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }
@@ -906,54 +944,4 @@ where
 }
 
 #[cfg(test)]
-mod partition_tests {
-    use super::*;
-
-    /// Classification is in place, so a fan-out that drops nothing keeps the
-    /// caller's allocation: the freeze into a boxed slice is a no-op when the
-    /// input was already exact, and no per-partition `Vec` is ever built.
-    #[test]
-    fn partition_dm_devices_reuses_an_exact_input_allocation() {
-        let own_jid = Jid::lid_device("123456789".to_owned(), 7);
-        // `vec![]` allocates exactly three slots, so the freeze below has no
-        // slack to hand back and must leave the buffer where it is.
-        let devices = vec![
-            Jid::lid_device("987654321".to_owned(), 0),
-            Jid::lid_device("123456789".to_owned(), 0),
-            Jid::lid_device("987654321".to_owned(), 1),
-        ];
-        let allocation = devices.as_ptr();
-
-        let partitioned = partition_dm_devices(devices, &own_jid, None);
-
-        assert_eq!(partitioned.devices.as_ptr(), allocation);
-        assert_eq!(partitioned.devices.len(), 3);
-    }
-
-    #[test]
-    fn partition_dm_devices_splits_recipients_from_own_devices() {
-        let own_jid = Jid::lid_device("123456789".to_owned(), 7);
-        let devices = vec![
-            Jid::lid_device("987654321".to_owned(), 0),
-            Jid::lid_device("123456789".to_owned(), 0),
-            own_jid.clone(),
-            Jid::lid_device("987654321".to_owned(), 1),
-        ];
-
-        let partitioned = partition_dm_devices(devices, &own_jid, None);
-
-        // The sending device is dropped, so the frozen slice holds exactly the
-        // three survivors rather than the four slots it was built in.
-        assert_eq!(partitioned.devices.len(), 3);
-        assert_eq!(partitioned.valid_devices().len(), 3);
-        assert_eq!(partitioned.recipient_devices().len(), 2);
-        assert_eq!(partitioned.own_other_devices().len(), 1);
-        assert!(
-            partitioned
-                .recipient_devices()
-                .iter()
-                .all(|device| device.user == "987654321")
-        );
-        assert_eq!(partitioned.own_other_devices()[0].device, 0);
-    }
-}
+mod partition_tests;

@@ -100,6 +100,11 @@ impl RefreshRuntime {
 
 #[async_trait::async_trait]
 impl Runtime for RefreshRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -362,7 +367,7 @@ fn roster_result_node(user: &Jid) -> Node {
                                 .build(),
                             NodeBuilder::new("key-index-list")
                                 .attr("ts", "1700000000")
-                                .bytes(signature)
+                                .bytes(signature.into_vec())
                                 .build(),
                         ])
                         .build()])

@@ -1,8 +1,9 @@
 use base64::Engine;
 use serde::Deserialize;
-use wacore::download::MediaType;
+use wacore::download::{FileEncSha256, FileSha256, MediaKey, MediaType};
 use wacore::net::WHATSAPP_WEB_ORIGIN;
 use wacore::sync_marker::MaybeSend;
+use wacore::types::byte_roles::StreamingSidecar;
 
 use crate::client::Client;
 use crate::http::{HttpRequest, HttpResponse, HttpStatusError};
@@ -12,7 +13,6 @@ use crate::mediaconn::{
 
 /// Failure to encrypt or upload media.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientUploadError {
     #[error("{0}")]
     Profile(#[from] MediaProfileError),
@@ -26,12 +26,8 @@ pub enum ClientUploadError {
     SourceIo(#[from] std::io::Error),
     #[error("{0}")]
     Response(#[from] serde_json::Error),
-    #[error("{context}")]
-    Status {
-        context: String,
-        #[source]
-        status: HttpStatusError,
-    },
+    #[error("upload failed with status {}", .0.status)]
+    Status(#[source] HttpStatusError),
     #[error("No media hosts")]
     NoHosts,
     #[error("Failed to upload to all available media hosts")]
@@ -131,19 +127,12 @@ fn build_resume_check_request(
 
 fn upload_error_from_response(response: HttpResponse) -> ClientUploadError {
     let status = response.status_code;
-    let context = match String::from_utf8(response.body) {
-        Ok(body) => format!("Upload failed {status} body={body}"),
-        Err(body_err) => {
-            format!("Upload failed {status} and failed to read response body: {body_err}")
-        }
-    };
-    // The status also goes in as a typed node, not only into the message: the
-    // host-rotation loop below reads it via `is_media_auth_error`, and the
-    // caller that ends up with `last_error` needs the same answer.
-    ClientUploadError::Status {
-        context,
-        status: HttpStatusError { status },
-    }
+    // The status goes in as a typed node: the host-rotation loop below reads
+    // it via `is_media_auth_error`, and the caller that ends up with
+    // `last_error` needs the same answer by type, not by parsing text. The
+    // response body is not retained: it is CDN-controlled text, and the
+    // status is the fact a caller acts on.
+    ClientUploadError::Status(HttpStatusError { status })
 }
 
 /// A typed throttle failure anywhere in the chain: the `Status` node from a
@@ -157,10 +146,10 @@ fn is_throttle_error(error: &ClientUploadError) -> bool {
 /// Crypto metadata needed to finalize an upload, independent of how the
 /// encrypted body is transmitted (buffered or streamed).
 struct UploadCrypto {
-    media_key: [u8; 32],
-    file_sha256: [u8; 32],
-    file_enc_sha256: [u8; 32],
-    streaming_sidecar: Option<Vec<u8>>,
+    media_key: MediaKey,
+    file_sha256: FileSha256,
+    file_enc_sha256: FileEncSha256,
+    streaming_sidecar: Option<StreamingSidecar>,
 }
 
 impl UploadCrypto {
@@ -278,7 +267,8 @@ async fn upload_media_with_retry_dyn<'a>(
     send_body: &mut SendBodyDyn<'a>,
     media_profile: Option<wacore::download::MobileMediaHttpProfile>,
 ) -> Result<UploadResponse, ClientUploadError> {
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crypto.file_enc_sha256);
+    let token =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crypto.file_enc_sha256.as_bytes());
     let upload_path = media_profile
         .as_ref()
         .map(|p| p.upload_path(media_type))
@@ -413,15 +403,15 @@ async fn upload_media_with_retry_dyn<'a>(
 pub struct UploadResponse {
     pub url: String,
     pub direct_path: String,
-    pub media_key: [u8; 32],
-    pub file_enc_sha256: [u8; 32],
-    pub file_sha256: [u8; 32],
+    pub media_key: MediaKey,
+    pub file_enc_sha256: FileEncSha256,
+    pub file_sha256: FileSha256,
     pub file_length: u64,
     /// Unix timestamp (seconds) when the media key was generated.
     pub media_key_timestamp: i64,
     /// Per-64-KiB HMAC table for progressive playback/seek (audio/video only);
     /// pass to `AudioMessage`/`VideoMessage.streaming_sidecar`.
-    pub streaming_sidecar: Option<Vec<u8>>,
+    pub streaming_sidecar: Option<StreamingSidecar>,
 }
 
 impl std::fmt::Debug for UploadResponse {
@@ -436,7 +426,7 @@ impl std::fmt::Debug for UploadResponse {
             .field("media_key_timestamp", &self.media_key_timestamp)
             .field(
                 "streaming_sidecar_len",
-                &self.streaming_sidecar.as_ref().map(Vec::len),
+                &self.streaming_sidecar.as_ref().map(|sidecar| sidecar.len()),
             )
             .finish()
     }
@@ -465,7 +455,7 @@ struct RawUploadResponse {
 #[derive(Default, Clone)]
 pub struct UploadOptions {
     /// Reuse an existing media key instead of generating a fresh one.
-    pub media_key: Option<[u8; 32]>,
+    pub media_key: Option<MediaKey>,
     /// Override streaming-sidecar generation; `None` selects it by media type
     /// (audio/video only).
     pub streaming_sidecar: Option<bool>,
@@ -509,7 +499,7 @@ impl UploadOptions {
         Self::default()
     }
 
-    pub fn with_media_key(mut self, key: [u8; 32]) -> Self {
+    pub fn with_media_key(mut self, key: MediaKey) -> Self {
         self.media_key = Some(key);
         self
     }
@@ -630,7 +620,7 @@ impl Client {
                 },
                 |request, offset, remaining| {
                     let weak_source = std::sync::Arc::downgrade(&source);
-                    let http = std::sync::Arc::clone(&self.http_client);
+                    let http = self.http_client.clone();
                     async move {
                         // reader_from may open/seek a file, so run it in the blocking
                         // task with execute_upload, not on the async worker.
@@ -679,12 +669,12 @@ mod tests {
         let response = UploadResponse {
             url: "https://cdn.example.com/file?auth=synthetic-url-secret".into(),
             direct_path: "/file?sig=synthetic-path-secret".into(),
-            media_key: [179; 32],
-            file_enc_sha256: [1; 32],
-            file_sha256: [2; 32],
+            media_key: MediaKey::from_bytes([179; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([1; 32]),
+            file_sha256: FileSha256::from_bytes([2; 32]),
             file_length: 12345,
             media_key_timestamp: 6789,
-            streaming_sidecar: Some(vec![17; 10]),
+            streaming_sidecar: Some(StreamingSidecar::from_vec(vec![17; 10])),
         };
         for rendered in [format!("{response:?}"), format!("{response:#?}")] {
             assert!(!rendered.contains("synthetic-"), "{rendered}");
@@ -693,7 +683,7 @@ mod tests {
             assert!(rendered.contains("6789"), "{rendered}");
         }
         let converted: wacore::sticker_pack::MediaUploadInfo = response.into();
-        assert_eq!(converted.media_key, [179; 32]);
+        assert_eq!(converted.media_key, MediaKey::from_bytes([179; 32]));
         assert_eq!(converted.file_length, 12345);
     }
 
@@ -922,11 +912,7 @@ mod tests {
         let error = upload_error_from_response(HttpResponse::new(507, vec![0xff]));
         let cause: &(dyn std::error::Error + 'static) = &error;
         assert_eq!(cause.http_status(), Some(507));
-        assert!(
-            error
-                .to_string()
-                .starts_with("Upload failed 507 and failed to read response body: invalid utf-8")
-        );
+        assert_eq!(error.to_string(), "upload failed with status 507");
     }
 
     /// An adapter that surfaces a received status as a typed error instead
@@ -1015,9 +1001,9 @@ mod tests {
             let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
             let seen = Arc::new(Mutex::new(Vec::new()));
             let crypto = UploadCrypto {
-                media_key: [0u8; 32],
-                file_sha256: [0u8; 32],
-                file_enc_sha256: [9u8; 32],
+                media_key: MediaKey::from_bytes([0u8; 32]),
+                file_sha256: FileSha256::from_bytes([0u8; 32]),
+                file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
                 streaming_sidecar: None,
             };
             let err = tokio::time::timeout(
@@ -1090,9 +1076,9 @@ mod tests {
         let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let crypto = UploadCrypto {
-            media_key: [0u8; 32],
-            file_sha256: [0u8; 32],
-            file_enc_sha256: [9u8; 32],
+            media_key: MediaKey::from_bytes([0u8; 32]),
+            file_sha256: FileSha256::from_bytes([0u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
             streaming_sidecar: None,
         };
         let result = tokio::time::timeout(
@@ -1155,10 +1141,10 @@ mod tests {
         let captured: Arc<Mutex<Option<(String, u64, u64)>>> = Arc::new(Mutex::new(None));
 
         let crypto = UploadCrypto {
-            media_key: [0u8; 32],
-            file_sha256: [0u8; 32],
-            file_enc_sha256: [9u8; 32],
-            streaming_sidecar: Some(vec![1, 2, 3]),
+            media_key: MediaKey::from_bytes([0u8; 32]),
+            file_sha256: FileSha256::from_bytes([0u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
+            streaming_sidecar: Some(StreamingSidecar::from_vec(vec![1, 2, 3])),
         };
 
         let result = upload_media_with_retry(
@@ -1198,7 +1184,13 @@ mod tests {
         assert_eq!(remaining, total - offset);
         assert!(url.contains(&format!("file_offset={offset}")), "url: {url}");
         // Sidecar must survive into the response.
-        assert_eq!(result.streaming_sidecar.as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(
+            result
+                .streaming_sidecar
+                .as_ref()
+                .map(|sidecar| sidecar.as_slice()),
+            Some(&[1u8, 2, 3][..])
+        );
     }
 
     /// `UploadSource` over `Arc<[u8]>` must report the length and re-read the
@@ -1228,9 +1220,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn stream_info(len: u64) -> wacore::upload::EncryptedMediaInfo {
         wacore::upload::EncryptedMediaInfo {
-            media_key: [0u8; 32],
-            file_sha256: [0u8; 32],
-            file_enc_sha256: [9u8; 32],
+            media_key: MediaKey::from_bytes([0u8; 32]),
+            file_sha256: FileSha256::from_bytes([0u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
             file_length: len,
             streaming_sidecar: None,
         }
@@ -1453,6 +1445,11 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     impl Runtime for QueuedRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: wacore::runtime::BoxFuture<'static, ()>,
@@ -1544,79 +1541,6 @@ mod tests {
     }
 }
 
-/// Media-only decorator: URL trust, redirects, streaming admission, byte budgets,
-/// exact upload length and resource reporting retain the underlying contracts.
-struct MobileMediaHttpClient {
-    inner: std::sync::Arc<dyn wacore::net::HttpClient>,
-    profile: wacore::download::MobileMediaHttpProfile,
-}
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-impl wacore::net::HttpClient for MobileMediaHttpClient {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, wacore::net::HttpError> {
-        self.inner.execute(self.profile.apply(request)).await
-    }
-    fn supports_streaming(&self) -> bool {
-        self.inner.supports_streaming()
-    }
-    fn streaming_admission(
-        &self,
-    ) -> Option<
-        wacore::runtime::BoxFuture<
-            '_,
-            Result<wacore::net::StreamingRequestPermit, wacore::net::HttpError>,
-        >,
-    > {
-        self.inner.streaming_admission()
-    }
-    fn execute_streaming(
-        &self,
-        request: HttpRequest,
-    ) -> Result<wacore::net::StreamingHttpResponse, wacore::net::HttpError> {
-        self.inner.execute_streaming(self.profile.apply(request))
-    }
-    fn supports_async_streaming(&self) -> bool {
-        self.inner.supports_async_streaming()
-    }
-
-    fn execute_async_streaming(
-        &self,
-        request: HttpRequest,
-    ) -> Option<
-        wacore::runtime::BoxFuture<
-            '_,
-            Result<wacore::net::AsyncStreamingHttpResponse, wacore::net::HttpError>,
-        >,
-    > {
-        self.inner
-            .execute_async_streaming(self.profile.apply(request))
-    }
-
-    fn supports_upload_streaming(&self) -> bool {
-        self.inner.supports_upload_streaming()
-    }
-    fn execute_upload(
-        &self,
-        request: HttpRequest,
-        body: wacore::net::UploadBody,
-        content_length: u64,
-    ) -> Result<HttpResponse, wacore::net::HttpError> {
-        self.inner
-            .execute_upload(self.profile.apply(request), body, content_length)
-    }
-    fn resource_report(&self) -> Option<wacore::stats::HttpResourceReport> {
-        self.inner.resource_report()
-    }
-}
-pub(crate) fn profile_media_http_client(
-    inner: std::sync::Arc<dyn wacore::net::HttpClient>,
-    profile: Option<wacore::download::MobileMediaHttpProfile>,
-) -> std::sync::Arc<dyn wacore::net::HttpClient> {
-    match profile {
-        Some(profile) => std::sync::Arc::new(MobileMediaHttpClient { inner, profile }),
-        None => inner,
-    }
-}
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum MediaProfileError {
@@ -1661,11 +1585,11 @@ impl Client {
     }
     pub(crate) fn media_http_client(
         &self,
-    ) -> Result<std::sync::Arc<dyn wacore::net::HttpClient>, MediaProfileError> {
-        Ok(profile_media_http_client(
-            self.http_client.clone(),
-            self.mobile_media_http_profile()?,
-        ))
+    ) -> Result<crate::http::AnyHttpClient, MediaProfileError> {
+        Ok(match self.mobile_media_http_profile()? {
+            Some(profile) => self.http_client.clone().profiled(profile),
+            None => self.http_client.clone(),
+        })
     }
 }
 
@@ -1762,9 +1686,9 @@ mod mobile_media_http_tests {
                 .unwrap();
                 let result = upload_media_with_retry(
                     UploadCrypto {
-                        media_key: [1; 32],
-                        file_sha256: [2; 32],
-                        file_enc_sha256: [3; 32],
+                        media_key: MediaKey::from_bytes([1; 32]),
+                        file_sha256: FileSha256::from_bytes([2; 32]),
+                        file_enc_sha256: FileEncSha256::from_bytes([3; 32]),
                         streaming_sidecar: None,
                     },
                     MediaType::Sticker,
@@ -1835,7 +1759,7 @@ mod mobile_media_http_tests {
             download: b"synthetic".to_vec(),
             streaming: true,
         });
-        let http = profile_media_http_client(raw.clone(), Some(profile));
+        let http = crate::http::AnyHttpClient::erased(raw.clone()).profiled(profile);
         let url = "https://cdn.invalid/mms/sticker/exact?sig=synthetic";
         let response = http.execute(HttpRequest::get(url)).await.unwrap();
         assert_eq!(response.body, b"synthetic");
@@ -1857,8 +1781,11 @@ mod mobile_media_http_tests {
             download: Vec::new(),
             streaming: true,
         });
-        let http = profile_media_http_client(raw.clone(), None);
-        assert!(Arc::ptr_eq(&raw, &http));
+        let http = crate::http::AnyHttpClient::erased(raw.clone());
+        assert!(
+            matches!(&http, crate::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(&raw, inner)),
+            "no profile must keep the original adapter allocation"
+        );
         let upload = build_upload_request("cdn.invalid", "/mms/image", "auth", "token", None);
         assert_eq!(
             upload.headers.get("Origin").map(String::as_str),
@@ -1873,14 +1800,14 @@ mod mobile_media_http_tests {
             let encrypted = wacore::upload::encrypt_media_with_key(
                 plaintext,
                 MediaType::Sticker,
-                Some(&[73; 32]),
+                Some(&MediaKey::from_bytes([73; 32])),
             )
             .unwrap();
             let params = crate::download::DownloadParams::encrypted(
                 "/mms/sticker/exact",
-                &encrypted.media_key,
-                &encrypted.file_sha256,
-                &encrypted.file_enc_sha256,
+                encrypted.media_key.as_bytes(),
+                encrypted.file_sha256.as_bytes(),
+                encrypted.file_enc_sha256.as_bytes(),
                 plaintext.len() as u64,
                 MediaType::Sticker,
             )

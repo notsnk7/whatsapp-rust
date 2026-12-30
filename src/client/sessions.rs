@@ -9,7 +9,6 @@ use wacore::libsignal::protocol::{
     IdentityChange, PreKeyBundle, ProtocolAddress, SignalProtocolError, UsePQRatchet,
     process_prekey_bundle,
 };
-use wacore::libsignal::store::SessionStore;
 use wacore::stats::UnkeyableDevice;
 use wacore::types::jid::JidExt;
 use wacore_binary::Jid;
@@ -37,7 +36,8 @@ pub enum StartupSyncError {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum SessionEnsureError {
+#[non_exhaustive]
+pub enum SessionEnsureError {
     #[error("{0}")]
     PreKeyFetch(#[from] crate::prekeys::PreKeyFetchError),
     #[error("{0}")]
@@ -353,12 +353,16 @@ pub(crate) enum SessionInstallMode {
 }
 
 impl Client {
-    /// Reject retained companion bundles authenticated by a retired primary.
-    /// The caller holds the primary session lock through the installation.
+    /// Reject retained companion bundles authenticated by a retired primary;
+    /// `anchor` is the caller-resolved companion primary, under its lock.
     pub(crate) async fn check_prekey_account_identity(
         &self,
         jid: &Jid,
         bundle: &PreKeyBundle,
+        anchor: Result<
+            Option<wacore::types::byte_roles::IdentityKeyBytes>,
+            crate::prekeys::CachedAdvIdentityError,
+        >,
     ) -> Result<(), SignalProtocolError> {
         if jid.device == 0
             && let Some(previous) = bundle.identity_snapshot()
@@ -367,8 +371,10 @@ impl Client {
                 .cached_adv_account_identity(jid)
                 .await
                 .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?;
-            let incoming = Some(*bundle.identity_key()?.public_key().public_key_bytes());
-            if current != previous && current != incoming {
+            let incoming = Some(wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                *bundle.identity_key()?.public_key().public_key_bytes(),
+            ));
+            if current.map(|key| key.into_bytes()) != previous && current != incoming {
                 return Err(SignalProtocolError::InvalidArgument(
                     "primary prekey bundle fetched before a newer identity was published".into(),
                 ));
@@ -376,11 +382,10 @@ impl Client {
         }
         if jid.device != 0
             && let Some(expected) = bundle.account_identity()
-            && self
-                .cached_adv_account_identity(jid)
-                .await
-                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
-                != Some(*expected.public_key().public_key_bytes())
+            && anchor.map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+                != Some(wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                    *expected.public_key().public_key_bytes(),
+                ))
         {
             return Err(SignalProtocolError::InvalidArgument(
                 "companion prekey bundle authenticated by a retired primary".into(),
@@ -437,23 +442,19 @@ impl Client {
         mode: SessionInstallMode,
     ) -> Result<IdentityChange, SignalProtocolError> {
         // `check_prekey_account_identity` reads the account anchor, which
-        // recovery replaces under the ordinary primary lock. A companion takes
-        // that lock here; a primary installed at a scoped (PQ) address takes
+        // recovery replaces under the ordinary primary locks. A companion takes
+        // them here; a primary installed at a scoped (PQ) address takes
         // it too, before its own lock, as PQ locks always come after classic
         // ones.
         let ordinary = jid.to_protocol_address();
         let scoped = signal_address.as_str() != ordinary.as_str();
         let invalidate_classic =
             scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
-        let _account_guard = if jid.device == 0 && scoped {
-            Some(
-                self.session_lock_for(ordinary.as_str())
-                    .await
-                    .lock_arc()
-                    .await,
-            )
+        let _account_guards = if jid.device == 0 && scoped {
+            let lock = self.session_lock_for(ordinary.as_str()).await;
+            (vec![lock.lock_arc().await], None, None)
         } else {
-            self.lock_companion_account(jid).await
+            self.lock_companion_anchor(jid).await
         };
         let classic_guard = if scoped
             && jid.device != 0
@@ -485,7 +486,11 @@ impl Client {
             }
         }
 
-        self.check_prekey_account_identity(jid, bundle).await?;
+        let anchor = self
+            .companion_anchor_identity(jid, _account_guards.2.as_ref())
+            .await;
+        self.check_prekey_account_identity(jid, bundle, anchor)
+            .await?;
 
         let identity_change = process_prekey_bundle(
             signal_address,
@@ -565,6 +570,19 @@ impl Client {
             self.publish_offline_sync_live_state(count, None, generation);
             return;
         };
+
+        let refresh_client = Arc::clone(&client);
+        let shutdown = self.connection_shutdown_signal();
+        self.runtime.spawn_detached(Box::pin(async move {
+            // WA Web starts the two-second device delay at offline completion
+            // admission, independently of the message durability tail.
+            futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {},
+                _ = refresh_client.runtime.sleep(Duration::from_secs(2)).fuse() => {
+                    refresh_client.flush_after_offline_delivery(generation).await;
+                }
+            }
+        }));
 
         // The `ib` offline end marker is processed INLINE on the read loop, and
         // the tail commit awaits the processing permit plus the durable write,
@@ -673,7 +691,7 @@ impl Client {
             );
             self.clear_offline_receipt_buffer();
         }
-        self.core.event_bus.dispatch(Event::OfflineSyncCompleted(
+        self.dispatch_guaranteed_detached(Event::OfflineSyncCompleted(
             OfflineSyncCompleted::builder().count(count).build(),
         ));
         // Notified last, so a waiter that wakes on it can already see the
@@ -1331,88 +1349,6 @@ impl Client {
         }
 
         Ok(success_count)
-    }
-
-    /// Log which session (if any) exists with our own primary phone, device 0.
-    ///
-    /// Diagnostics, not a step: it establishes nothing. A LID session with the
-    /// primary is created lazily, by `try_pn_to_lid_migration_decrypt` on the
-    /// first message, and PDO's own `ensure_e2e_sessions` fallback covers the
-    /// case where none exists yet. Two DB reads for a `debug!`, so it belongs
-    /// off the login critical path — see the call site in `handle_success`.
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(
-            name = "wa.session.primary_phone_check",
-            level = "debug",
-            skip_all,
-            err(Debug)
-        )
-    )]
-    pub(crate) async fn log_primary_phone_session_state(
-        &self,
-    ) -> Result<(), crate::client::ClientError> {
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-
-        let own_pn = device_snapshot
-            .pn
-            .clone()
-            .ok_or(crate::client::ClientError::NotLoggedIn)?;
-
-        let Some(ref own_lid) = device_snapshot.lid else {
-            log::debug!("No own LID yet, skipping primary phone session check");
-            return Ok(());
-        };
-
-        let primary_phone_lid = own_lid.with_device(0);
-        let primary_phone_pn = own_pn.with_device(0);
-
-        let lid_exists = self
-            .check_session_exists(&primary_phone_lid)
-            .await
-            .unwrap_or(false);
-        let pn_exists = self
-            .check_session_exists(&primary_phone_pn)
-            .await
-            .unwrap_or(false);
-
-        match (lid_exists, pn_exists) {
-            (true, _) => log::debug!("LID session with {} exists", primary_phone_lid.observe()),
-            (false, true) => {
-                log::debug!("PN-only session for own device 0 — will migrate on first message")
-            }
-            (false, false) => {
-                log::debug!("No session with own device 0 — will establish on first message")
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Whether `message_encrypt` for `jid` would emit a pkmsg (no session, or a
-    /// session with an un-acked pre-key still pending). Reuses the send path's
-    /// pre-flight so the voip offer treats a session-present-but-unacked device as
-    /// pkmsg too, not as plain msg.
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn would_emit_pkmsg(
-        &self,
-        jid: &Jid,
-    ) -> Result<bool, wacore::send::SessionPreflightError> {
-        let device_store = self.persistence_manager.clone();
-        let mut adapter = self.signal_adapter_from(device_store);
-        let signal_addr = jid.to_protocol_address();
-        wacore::send::pkmsg_would_be_emitted(&mut adapter.session_store, &signal_addr).await
-    }
-
-    /// Check if a session exists for the given JID.
-    pub(crate) async fn check_session_exists(
-        &self,
-        jid: &Jid,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let signal_addr = jid.to_protocol_address();
-
-        device_snapshot.contains_session(&signal_addr).await
     }
 }
 

@@ -49,7 +49,7 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
             size_of_val(&client.sync_collections_batched_inner(
                 vec![WAPatchName::Regular],
                 scope,
-                false,
+                Default::default(),
                 &mut outcome,
                 None,
                 true,
@@ -79,7 +79,11 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
         ),
         (
             "apply",
-            size_of_val(&processor.process_one_patch_list(list, &resolve, true)),
+            size_of_val(&processor.process_one_patch_list(
+                list,
+                &resolve,
+                wacore::appstate::MacValidation::Enabled,
+            )),
         ),
         (
             "ensure_sessions",
@@ -109,8 +113,7 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
                 Vec::new(),
                 WAPatchName::Regular,
                 1,
-                true,
-                true,
+                AppStateDispatchProvenance::uniform(AppStateSyncOrigin::FullSync),
             )),
         ),
         (

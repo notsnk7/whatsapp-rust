@@ -1,10 +1,10 @@
 //! A link preview fetcher over a dedicated ureq agent.
 //!
-//! This is deliberately not an `HttpClient` method: `HttpClient` is held as
-//! `Arc<dyn HttpClient>`, so a method there would retain this code in every
-//! binary through the vtable. As a concrete type consumed generically by
-//! `Client::generate_link_preview_with`, it is linked only by callers who
-//! construct it.
+//! This is deliberately not an `HttpClient` method: a consumer-supplied
+//! client is held erased (`Arc<dyn HttpClient>`), so a method there would
+//! retain this code in every binary through the vtable. As a concrete type
+//! consumed generically by `Client::generate_link_preview_with`, it is linked
+//! only by callers who construct it.
 //!
 //! Fetching arbitrary URLs is an SSRF surface, so the guard is structural
 //! rather than a check after the fact. The agent resolves names through a
@@ -552,7 +552,10 @@ fn parse_http_url(url: &str) -> Result<Uri, LinkPreviewError> {
     let without_fragment = url.split('#').next().unwrap_or(url);
     let uri = Uri::try_from(without_fragment)
         .map_err(|_| LinkPreviewError::InvalidUrl(url.to_string()))?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
         return Err(LinkPreviewError::InvalidUrl(url.to_string()));
     }
     let authority = uri
@@ -1193,15 +1196,23 @@ fn decode_entity(entity: &str) -> Option<String> {
         .strip_prefix("#x")
         .or_else(|| entity.strip_prefix("#X"))
     {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return u32::from_str_radix(hex, 16)
             .ok()
+            .filter(|&cp| cp != 0)
             .and_then(char::from_u32)
             .map(|c| c.to_string());
     }
     if let Some(dec) = entity.strip_prefix('#') {
+        if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         return dec
             .parse::<u32>()
             .ok()
+            .filter(|&cp| cp != 0)
             .and_then(char::from_u32)
             .map(|c| c.to_string());
     }
@@ -1487,7 +1498,7 @@ fn fetch_preview(
         _ => LinkPreviewType::None,
     };
 
-    let mut jpeg_thumbnail: Option<Vec<u8>> = None;
+    let mut jpeg_thumbnail: Option<wacore::types::byte_roles::JpegThumbnail> = None;
     let mut hq_thumbnail_bytes: Option<Vec<u8>> = None;
     let mut hq_thumbnail: Option<HqThumbnail> = None;
     if let Some(image) = graph.image.as_deref()
@@ -1510,7 +1521,9 @@ fn fetch_preview(
                 .filter(|bytes| bytes.len() <= SMALL_JPEG_MAX_BYTES)
         });
         if let Some(Some(bytes)) = small_jpeg {
-            jpeg_thumbnail = Some(bytes.clone());
+            jpeg_thumbnail = Some(wacore::types::byte_roles::JpegThumbnail::from_vec(
+                bytes.clone(),
+            ));
         } else if options.include_hq_thumbnail {
             let (width, height) = dims.unzip();
             hq_thumbnail_bytes = Some(jpeg.unwrap_or(fetched.body));
@@ -1847,7 +1860,7 @@ mod tests {
                         Ok(LinkPreview::builder().url("https://example.com/").build())
                     }
                 });
-                let mut wait = Box::pin(DeadlineWait {
+                let mut wait = std::pin::pin!(DeadlineWait {
                     task,
                     deadline,
                     timer,
@@ -1943,6 +1956,8 @@ mod tests {
     fn url_validation_requires_http_and_rejects_credentials() {
         assert!(parse_http_url("https://example.com/a?b=1").is_ok());
         assert!(parse_http_url("http://example.com").is_ok());
+        assert!(parse_http_url("HTTPS://example.com/a?b=1").is_ok());
+        assert!(parse_http_url("Http://example.com").is_ok());
         for bad in [
             "ftp://example.com/",
             "https://user:pw@example.com/",
@@ -1960,7 +1975,8 @@ mod tests {
         use std::future::Future as _;
         let fetcher = UreqLinkPreviewFetcher::new();
         let options = FetchOptions::default();
-        let mut future = Box::pin(fetcher.generate_link_preview("https://example.com/", &options));
+        let mut future =
+            std::pin::pin!(fetcher.generate_link_preview("https://example.com/", &options));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let matched = matches!(
@@ -2014,6 +2030,29 @@ mod tests {
                 "{location} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn fetch_preview_accepts_uppercase_schemes_and_redirects() {
+        let html = b"<html><head><meta property=\"og:title\" content=\"Upper\"></head></html>";
+        let (final_port, final_server) = serve_script(vec![(
+            "/final".into(),
+            http_response("200 OK", &[("Content-Type", "text/html")], html),
+        )]);
+        let redirect_target = format!("HTTP://preview.test:{final_port}/final");
+        let (start_port, start_server) = serve_script(vec![(
+            "/start".into(),
+            http_response("302 Found", &[("Location", &redirect_target)], b""),
+        )]);
+        let agent = test_agent(SocketAddr::from(([127, 0, 0, 1], start_port)));
+        let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(5);
+        let start_url = format!("HTTP://preview.test:{start_port}/start");
+        let preview = fetch_preview(&agent, &start_url, &FetchOptions::default(), deadline)
+            .expect("uppercase HTTP scheme and redirect must succeed");
+        start_server.join().expect("start server thread");
+        final_server.join().expect("final server thread");
+        assert_eq!(preview.title.as_deref(), Some("Upper"));
+        assert_eq!(preview.url, start_url);
     }
 
     #[test]
@@ -2197,6 +2236,14 @@ mod tests {
         // to the same value.
         assert_eq!(decode_entities("&#0000000000233;"), "é");
         assert_eq!(decode_entities("&#x0000000000E9;"), "é");
+        // Signed numeric references and NUL code points are not valid HTML
+        // character references and stay literal rather than decoding.
+        assert_eq!(decode_entities("&#+65;"), "&#+65;");
+        assert_eq!(decode_entities("&#x+41;"), "&#x+41;");
+        assert_eq!(decode_entities("&#X+41;"), "&#X+41;");
+        assert_eq!(decode_entities("&#0;"), "&#0;");
+        assert_eq!(decode_entities("&#x0;"), "&#x0;");
+        assert_eq!(decode_entities("&#x0000;"), "&#x0000;");
         assert_eq!(decode_entities("&unknown; kept"), "&unknown; kept");
         assert_eq!(decode_entities("no semi &amp"), "no semi &amp");
         assert_eq!(decode_entities("plain"), "plain");
@@ -2392,7 +2439,10 @@ mod tests {
         let thumb = preview
             .jpeg_thumbnail
             .expect("small jpeg attached verbatim");
-        assert!(!thumb.windows(4).any(|w| w == b"Exif"), "EXIF stripped");
+        assert!(
+            !thumb.as_slice().windows(4).any(|w| w == b"Exif"),
+            "EXIF stripped"
+        );
         assert!(preview.hq_thumbnail_bytes.is_none());
     }
 

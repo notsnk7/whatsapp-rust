@@ -15,7 +15,7 @@ pub(crate) mod tests {
     use wacore::appstate::hash::{generate_content_mac, generate_patch_mac};
     use wacore::appstate::keys::{ExpandedAppStateKeys, expand_app_state_keys};
     use wacore::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
-    use wacore::appstate::processor::AppStateMutationMAC;
+    use wacore::appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
     use wacore::appstate_sync::RecoveryOutcome;
     use wacore::appstate_sync::{AppStateMutationPersistence, PreparedBusinessAssignments};
     use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
@@ -27,15 +27,15 @@ pub(crate) mod tests {
     use waproto::protobuf::Message;
     use waproto::whatsapp as wa;
 
-    type MockMacMap = Arc<Mutex<HashMap<(String, Vec<u8>), Vec<u8>>>>;
+    type MockMacMap = Arc<Mutex<HashMap<(String, AppStateIndexMac), AppStateValueMac>>>;
 
     #[derive(Default, Clone)]
     pub(crate) struct MockBackend {
         token_store: Arc<wacore::store::InMemoryBackend>,
         versions: Arc<Mutex<HashMap<String, HashState>>>,
         macs: MockMacMap,
-        keys: Arc<Mutex<HashMap<Vec<u8>, AppStateSyncKey>>>,
-        latest_key_id: Arc<Mutex<Option<Vec<u8>>>>,
+        keys: Arc<Mutex<HashMap<crate::AppStateKeyId, AppStateSyncKey>>>,
+        latest_key_id: Arc<Mutex<Option<crate::AppStateKeyId>>>,
         // Fault injection: when set, clear_mutation_macs fails (transient store error).
         fail_clear_macs: Arc<Mutex<bool>>,
         // Call counters distinguishing the batched MAC prefetch from per-item
@@ -52,6 +52,7 @@ pub(crate) mod tests {
         status_privacy_versions: Arc<Mutex<Vec<Option<u64>>>>,
         fail_status_privacy: Arc<Mutex<bool>>,
         fail_lid_mappings: Arc<Mutex<bool>>,
+        lid_mapping_collection: Option<WAPatchName>,
         lid_mapping_versions: Arc<Mutex<Vec<Option<u64>>>>,
         commit_gate: Arc<std::sync::Mutex<Option<Arc<CommitGate>>>>,
     }
@@ -66,10 +67,10 @@ pub(crate) mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl SignalStore for MockBackend {
-        async fn put_identity(&self, _: &str, _: [u8; 32]) -> StoreResult<()> {
+        async fn put_identity(&self, _: &str, _: crate::IdentityKeyBytes) -> StoreResult<()> {
             Ok(())
         }
-        async fn load_identity(&self, _: &str) -> StoreResult<Option<[u8; 32]>> {
+        async fn load_identity(&self, _: &str) -> StoreResult<Option<crate::IdentityKeyBytes>> {
             Ok(None)
         }
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
@@ -84,7 +85,12 @@ pub(crate) mod tests {
         async fn delete_session(&self, _: &str) -> StoreResult<()> {
             Ok(())
         }
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(
+            &self,
+            _: u32,
+            _: &[u8],
+            _: wacore::store::traits::PreKeyUploadState,
+        ) -> StoreResult<()> {
             Ok(())
         }
         async fn load_prekey(&self, _: u32) -> StoreResult<Option<bytes::Bytes>> {
@@ -126,14 +132,21 @@ pub(crate) mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl AppSyncStore for MockBackend {
-        async fn get_sync_key(&self, key_id: &[u8]) -> StoreResult<Option<AppStateSyncKey>> {
+        async fn get_sync_key(
+            &self,
+            key_id: &crate::AppStateKeyId,
+        ) -> StoreResult<Option<AppStateSyncKey>> {
             self.sync_key_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.keys.lock().await.get(key_id).cloned())
         }
-        async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> StoreResult<()> {
-            self.keys.lock().await.insert(key_id.to_vec(), key);
-            *self.latest_key_id.lock().await = Some(key_id.to_vec());
+        async fn set_sync_key(
+            &self,
+            key_id: &crate::AppStateKeyId,
+            key: AppStateSyncKey,
+        ) -> StoreResult<()> {
+            self.keys.lock().await.insert(key_id.clone(), key);
+            *self.latest_key_id.lock().await = Some(key_id.clone());
             Ok(())
         }
         async fn get_version(&self, name: &str) -> StoreResult<Option<HashState>> {
@@ -164,15 +177,15 @@ pub(crate) mod tests {
         async fn get_mutation_mac(
             &self,
             name: &str,
-            index_mac: &[u8],
-        ) -> StoreResult<Option<Vec<u8>>> {
+            index_mac: &AppStateIndexMac,
+        ) -> StoreResult<Option<AppStateValueMac>> {
             self.singular_mac_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self
                 .macs
                 .lock()
                 .await
-                .get(&(name.to_string(), index_mac.to_vec()))
+                .get(&(name.to_string(), index_mac.clone()))
                 .cloned())
         }
         // Real batch override (not the default singular-loop fallback) so the
@@ -181,26 +194,29 @@ pub(crate) mod tests {
             &self,
             name: &str,
             index_macs: &[[u8; 32]],
-        ) -> StoreResult<HashMap<[u8; 32], Vec<u8>>> {
+        ) -> StoreResult<HashMap<[u8; 32], AppStateValueMac>> {
             self.batch_mac_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let macs = self.macs.lock().await;
             Ok(index_macs
                 .iter()
                 .filter_map(|index_mac| {
-                    macs.get(&(name.to_string(), index_mac.to_vec()))
-                        .map(|mac| (*index_mac, mac.clone()))
+                    macs.get(&(
+                        name.to_string(),
+                        AppStateIndexMac::from_vec(index_mac.to_vec()),
+                    ))
+                    .map(|mac| (*index_mac, mac.clone()))
                 })
                 .collect())
         }
-        async fn delete_mutation_macs(&self, _: &str, _: &[Vec<u8>]) -> StoreResult<()> {
+        async fn delete_mutation_macs(&self, _: &str, _: &[AppStateIndexMac]) -> StoreResult<()> {
             Ok(())
         }
         async fn commit_patch(
             &self,
             name: &str,
             state: HashState,
-            removed_index_macs: &[Vec<u8>],
+            removed_index_macs: &[AppStateIndexMac],
             added: &[AppStateMutationMAC],
         ) -> StoreResult<()> {
             let gate = self.commit_gate.lock().unwrap().clone();
@@ -260,7 +276,7 @@ pub(crate) mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
-        async fn get_latest_sync_key_id(&self) -> StoreResult<Option<Vec<u8>>> {
+        async fn get_latest_sync_key_id(&self) -> StoreResult<Option<crate::AppStateKeyId>> {
             Ok(self.latest_key_id.lock().await.clone())
         }
     }
@@ -294,8 +310,9 @@ pub(crate) mod tests {
             self.put_lid_mappings(std::slice::from_ref(mapping)).await
         }
         async fn put_lid_mappings(&self, mappings: &[LidPnMappingEntry]) -> StoreResult<()> {
+            let collection = self.lid_mapping_collection.unwrap_or(WAPatchName::Regular);
             let version = self
-                .get_version(WAPatchName::Regular.as_str())
+                .get_version(collection.as_str())
                 .await?
                 .map(|s| s.version);
             self.lid_mapping_versions.lock().await.push(version);
@@ -352,7 +369,7 @@ pub(crate) mod tests {
         async fn store_received_tc_token(
             &self,
             jid: &str,
-            token: &[u8],
+            token: &wacore::types::byte_roles::TcToken,
             token_timestamp: i64,
         ) -> StoreResult<()> {
             self.token_store
@@ -457,16 +474,26 @@ pub(crate) mod tests {
         index_mac: &[u8],
         plaintext: &[u8],
         keys: &ExpandedAppStateKeys,
-        key_id_bytes: &[u8],
+        key_id_bytes: &crate::AppStateKeyId,
     ) -> wa::SyncdMutation {
         let iv = vec![0u8; 16];
 
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(plaintext, &keys.value_encryption, &iv, &mut ciphertext)
-            .expect("AES-CBC encryption should succeed with valid inputs");
+        aes_256_cbc_encrypt_into(
+            plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .expect("AES-CBC encryption should succeed with valid inputs");
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id_bytes, &keys.value_mac);
+        let value_mac = generate_content_mac(
+            op,
+            &value_with_iv,
+            key_id_bytes.as_slice(),
+            keys.value_mac.as_bytes(),
+        );
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -487,7 +514,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes.to_vec());
+                    proto.id = Some(key_id_bytes.as_slice().to_vec());
                     proto
                 });
                 proto
@@ -516,26 +543,23 @@ pub(crate) mod tests {
         install_persistence: bool,
     ) -> (
         Arc<MockBackend>,
-        AppStateProcessor,
+        AppStateProcessor<MockBackend>,
         PatchList,
         wa::sync_action_value::StatusPrivacyAction,
     ) {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let processor = if install_persistence {
-            processor.with_mutation_persistence(backend.clone())
-        } else {
-            processor
-        };
-        let key_id = b"status_privacy_key".to_vec();
+        let processor = processor
+            .with_optional_mutation_persistence(install_persistence.then(|| backend.clone()));
+        let key_id = crate::AppStateKeyId::from_vec(b"status_privacy_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -590,7 +614,7 @@ pub(crate) mod tests {
                         proto.records = vec![mutation.record.expect("status record")];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id);
+                            proto.id = Some(key_id.into_vec());
                             proto
                         });
                         proto
@@ -614,7 +638,7 @@ pub(crate) mod tests {
                     });
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
+                        proto.id = Some(key_id.into_vec());
                         proto
                     });
                     proto
@@ -627,31 +651,21 @@ pub(crate) mod tests {
         (backend, processor, list, action)
     }
 
-    async fn pn_for_lid_chat_patch_scenario(
-        snapshot: bool,
-        install_persistence: bool,
-    ) -> (
-        Arc<MockBackend>,
-        AppStateProcessor,
-        PatchList,
-        wa::SyncActionValue,
-    ) {
-        let backend = Arc::new(MockBackend::default());
-        let processor =
-            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let processor = if install_persistence {
-            processor.with_mutation_persistence(backend.clone())
-        } else {
-            processor
-        };
-        let key_id = b"pn_for_lid_chat_key".to_vec();
+    async fn lid_pn_patch_scenario(snapshot: bool, contact: bool) -> (Arc<MockBackend>, PatchList) {
+        let collections = [WAPatchName::Regular, WAPatchName::CriticalUnblockLow];
+        let collection = collections[usize::from(contact)];
+        let backend = Arc::new(MockBackend {
+            lid_mapping_collection: Some(collection),
+            ..Default::default()
+        });
+        let key_id = crate::AppStateKeyId::from_vec(b"pn_for_lid_chat_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -660,7 +674,7 @@ pub(crate) mod tests {
         if snapshot {
             backend
                 .set_version(
-                    WAPatchName::Regular.as_str(),
+                    collection.as_str(),
                     HashState {
                         version: 1,
                         ..Default::default()
@@ -671,15 +685,18 @@ pub(crate) mod tests {
         }
 
         let mut action = wa::SyncActionValue::default();
-        action.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
-            Some("12025550111@s.whatsapp.net".into());
-        let plaintext = {
-            let mut proto = wa::SyncActionData::default();
-            proto.index = Some(br#"["pnForLidChat","100000001@lid"]"#.to_vec());
-            proto.value = waproto::protobuf::MessageField::some(action.clone());
-            proto
-        }
-        .encode_to_vec();
+        let index: &[u8] = if contact {
+            action.contact_action.get_or_insert_default().lid_jid = Some("100000001@lid".into());
+            br#"["contact","12025550111@s.whatsapp.net"]"#
+        } else {
+            action.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
+                Some("12025550111@s.whatsapp.net".into());
+            br#"["pnForLidChat","100000001@lid"]"#
+        };
+        let mut proto = wa::SyncActionData::default();
+        proto.index = Some(index.to_vec());
+        proto.value = waproto::protobuf::MessageField::some(action);
+        let plaintext = proto.encode_to_vec();
         let mutation = create_encrypted_mutation(
             wa::syncd_mutation::SyncdOperation::Set,
             &[0x31; 32],
@@ -690,7 +707,7 @@ pub(crate) mod tests {
         let version = if snapshot { 2 } else { 1 };
         let list = if snapshot {
             PatchList {
-                name: WAPatchName::Regular,
+                name: collection,
                 has_more_patches: false,
                 patches: Vec::new(),
                 snapshot: Some(
@@ -704,7 +721,7 @@ pub(crate) mod tests {
                         proto.records = vec![mutation.record.expect("status record")];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id);
+                            proto.id = Some(key_id.into_vec());
                             proto
                         });
                         proto
@@ -716,7 +733,7 @@ pub(crate) mod tests {
             }
         } else {
             PatchList {
-                name: WAPatchName::Regular,
+                name: collection,
                 has_more_patches: false,
                 patches: vec![{
                     let mut proto = wa::SyncdPatch::default();
@@ -728,7 +745,7 @@ pub(crate) mod tests {
                     });
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
+                        proto.id = Some(key_id.into_vec());
                         proto
                     });
                     proto
@@ -738,17 +755,18 @@ pub(crate) mod tests {
                 error: None,
             }
         };
-        (backend, processor, list, action)
+        (backend, list)
     }
 
     #[tokio::test]
-    async fn public_processor_learns_pn_for_lid_before_advancing_the_cursor() {
-        for snapshot in [false, true] {
-            let (backend, _, list, _) = pn_for_lid_chat_patch_scenario(snapshot, false).await;
+    async fn public_processor_learns_lid_pn_before_advancing_the_cursor() {
+        for (contact, snapshot) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (backend, list) = lid_pn_patch_scenario(snapshot, contact).await;
+            let collection = list.name.as_str();
             let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
             let (_, state, _) = client
                 .get_app_state_processor()
-                .process_patch_list(list, false)
+                .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
                 .await
                 .unwrap();
             assert_eq!(
@@ -757,7 +775,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 backend
-                    .get_version("regular")
+                    .get_version(collection)
                     .await
                     .unwrap()
                     .unwrap()
@@ -777,13 +795,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn public_processor_retries_pn_for_lid_after_a_durable_write_failure() {
         for snapshot in [false, true] {
-            let (backend, _, list, _) = pn_for_lid_chat_patch_scenario(snapshot, false).await;
+            let (backend, list) = lid_pn_patch_scenario(snapshot, false).await;
             let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
             *backend.fail_lid_mappings.lock().await = true;
             let processor = client.get_app_state_processor();
             assert!(
                 processor
-                    .process_patch_list(list.clone(), false)
+                    .process_patch_list(list.clone(), wacore::appstate::MacValidation::Disabled)
                     .await
                     .is_err()
             );
@@ -803,7 +821,10 @@ pub(crate) mod tests {
                     .is_none()
             );
             *backend.fail_lid_mappings.lock().await = false;
-            processor.process_patch_list(list, false).await.unwrap();
+            processor
+                .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+                .await
+                .unwrap();
             client.lid_pn_cache.clear().await;
             let mapping = client
                 .get_lid_pn_entry(&wacore_binary::Jid::lid("100000001"))
@@ -819,7 +840,10 @@ pub(crate) mod tests {
         for snapshot in [false, true] {
             let (backend, processor, list, action) =
                 status_privacy_patch_scenario(snapshot, false).await;
-            let (mutations, state, _) = processor.process_patch_list(list, false).await.unwrap();
+            let (mutations, state, _) = processor
+                .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+                .await
+                .unwrap();
             assert_eq!(mutations.len(), 1);
             assert_eq!(
                 wacore::appstate_sync::status_privacy_action(&mutations[0]),
@@ -841,19 +865,19 @@ pub(crate) mod tests {
 
     async fn committed_before_status_privacy_scenario(
         snapshot_first: bool,
-    ) -> (Arc<MockBackend>, AppStateProcessor, PatchList) {
+    ) -> (Arc<MockBackend>, AppStateProcessor<MockBackend>, PatchList) {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(backend.clone());
-        let key_id = b"partial_status_privacy_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"partial_status_privacy_key".to_vec());
         let master_key = [23u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -911,7 +935,7 @@ pub(crate) mod tests {
             });
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto
@@ -932,7 +956,7 @@ pub(crate) mod tests {
                         proto.records = vec![nct.record.expect("nct snapshot record")];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id);
+                            proto.id = Some(key_id.into_vec());
                             proto
                         });
                         proto
@@ -957,7 +981,7 @@ pub(crate) mod tests {
                         });
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id.clone());
+                            proto.id = Some(key_id.as_slice().to_vec());
                             proto
                         });
                         proto
@@ -985,7 +1009,11 @@ pub(crate) mod tests {
                 fail,
             });
             *backend.commit_gate.lock().unwrap() = Some(gate.clone());
-            let task = tokio::spawn(async move { processor.process_patch_list(list, false).await });
+            let task = tokio::spawn(async move {
+                processor
+                    .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+                    .await
+            });
             tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
                 .await
                 .unwrap();
@@ -1043,7 +1071,7 @@ pub(crate) mod tests {
         let (backend, processor, list) =
             committed_before_status_privacy_scenario(snapshot_first).await;
         let error = processor
-            .process_patch_list(list, false)
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect_err("status persistence should fail");
         let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(committed) =
@@ -1099,7 +1127,11 @@ pub(crate) mod tests {
         };
 
         let error = processor
-            .process_patch_lists(vec![first, second], &download, false)
+            .process_patch_lists(
+                vec![first, second],
+                &download,
+                wacore::appstate::MacValidation::Disabled,
+            )
             .await
             .expect_err("second collection should fail status persistence");
         let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedPatchLists(committed) =
@@ -1149,7 +1181,7 @@ pub(crate) mod tests {
         *backend.fail_status_privacy.lock().await = true;
         assert!(
             processor
-                .process_patch_list(list.clone(), false)
+                .process_patch_list(list.clone(), wacore::appstate::MacValidation::Disabled)
                 .await
                 .is_err()
         );
@@ -1166,7 +1198,10 @@ pub(crate) mod tests {
         let restarted =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(backend.clone());
-        restarted.process_patch_list(list, false).await.unwrap();
+        restarted
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await
+            .unwrap();
         assert_eq!(backend.status_privacy.lock().await.as_ref(), Some(&action));
         assert_eq!(
             backend
@@ -1189,7 +1224,7 @@ pub(crate) mod tests {
         *backend.fail_status_privacy.lock().await = true;
         assert!(
             processor
-                .process_patch_list(list.clone(), false)
+                .process_patch_list(list.clone(), wacore::appstate::MacValidation::Disabled)
                 .await
                 .is_err()
         );
@@ -1207,7 +1242,10 @@ pub(crate) mod tests {
         let restarted =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(backend.clone());
-        restarted.process_patch_list(list, false).await.unwrap();
+        restarted
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await
+            .unwrap();
         assert_eq!(backend.status_privacy.lock().await.as_ref(), Some(&action));
         assert_eq!(
             backend
@@ -1228,7 +1266,7 @@ pub(crate) mod tests {
     fn recovery_of(
         collection: &str,
         version: u64,
-        lthash: [u8; 128],
+        lthash: wacore::appstate::hash::AppStateLtHash,
         key_id: &[u8],
         records: &[(&str, [u8; 32])],
     ) -> wa::SyncdSnapshotRecovery {
@@ -1240,7 +1278,7 @@ pub(crate) mod tests {
                 proto
             });
             proto.collection_name = Some(collection.to_string());
-            proto.collection_lthash = Some(lthash.to_vec());
+            proto.collection_lthash = Some(lthash.as_slice().to_vec());
             proto.mutation_records = records
                 .iter()
                 .map(|(index_json, value_mac)| {
@@ -1276,12 +1314,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn status_privacy_recovery_replays_after_a_failed_save() {
         let backend = Arc::new(MockBackend::default());
-        let key_id = b"status_recovery_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"status_recovery_key".to_vec());
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: vec![17; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![17; 32]),
                     ..Default::default()
                 },
             )
@@ -1301,8 +1339,8 @@ pub(crate) mod tests {
         let mut recovery = recovery_of(
             WAPatchName::RegularLow.as_str(),
             253,
-            [0x5A; 128],
-            &key_id,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            key_id.as_slice(),
             &[(r#"["status_privacy"]"#, [0x11; 32])],
         );
         let value = recovery.mutation_records[0]
@@ -1373,14 +1411,14 @@ pub(crate) mod tests {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let key_id = b"test_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1393,19 +1431,19 @@ pub(crate) mod tests {
                 "regular_low",
                 HashState {
                     version: 0,
-                    mac_mismatch_fatal: true,
+                    mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
 
-        let lthash = [0x5Au8; 128];
+        let lthash = wacore::appstate::hash::AppStateLtHash::from_bytes([0x5Au8; 128]);
         let recovery = recovery_of(
             "regular_low",
             253,
             lthash,
-            &key_id,
+            key_id.as_slice(),
             &[(r#"["mute","1@s.whatsapp.net"]"#, [0x11; 32])],
         );
 
@@ -1444,9 +1482,12 @@ pub(crate) mod tests {
             "the primary's version, not a computed one"
         );
         assert_eq!(stored.hash, lthash, "and the primary's ltHash, verbatim");
-        assert!(stored.bootstrapped, "a recovered collection has a baseline");
         assert!(
-            !stored.mac_mismatch_fatal,
+            stored.bootstrap.is_complete(),
+            "a recovered collection has a baseline"
+        );
+        assert!(
+            !stored.mac_trust.is_mismatch_fatal(),
             "the snapshot that could not be validated is not the collection we now hold"
         );
 
@@ -1454,14 +1495,17 @@ pub(crate) mod tests {
         // an index has nothing to subtract.
         let expected_index_mac = wacore::appstate::hash::generate_index_mac(
             br#"["mute","1@s.whatsapp.net"]"#,
-            &keys.index,
+            keys.index.as_bytes(),
         );
         let got = backend
-            .get_mutation_mac("regular_low", &expected_index_mac)
+            .get_mutation_mac(
+                "regular_low",
+                &AppStateIndexMac::from_vec(expected_index_mac),
+            )
             .await
             .unwrap();
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|mac| mac.as_slice()),
             Some(&[0x11u8; 32][..]),
             "the record's own MAC is the value MAC; nothing is re-encrypted to get one"
         );
@@ -1481,7 +1525,7 @@ pub(crate) mod tests {
         // A later sync got through while the phone was answering.
         let current = HashState {
             version: 260,
-            hash: [0x77; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x77; 128]),
             ..Default::default()
         };
         backend
@@ -1489,7 +1533,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let recovery = recovery_of("regular_low", 253, [0x5A; 128], b"k", &[]);
+        let recovery = recovery_of(
+            "regular_low",
+            253,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            b"k",
+            &[],
+        );
         let outcome = processor
             .apply_snapshot_recovery(recovery, "regular_low", &|| true)
             .await
@@ -1522,7 +1572,13 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
 
-        let recovery = recovery_of("regular", 5, [0u8; 128], b"k", &[]);
+        let recovery = recovery_of(
+            "regular",
+            5,
+            wacore::appstate::hash::AppStateLtHash::default(),
+            b"k",
+            &[],
+        );
         let err = processor
             .apply_snapshot_recovery(recovery, "regular_low", &|| true)
             .await
@@ -1545,14 +1601,14 @@ pub(crate) mod tests {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let key_id = b"test_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1560,14 +1616,14 @@ pub(crate) mod tests {
             .unwrap();
 
         // A second key, so the test can also pin what "the same index" means.
-        let other_key_id = b"another_key_id".to_vec();
+        let other_key_id = crate::AppStateKeyId::from_vec(b"another_key_id".to_vec());
         let other_master_key = [9u8; 32];
         let other_keys = expand_app_state_keys(&other_master_key);
         backend
             .set_sync_key(
                 &other_key_id,
                 AppStateSyncKey {
-                    key_data: other_master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(other_master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1578,8 +1634,8 @@ pub(crate) mod tests {
         let mut recovery = recovery_of(
             "regular_low",
             253,
-            [0x5A; 128],
-            &key_id,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            key_id.as_slice(),
             // The same index twice, a second index that must survive, and the
             // first index again under another key.
             &[
@@ -1602,7 +1658,7 @@ pub(crate) mod tests {
             .muted = Some(false);
         // Same index, different key -- so a different index MAC and a different
         // row in the store. It is not the pair's duplicate and must survive.
-        recovery.mutation_records[3].key_id = Some(other_key_id.clone());
+        recovery.mutation_records[3].key_id = Some(other_key_id.clone().into_vec());
 
         let outcome = processor
             .apply_snapshot_recovery(recovery, "regular_low", &|| true)
@@ -1632,13 +1688,17 @@ pub(crate) mod tests {
 
         // And what the store kept is the winner's MAC, which is what the next
         // patch overwriting this index has to subtract.
-        let index_mac = wacore::appstate::hash::generate_index_mac(index.as_bytes(), &keys.index);
+        let index_mac =
+            wacore::appstate::hash::generate_index_mac(index.as_bytes(), keys.index.as_bytes());
         let got = backend
-            .get_mutation_mac("regular_low", &index_mac)
+            .get_mutation_mac(
+                "regular_low",
+                &AppStateIndexMac::from_vec(index_mac.clone()),
+            )
             .await
             .unwrap();
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|mac| mac.as_slice()),
             Some(&[0x22u8; 32][..]),
             "the last record for the index is the one that stands"
         );
@@ -1646,18 +1706,21 @@ pub(crate) mod tests {
         // And the other key's record has its own row, which is why it is not a
         // duplicate: collapsing the two would leave this one out of the ltHash
         // the primary just handed over.
-        let other_index_mac =
-            wacore::appstate::hash::generate_index_mac(index.as_bytes(), &other_keys.index);
+        let other_index_mac = wacore::appstate::hash::generate_index_mac(
+            index.as_bytes(),
+            other_keys.index.as_bytes(),
+        );
         assert_ne!(
             other_index_mac, index_mac,
             "a different key, a different MAC"
         );
         assert_eq!(
             backend
-                .get_mutation_mac("regular_low", &other_index_mac)
+                .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(other_index_mac),)
                 .await
                 .unwrap()
-                .as_deref(),
+                .as_ref()
+                .map(|mac| mac.as_slice()),
             Some(&[0x44u8; 32][..]),
             "the same index under another key keeps its own row"
         );
@@ -1672,13 +1735,13 @@ pub(crate) mod tests {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let key_id = b"test_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1689,7 +1752,7 @@ pub(crate) mod tests {
         // state the new connection's sync would be reading and moving.
         let held = HashState {
             version: 0,
-            mac_mismatch_fatal: true,
+            mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
             ..Default::default()
         };
         backend.set_version("regular_low", held).await.unwrap();
@@ -1697,8 +1760,8 @@ pub(crate) mod tests {
         let recovery = recovery_of(
             "regular_low",
             253,
-            [0x5A; 128],
-            &key_id,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            key_id.as_slice(),
             &[(r#"["mute","1@s.whatsapp.net"]"#, [0x11; 32])],
         );
 
@@ -1725,17 +1788,20 @@ pub(crate) mod tests {
         let stored = backend.get_version("regular_low").await.unwrap().unwrap();
         assert_eq!(stored.version, 0, "the version is left where it was");
         assert!(
-            stored.mac_mismatch_fatal,
+            stored.mac_trust.is_mismatch_fatal(),
             "and so is the flag that will have it asked for again"
         );
         let keys = expand_app_state_keys(&master_key);
         let index_mac = wacore::appstate::hash::generate_index_mac(
             br#"["mute","1@s.whatsapp.net"]"#,
-            &keys.index,
+            keys.index.as_bytes(),
         );
         assert!(
             backend
-                .get_mutation_mac("regular_low", &index_mac)
+                .get_mutation_mac(
+                    "regular_low",
+                    &AppStateIndexMac::from_vec(index_mac.clone())
+                )
                 .await
                 .unwrap()
                 .is_none(),
@@ -1969,12 +2035,12 @@ pub(crate) mod tests {
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let collection_name = WAPatchName::Regular;
         let index_mac = vec![1; 32];
-        let key_id_bytes = b"test_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
         let sync_key = AppStateSyncKey {
-            key_data: master_key.to_vec(),
+            key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
             ..Default::default()
         };
         backend
@@ -2027,8 +2093,8 @@ pub(crate) mod tests {
                 collection_name.as_str(),
                 1,
                 &[AppStateMutationMAC {
-                    index_mac: index_mac.clone(),
-                    value_mac: original_value_mac.clone(),
+                    index_mac: AppStateIndexMac::from_vec(index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(original_value_mac.clone()),
                 }],
             )
             .await
@@ -2065,7 +2131,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes);
+                    proto.id = Some(key_id_bytes.into_vec());
                     proto
                 });
                 proto
@@ -2075,7 +2141,9 @@ pub(crate) mod tests {
             error: None,
         };
 
-        let result = processor.process_patch_list(patch_list, false).await;
+        let result = processor
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
+            .await;
 
         assert!(
             result.is_ok(),
@@ -2097,7 +2165,7 @@ pub(crate) mod tests {
         let new_value_mac = new_value_blob[new_value_blob.len() - 32..].to_vec();
 
         WAPATCH_INTEGRITY.subtract_then_add_in_place(
-            &mut expected_state.hash,
+            expected_state.hash.as_mut_slice(),
             &[original_value_mac],
             &[new_value_mac],
         );
@@ -2126,13 +2194,13 @@ pub(crate) mod tests {
 
         let mut patches = Vec::with_capacity(KEYS);
         for i in 0..KEYS {
-            let key_id = format!("key-{i:02}").into_bytes();
+            let key_id = crate::AppStateKeyId::from_vec(format!("key-{i:02}").into_bytes());
             let master_key = [i as u8; 32];
             backend
                 .set_sync_key(
                     &key_id,
                     AppStateSyncKey {
-                        key_data: master_key.to_vec(),
+                        key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                         ..Default::default()
                     },
                 )
@@ -2166,7 +2234,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id);
+                    proto.id = Some(key_id.into_vec());
                     proto
                 });
                 proto
@@ -2182,7 +2250,7 @@ pub(crate) mod tests {
         };
 
         let (mutations, state, _) = processor
-            .process_patch_list(patch_list, false)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect("every key is in the backend, so every patch applies");
 
@@ -2204,7 +2272,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let collection_name = WAPatchName::Regular;
-        let key_id_bytes = b"snap_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"snap_key_id".to_vec());
         let master_key = [9u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -2212,7 +2280,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id_bytes,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2236,8 +2304,8 @@ pub(crate) mod tests {
                 collection_name.as_str(),
                 1,
                 &[AppStateMutationMAC {
-                    index_mac: stale_index_mac.clone(),
-                    value_mac: vec![0xCD; 32],
+                    index_mac: AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(vec![0xCD; 32]),
                 }],
             )
             .await
@@ -2278,7 +2346,7 @@ pub(crate) mod tests {
                     proto.records = vec![record];
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id_bytes);
+                        proto.id = Some(key_id_bytes.into_vec());
                         proto
                     });
                     proto
@@ -2300,7 +2368,7 @@ pub(crate) mod tests {
     async fn process_patch_list_returns_snapshot_and_patches_to_caller() {
         let (backend, processor, mut patch_list, _) = snapshot_resync_scenario().await;
 
-        let key_id_bytes = b"snap_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"snap_key_id".to_vec());
         let master_key = [9u8; 32];
         let keys = expand_app_state_keys(&master_key);
         let plaintext = {
@@ -2331,7 +2399,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes.clone());
+                    proto.id = Some(key_id_bytes.as_slice().to_vec());
                     proto
                 });
                 proto
@@ -2339,7 +2407,7 @@ pub(crate) mod tests {
         }
 
         let (mutations, state, pl) = processor
-            .process_patch_list(patch_list, false)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect("snapshot + patches should process");
 
@@ -2414,7 +2482,7 @@ pub(crate) mod tests {
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let collection_name = WAPatchName::Regular;
         let index_mac = vec![4; 32];
-        let key_id_bytes = b"patch_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"patch_key_id".to_vec());
         let master_key = [11u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -2422,7 +2490,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id_bytes,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2451,8 +2519,8 @@ pub(crate) mod tests {
                 &old_value_macs
                     .iter()
                     .map(|(index_mac, value_mac)| AppStateMutationMAC {
-                        index_mac: index_mac.clone(),
-                        value_mac: value_mac.clone(),
+                        index_mac: AppStateIndexMac::from_vec(index_mac.clone()),
+                        value_mac: AppStateValueMac::from_vec(value_mac.clone()),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -2523,8 +2591,8 @@ pub(crate) mod tests {
             expected_state.update_hash(&mutations, |mac, _| Ok(old_value_macs.get(mac).cloned()));
         assert!(res.is_ok() && !hash_result.has_missing_remove);
         expected_state.version = 2;
-        let expected_snapshot_mac =
-            expected_state.generate_snapshot_mac(collection_name.as_str(), &keys.snapshot_mac);
+        let expected_snapshot_mac = expected_state
+            .generate_snapshot_mac(collection_name.as_str(), keys.snapshot_mac.as_bytes());
 
         let patch =
             wa::SyncdPatch::decode_from_slice(patch_bytes.as_slice()).expect("patch should decode");
@@ -2556,13 +2624,16 @@ pub(crate) mod tests {
             .expect("test backend should accept version");
 
         processor
-            .process_patch_list(patch_list, false)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect("a discarded snapshot is not an error");
 
         assert!(
             backend
-                .get_mutation_mac(WAPatchName::Regular.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    WAPatchName::Regular.as_str(),
+                    &AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                )
                 .await
                 .unwrap()
                 .is_some(),
@@ -2575,13 +2646,16 @@ pub(crate) mod tests {
         let (backend, processor, patch_list, stale_index_mac) = snapshot_resync_scenario().await;
 
         processor
-            .process_patch_list(patch_list, false)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect("snapshot resync should succeed");
 
         assert_eq!(
             backend
-                .get_mutation_mac(WAPatchName::Regular.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    WAPatchName::Regular.as_str(),
+                    &AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                )
                 .await
                 .unwrap(),
             None,
@@ -2606,7 +2680,9 @@ pub(crate) mod tests {
         let (backend, processor, patch_list, _) = snapshot_resync_scenario().await;
         *backend.fail_clear_macs.lock().await = true;
 
-        let err = processor.process_patch_list(patch_list, false).await;
+        let err = processor
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
+            .await;
         assert!(err.is_err(), "clear failure must abort the resync");
 
         assert_eq!(
@@ -2646,7 +2722,7 @@ pub(crate) mod tests {
         };
 
         let (mutations, state, pl) = processor
-            .process_patch_list(patch_list, true)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Enabled)
             .await
             .expect("guard returns Ok with a retryable error, not a hard failure");
 
@@ -2685,8 +2761,8 @@ pub(crate) mod tests {
                 name.as_str(),
                 7,
                 &[AppStateMutationMAC {
-                    index_mac: stale_index_mac.clone(),
-                    value_mac: vec![0xCD; 32],
+                    index_mac: AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(vec![0xCD; 32]),
                 }],
             )
             .await
@@ -2711,13 +2787,16 @@ pub(crate) mod tests {
         };
 
         processor
-            .process_patch_list(patch_list, false)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect("genesis patch onto a reset collection should process");
 
         assert_eq!(
             backend
-                .get_mutation_mac(name.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    name.as_str(),
+                    &AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                )
                 .await
                 .unwrap(),
             None,
@@ -2781,7 +2860,10 @@ pub(crate) mod tests {
             error: None,
         };
 
-        processor.process_patch_list(list, false).await.unwrap();
+        processor
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await
+            .unwrap();
 
         assert_eq!(*calls.0.lock().unwrap(), ["replace", "publish"]);
     }
@@ -2835,20 +2917,24 @@ pub(crate) mod tests {
     /// active their commits still confirm the combined prefix.
     async fn delivery_scenario(
         snapshot_first: bool,
-    ) -> (AppStateProcessor, Arc<DeliveryCalls>, PatchList) {
+    ) -> (
+        AppStateProcessor<DeliveryCalls>,
+        Arc<DeliveryCalls>,
+        PatchList,
+    ) {
         let backend = Arc::new(MockBackend::default());
         let calls = Arc::new(DeliveryCalls::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(calls.clone());
-        let key_id = b"delivery_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"delivery_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2901,7 +2987,7 @@ pub(crate) mod tests {
             });
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto.snapshot_mac = Some(Vec::new());
@@ -2922,7 +3008,7 @@ pub(crate) mod tests {
                         proto.records = vec![record];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id.clone());
+                            proto.id = Some(key_id.as_slice().to_vec());
                             proto
                         });
                         proto
@@ -2965,7 +3051,7 @@ pub(crate) mod tests {
         for snapshot_first in [false, true] {
             let (processor, calls, list) = delivery_scenario(snapshot_first).await;
             let (mutations, state, _) = processor
-                .process_patch_list(list, false)
+                .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
                 .await
                 .expect("delivery scenario applies");
             assert_eq!(mutations.len(), 4, "snapshot_first={snapshot_first}");
@@ -2994,7 +3080,7 @@ pub(crate) mod tests {
         let (processor, calls, list) = delivery_scenario(false).await;
         *calls.fail_prepare_on.lock().await = Some(2);
         let error = processor
-            .process_patch_list(list, false)
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
             .await
             .expect_err("second assignment preparation fails");
         let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(committed) =
@@ -3071,7 +3157,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             missing,
-            vec![snapshot_key_id],
+            vec![crate::AppStateKeyId::from_vec(snapshot_key_id)],
             "the snapshot's key must be requestable after inlining the blob"
         );
     }
@@ -3107,31 +3193,32 @@ pub(crate) mod tests {
         keys: &ExpandedAppStateKeys,
         collection: &str,
         version: u64,
-        foreign_hash: [u8; 128],
+        foreign_hash: wacore::appstate::hash::AppStateLtHash,
     ) {
         let foreign = HashState {
             version,
             hash: foreign_hash,
             ..Default::default()
         };
-        patch.snapshot_mac = Some(foreign.generate_snapshot_mac(collection, &keys.snapshot_mac));
+        patch.snapshot_mac =
+            Some(foreign.generate_snapshot_mac(collection, keys.snapshot_mac.as_bytes()));
         // patchMac is computed over snapshot_mac, so it must be stamped last.
         patch.patch_mac = Some(generate_patch_mac(
             patch,
             collection,
-            &keys.patch_mac,
+            keys.patch_mac.as_bytes(),
             version,
         ));
     }
 
-    /// A mutation that survives `validate_macs = true`: the record's index blob
+    /// A mutation that survives `mac validation enabled`: the record's index blob
     /// is the HMAC of the index identity bytes, and the encrypted payload
     /// carries the same identity, so `decode_record`'s index-MAC check agrees.
     fn validating_mutation(
         index: &[u8],
         timestamp: i64,
         keys: &ExpandedAppStateKeys,
-        key_id: &[u8],
+        key_id: &crate::AppStateKeyId,
     ) -> wa::SyncdMutation {
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
@@ -3146,7 +3233,7 @@ pub(crate) mod tests {
         .encode_to_vec();
         create_encrypted_mutation(
             wa::syncd_mutation::SyncdOperation::SET,
-            &wacore::appstate::hash::generate_index_mac(index, &keys.index),
+            &wacore::appstate::hash::generate_index_mac(index, keys.index.as_bytes()),
             &plaintext,
             keys,
             key_id,
@@ -3164,7 +3251,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let name = WAPatchName::RegularLow;
-        let key_id = b"diverged_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"diverged_key_id".to_vec());
         let master_key = [3u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -3172,7 +3259,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -3185,7 +3272,7 @@ pub(crate) mod tests {
                 name.as_str(),
                 HashState {
                     version: 5,
-                    hash: [0x11; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x11; 128]),
                     ..Default::default()
                 },
             )
@@ -3193,8 +3280,16 @@ pub(crate) mod tests {
             .expect("test backend should accept version");
 
         for (version, index_mac, foreign_hash) in [
-            (6u64, [0x21u8; 32], [0x99u8; 128]),
-            (7, [0x22; 32], [0x9A; 128]),
+            (
+                6u64,
+                [0x21u8; 32],
+                wacore::appstate::hash::AppStateLtHash::from_bytes([0x99u8; 128]),
+            ),
+            (
+                7,
+                [0x22; 32],
+                wacore::appstate::hash::AppStateLtHash::from_bytes([0x9A; 128]),
+            ),
         ] {
             let mut patch = {
                 let mut proto = wa::SyncdPatch::default();
@@ -3211,7 +3306,7 @@ pub(crate) mod tests {
                 )];
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id.clone());
+                    proto.id = Some(key_id.as_slice().to_vec());
                     proto
                 });
                 proto
@@ -3228,7 +3323,7 @@ pub(crate) mod tests {
             };
 
             let (mutations, state, _) = processor
-                .process_patch_list(patch_list, true)
+                .process_patch_list(patch_list, wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap_or_else(|e| {
                     panic!(
@@ -3249,7 +3344,7 @@ pub(crate) mod tests {
                 "the collection must advance, or the next sync re-requests the same patch"
             );
             assert!(
-                persisted.mac_mismatch_fatal,
+                persisted.mac_trust.is_mismatch_fatal(),
                 "the latch must be persisted with the version, or a restart re-detects \
                  the divergence on v{version} and every patch after it"
             );
@@ -3269,7 +3364,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let name = WAPatchName::RegularLow;
-        let key_id = b"trailing_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"trailing_key_id".to_vec());
         let master_key = [4u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -3277,7 +3372,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -3304,11 +3399,12 @@ pub(crate) mod tests {
             proto.records = vec![record];
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
-            proto.mac =
-                Some(snapshot_state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+            proto.mac = Some(
+                snapshot_state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()),
+            );
             proto
         };
 
@@ -3323,12 +3419,18 @@ pub(crate) mod tests {
             proto.mutations = vec![validating_mutation(&[0x32; 32], 11_000, &keys, &key_id)];
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto
         };
-        sign_patch_over_foreign_base(&mut trailing, &keys, name.as_str(), 11, [0x77; 128]);
+        sign_patch_over_foreign_base(
+            &mut trailing,
+            &keys,
+            name.as_str(),
+            11,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x77; 128]),
+        );
 
         let patch_list = PatchList {
             name,
@@ -3340,7 +3442,7 @@ pub(crate) mod tests {
         };
 
         let (mutations, state, _) = processor
-            .process_patch_list(patch_list, true)
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap_or_else(|e| {
                 panic!("a poisoned trailing patch must not strand a valid snapshot: {e:#}")
@@ -3391,7 +3493,7 @@ pub(crate) mod tests {
                 name.as_str(),
                 HashState {
                     version: 10,
-                    hash: [10; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([10; 128]),
                     ..Default::default()
                 },
                 &[],
@@ -3418,13 +3520,13 @@ pub(crate) mod tests {
                         snapshot: Some(stale.into()),
                         ..tip_answer(name)
                     },
-                    true,
+                    wacore::appstate::MacValidation::Enabled,
                 )
                 .await
                 .unwrap();
             assert!(mutations.is_empty());
             assert_eq!(state.version, 10);
-            assert!(!state.bootstrapped);
+            assert!(!state.bootstrap.is_complete());
             if has_more_patches {
                 assert!(reply.error.is_none());
             } else {
@@ -3446,8 +3548,8 @@ pub(crate) mod tests {
         hash[0] = 0x5A;
         let state = HashState {
             version: 1399,
-            hash,
-            bootstrapped: false,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
             ..Default::default()
         };
         backend
@@ -3471,7 +3573,7 @@ pub(crate) mod tests {
         let seeded = seed_unmarked_baseline(&backend, name).await;
 
         let (mutations, state, _) = processor
-            .process_patch_list(tip_answer(name), true)
+            .process_patch_list(tip_answer(name), wacore::appstate::MacValidation::Enabled)
             .await
             .expect("an empty answer processes");
 
@@ -3482,10 +3584,13 @@ pub(crate) mod tests {
             .expect("version readable")
             .expect("the record is still there");
         assert!(
-            stored.bootstrapped,
+            stored.bootstrap.is_complete(),
             "a final empty answer over a baseline says the collection is at the head"
         );
-        assert!(state.bootstrapped, "the caller sees what was persisted");
+        assert!(
+            state.bootstrap.is_complete(),
+            "the caller sees what was persisted"
+        );
         assert_eq!(stored.version, seeded.version, "nothing was applied");
         assert_eq!(stored.hash, seeded.hash, "nothing was applied");
     }
@@ -3531,7 +3636,7 @@ pub(crate) mod tests {
             seed_unmarked_baseline(&backend, name).await;
 
             processor
-                .process_patch_list(answer, true)
+                .process_patch_list(answer, wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap_or_else(|e| panic!("{what}: the answer processes: {e:#}"));
 
@@ -3541,7 +3646,8 @@ pub(crate) mod tests {
                     .await
                     .expect("version readable")
                     .expect("the record is still there")
-                    .bootstrapped,
+                    .bootstrap
+                    .is_complete(),
                 "{what}: the collection may be short of the head"
             );
         }
@@ -3557,7 +3663,7 @@ pub(crate) mod tests {
         let name = WAPatchName::Regular;
 
         processor
-            .process_patch_list(tip_answer(name), true)
+            .process_patch_list(tip_answer(name), wacore::appstate::MacValidation::Enabled)
             .await
             .expect("an empty answer processes");
 
@@ -3566,7 +3672,7 @@ pub(crate) mod tests {
             .await
             .expect("version readable")
             .expect("an empty bootstrap leaves a record");
-        assert!(stored.bootstrapped);
+        assert!(stored.bootstrap.is_complete());
         assert_eq!(stored.version, 0);
         assert_eq!(stored.hash, [0u8; 128]);
     }
@@ -3584,7 +3690,7 @@ pub(crate) mod tests {
                 name.as_str(),
                 HashState {
                     version: 339,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -3595,7 +3701,7 @@ pub(crate) mod tests {
             .load(std::sync::atomic::Ordering::Relaxed);
 
         processor
-            .process_patch_list(tip_answer(name), true)
+            .process_patch_list(tip_answer(name), wacore::appstate::MacValidation::Enabled)
             .await
             .expect("an empty answer processes");
 

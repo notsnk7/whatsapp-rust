@@ -135,71 +135,6 @@ pub(crate) async fn retry_backoff(delay_ms: u64) {
 
 pub(crate) type SqlitePool = crate::pool::Pool;
 
-#[derive(QueryableByName)]
-#[allow(dead_code)]
-struct DeviceRow {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    id: i32,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    lid: String,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    pn: String,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    registration_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    noise_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    identity_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    signed_pre_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    signed_pre_key_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    signed_pre_key_signature: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    adv_secret_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    account: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    push_name: String,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    app_version_primary: i32,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    app_version_secondary: i32,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    app_version_tertiary: i64,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    app_version_last_fetched_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    edge_routing_info: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    props_hash: Option<String>,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    next_pre_key_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    nct_salt: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    server_has_prekeys: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    server_cert_chain: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    login_counter: i32,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    first_unupload_pre_key_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    lid_migrated: bool,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    last_signed_pre_key_rotation_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    read_receipts_disabled: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    server_client_expiration: Option<String>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    status_privacy: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    mobile_session_binding: crate::bounded_mobile_binding::GuardedMobileBinding,
-}
-
 /// One account in a database that holds several, as [`crate::SqliteDatabase::list_devices`]
 /// reports it.
 ///
@@ -284,8 +219,8 @@ impl FreshDeviceRow {
             identity_key: serialize_keypair(&device.identity_key)?,
             signed_pre_key: serialize_keypair(&device.signed_pre_key)?,
             signed_pre_key_id: device.signed_pre_key_id as i32,
-            signed_pre_key_signature: device.signed_pre_key_signature.to_vec(),
-            adv_secret_key: device.adv_secret_key.to_vec(),
+            signed_pre_key_signature: device.signed_pre_key_signature.as_bytes().to_vec(),
+            adv_secret_key: device.adv_secret_key.as_bytes().to_vec(),
             account: None,
             push_name: device.push_name,
             app_version_primary: device.app_version_primary as i32,
@@ -332,9 +267,15 @@ impl FreshDeviceRow {
             .account
             .as_ref()
             .map(|v| wacore::store::device::account_serde::to_bytes(v));
-        row.edge_routing_info = supplied.edge_routing_info.clone();
+        row.edge_routing_info = supplied
+            .edge_routing_info
+            .as_ref()
+            .map(|info| info.as_slice().to_vec());
         row.props_hash = supplied.props_hash.clone();
-        row.nct_salt = supplied.nct_salt.clone();
+        row.nct_salt = supplied
+            .nct_salt
+            .as_ref()
+            .map(|salt| salt.as_slice().to_vec());
         row.server_cert_chain = supplied
             .server_cert_chain
             .as_ref()
@@ -587,6 +528,51 @@ const DEVICE_REGISTRY_COLUMNS: (
     device_registry::raw_id,
 );
 
+enum LidPnLookupDirection {
+    Lid,
+    Phone,
+}
+
+enum LidPnMappingLookup<'a> {
+    Lid(&'a str),
+    Phone(&'a str),
+}
+
+#[inline(never)]
+fn read_lid_pn_mapping(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    lookup: LidPnMappingLookup<'_>,
+) -> Result<Option<LidPnMappingEntry>> {
+    let query = lid_pn_mapping::table
+        .filter(lid_pn_mapping::device_id.eq(device_id))
+        .select((
+            lid_pn_mapping::lid,
+            lid_pn_mapping::phone_number,
+            lid_pn_mapping::created_at,
+            lid_pn_mapping::learning_source,
+            lid_pn_mapping::updated_at,
+        ));
+    let row: Option<(String, String, i64, String, i64)> = match lookup {
+        LidPnMappingLookup::Lid(lid) => query.filter(lid_pn_mapping::lid.eq(lid)).first(conn),
+        LidPnMappingLookup::Phone(phone) => query
+            .filter(lid_pn_mapping::phone_number.eq(phone))
+            .order(lid_pn_mapping::updated_at.desc())
+            .first(conn),
+    }
+    .optional()
+    .map_err(database_error)?;
+    Ok(row.map(
+        |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
+            lid,
+            phone_number,
+            created_at,
+            updated_at,
+            learning_source,
+        },
+    ))
+}
+
 type DeviceRegistryRow = (String, String, i64, Option<String>, Option<i32>);
 
 fn device_registry_row_to_record(
@@ -672,7 +658,7 @@ fn insert_app_state_mutation_macs(
 fn delete_app_state_mutation_macs(
     conn: &mut SqliteConnection,
     name: &str,
-    index_macs: &[Vec<u8>],
+    index_macs: &[wacore::appstate::processor::AppStateIndexMac],
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
     const CHUNK_SIZE: usize = 500;
@@ -681,7 +667,10 @@ fn delete_app_state_mutation_macs(
             app_state_mutation_macs::table.filter(
                 app_state_mutation_macs::name
                     .eq(name)
-                    .and(app_state_mutation_macs::index_mac.eq_any(chunk))
+                    .and(
+                        app_state_mutation_macs::index_mac
+                            .eq_any(chunk.iter().map(|mac| mac.as_slice())),
+                    )
                     .and(app_state_mutation_macs::device_id.eq(device_id)),
             ),
         )
@@ -722,7 +711,7 @@ fn delete_sqlite_label_projection(
 
 enum MacWrite {
     Put(u64, Vec<AppStateMutationMAC>),
-    Delete(Vec<Vec<u8>>),
+    Delete(Vec<wacore::appstate::processor::AppStateIndexMac>),
 }
 
 struct AppStateWrite {
@@ -736,7 +725,7 @@ struct AppStateWrite {
 enum OwnedAppStateMacBatch {
     None,
     Patch {
-        removed: Vec<Vec<u8>>,
+        removed: Vec<wacore::appstate::processor::AppStateIndexMac>,
         added: Vec<AppStateMutationMAC>,
     },
     Snapshot(Vec<AppStateMutationMAC>),
@@ -964,7 +953,7 @@ fn apply_sqlite_label_commit(
         let prev_state = prev_row.as_ref().and_then(VersionDataRow::hash_state);
         if prev_state
             .as_ref()
-            .is_none_or(|prev| prev.version == 0 && prev.hash == [0; 128])
+            .is_none_or(|prev| prev.version == 0 && prev.hash.is_zero())
         {
             (
                 LabelStorage::Empty,
@@ -1613,10 +1602,7 @@ fn percent_decode(path: &str) -> std::borrow::Cow<'_, str> {
     }
     // A decoded escape can only be invalid UTF-8 if the URI carried one, in
     // which case the original text is the closest thing to a usable path.
-    String::from_utf8(out).map_or_else(
-        |_| std::borrow::Cow::Borrowed(path),
-        std::borrow::Cow::Owned,
-    )
+    String::from_utf8(out).map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned)
 }
 
 /// Whether the URI asks SQLite for shared cache.
@@ -2255,6 +2241,26 @@ impl SqliteStore {
         self.read_erased(Box::new(f), ReadScope::Query).await
     }
 
+    async fn get_single_lid_pn_mapping(
+        &self,
+        user: &str,
+        direction: LidPnLookupDirection,
+    ) -> Result<Option<LidPnMappingEntry>> {
+        // A single lookup still waits for pending writes before observing a miss.
+        let pool = self.pool.clone();
+        let device_id = self.device_id;
+        let user = user.to_owned();
+        self.with_semaphore(move || {
+            let mut conn = pool.get().map_err(connection_error)?;
+            let lookup = match direction {
+                LidPnLookupDirection::Lid => LidPnMappingLookup::Lid(&user),
+                LidPnLookupDirection::Phone => LidPnMappingLookup::Phone(&user),
+            };
+            read_lid_pn_mapping(&mut conn, device_id, lookup)
+        })
+        .await
+    }
+
     async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>, scope: ReadScope) -> Result<T> {
         // A deferred read transaction is what pins the snapshot, so take one
         // wherever real concurrency sits behind it: reader connections, or a
@@ -2560,15 +2566,17 @@ impl SqliteStore {
         let registration_id = device_data.registration_id as i32;
         let signed_pre_key_id = device_data.signed_pre_key_id as i32;
         let signed_pre_key_signature: Arc<[u8]> =
-            Arc::from(&device_data.signed_pre_key_signature[..]);
-        let adv_secret_key: Arc<[u8]> = Arc::from(&device_data.adv_secret_key[..]);
+            Arc::from(device_data.signed_pre_key_signature.as_bytes() as &[u8]);
+        let adv_secret_key: Arc<[u8]> = Arc::from(device_data.adv_secret_key.as_bytes() as &[u8]);
         let push_name: Arc<str> = Arc::from(device_data.push_name.as_str());
         let app_version_primary = device_data.app_version_primary as i32;
         let app_version_secondary = device_data.app_version_secondary as i32;
         let app_version_tertiary = device_data.app_version_tertiary as i64;
         let app_version_last_fetched_ms = device_data.app_version_last_fetched_ms;
-        let edge_routing_info: Option<Arc<[u8]>> =
-            device_data.edge_routing_info.as_deref().map(Arc::from);
+        let edge_routing_info: Option<Arc<[u8]>> = device_data
+            .edge_routing_info
+            .as_ref()
+            .map(|info| Arc::from(info.as_slice()));
         let props_hash: Option<Arc<str>> = device_data.props_hash.as_deref().map(Arc::from);
         // JSON rather than a column per field: the record is a deadline plus
         // the build it was issued for, and splitting a version triple across
@@ -2581,7 +2589,10 @@ impl SqliteStore {
         let next_pre_key_id = device_data.next_pre_key_id as i32;
         let first_unupload_pre_key_id = device_data.first_unupload_pre_key_id as i32;
         let server_has_prekeys = device_data.server_has_prekeys;
-        let nct_salt: Option<Arc<[u8]>> = device_data.nct_salt.as_deref().map(Arc::from);
+        let nct_salt: Option<Arc<[u8]>> = device_data
+            .nct_salt
+            .as_ref()
+            .map(|salt| Arc::from(salt.as_slice()));
         let status_privacy: Option<Arc<[u8]>> = device_data.status_privacy.as_ref().map(|action| {
             Arc::from(wacore::store::device::status_privacy_serde::to_bytes(
                 action,
@@ -2681,8 +2692,8 @@ impl SqliteStore {
         let registration_id = new_device.registration_id as i32;
         let signed_pre_key_id = new_device.signed_pre_key_id as i32;
         let signed_pre_key_signature: Arc<[u8]> =
-            Arc::from(&new_device.signed_pre_key_signature[..]);
-        let adv_secret_key: Arc<[u8]> = Arc::from(&new_device.adv_secret_key[..]);
+            Arc::from(new_device.signed_pre_key_signature.as_bytes() as &[u8]);
+        let adv_secret_key: Arc<[u8]> = Arc::from(new_device.adv_secret_key.as_bytes() as &[u8]);
         let push_name: Arc<str> = Arc::from(new_device.push_name.as_str());
         let app_version_primary = new_device.app_version_primary as i32;
         let app_version_secondary = new_device.app_version_secondary as i32;
@@ -2923,7 +2934,7 @@ impl SqliteStore {
         let row = self
             .read_query(move |conn| {
                 crate::upsert_queries::LoadDevice { id: device_id }
-                    .get_result::<DeviceRow>(conn)
+                    .get_result::<crate::upsert_queries::DeviceRow>(conn)
                     .optional()
                     .map_err(database_error)
             })
@@ -2946,18 +2957,19 @@ impl SqliteStore {
             let identity_key = self.deserialize_keypair(&row.identity_key)?;
             let signed_pre_key = self.deserialize_keypair(&row.signed_pre_key)?;
 
-            let signed_pre_key_signature: [u8; 64] = row
-                .signed_pre_key_signature
-                .as_slice()
-                .try_into()
+            let signed_pre_key_signature =
+                wacore::types::byte_roles::SignedPreKeySignature::try_from(
+                    row.signed_pre_key_signature.as_slice(),
+                )
                 .map_err(|_| {
                     StoreError::Validation("Invalid signed_pre_key_signature length".to_string())
                 })?;
 
-            let adv_secret_key: [u8; 32] =
-                row.adv_secret_key.as_slice().try_into().map_err(|_| {
-                    StoreError::Validation("Invalid adv_secret_key length".to_string())
-                })?;
+            let adv_secret_key =
+                wacore::types::byte_roles::AdvSecretKey::try_from(row.adv_secret_key.as_slice())
+                    .map_err(|_| {
+                        StoreError::Validation("Invalid adv_secret_key length".to_string())
+                    })?;
 
             let account = row
                 .account
@@ -2989,12 +3001,12 @@ impl SqliteStore {
                 app_version_last_fetched_ms: row.app_version_last_fetched_ms,
                 device_props: wacore::store::device::default_device_props(),
                 client_profile: wacore::client_profile::ClientProfile::web(),
-                edge_routing_info: row.edge_routing_info,
+                edge_routing_info: row.edge_routing_info.map(wacore::types::byte_roles::EdgeRoutingInfo::from_vec),
                 props_hash: row.props_hash,
                 next_pre_key_id: row.next_pre_key_id as u32,
                 first_unupload_pre_key_id: row.first_unupload_pre_key_id as u32,
                 server_has_prekeys: row.server_has_prekeys,
-                nct_salt: row.nct_salt,
+                nct_salt: row.nct_salt.map(wacore::types::byte_roles::NctSalt::from_vec),
                 nct_salt_sync_seen: false,
                 status_privacy: row.status_privacy.as_deref().and_then(|bytes| {
                     match wacore::store::device::status_privacy_serde::from_bytes(bytes) {
@@ -3479,7 +3491,7 @@ impl SqliteStore {
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
         let version = state.version;
-        let complete = state.bootstrapped && !state.mac_mismatch_fatal;
+        let complete = state.bootstrap.is_complete() && !state.mac_trust.is_mismatch_fatal();
         let write = Arc::new(AppStateWrite {
             name: name.to_owned(),
             data: crate::wire::encode_hash_state(state),
@@ -3564,7 +3576,7 @@ impl SqliteStore {
         &self,
         name: &str,
         state: &HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[wacore::appstate::processor::AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
         directory: Option<DirectoryWrite>,
@@ -3663,7 +3675,8 @@ impl SqliteStore {
         name: &str,
         index_macs: &[[u8; 32]],
         device_id: i32,
-    ) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>
+    {
         if index_macs.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
@@ -3689,7 +3702,10 @@ impl SqliteStore {
                 for row in rows {
                     let (AppStateIndexMac(key), value) = row.map_err(database_error)?;
                     if let Some(key) = key {
-                        out.insert(key, value);
+                        out.insert(
+                            key,
+                            wacore::appstate::processor::AppStateValueMac::from_vec(value),
+                        );
                     }
                 }
             }
@@ -3702,7 +3718,7 @@ impl SqliteStore {
 fn upsert_prekey_batch<'a>(
     conn: &mut SqliteConnection,
     records: impl Iterator<Item = (u32, &'a [u8])>,
-    uploaded: bool,
+    uploaded: PreKeyUploadState,
     device_id: i32,
 ) -> QueryResult<()> {
     conn.transaction(|conn| {
@@ -3710,7 +3726,7 @@ fn upsert_prekey_batch<'a>(
             crate::upsert_queries::UpsertPrekey {
                 id: id as i32,
                 key,
-                uploaded,
+                uploaded: uploaded.is_uploaded(),
                 device_id,
             }
             .execute(conn)?;
@@ -3722,12 +3738,19 @@ fn upsert_prekey_batch<'a>(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for SqliteStore {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
-        self.put_identity_for_device(address, key, self.device_id)
+    async fn put_identity(
+        &self,
+        address: &str,
+        key: wacore::types::byte_roles::IdentityKeyBytes,
+    ) -> Result<()> {
+        self.put_identity_for_device(address, key.into_bytes(), self.device_id)
             .await
     }
 
-    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+    async fn put_identities_batch(
+        &self,
+        identities: &[(Arc<str>, wacore::types::byte_roles::IdentityKeyBytes)],
+    ) -> Result<()> {
         if identities.is_empty() {
             return Ok(());
         }
@@ -3743,7 +3766,7 @@ impl SignalStore for SqliteStore {
                     for (address, key) in batch.iter() {
                         crate::upsert_queries::UpsertIdentity {
                             address: address.as_ref(),
-                            key: &key[..],
+                            key: key.as_bytes(),
                             device_id,
                         }
                         .execute(conn)?;
@@ -3755,26 +3778,33 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
+    async fn load_identity(
+        &self,
+        address: &str,
+    ) -> Result<Option<wacore::types::byte_roles::IdentityKeyBytes>> {
         let blob = self
             .load_identity_for_device(address, self.device_id)
             .await?;
         match blob {
             None => Ok(None),
-            Some(v) => Ok(Some(v.try_into().map_err(|v: Vec<u8>| {
-                StoreError::Validation(format!(
-                    "identity key for '{}' has invalid length {} (expected 32)",
-                    address,
-                    v.len()
+            Some(v) => {
+                let len = v.len();
+                let bytes: [u8; 32] = v.try_into().map_err(|_| {
+                    StoreError::Validation(format!(
+                        "identity key for '{address}' has invalid length {len} (expected 32)"
+                    ))
+                })?;
+                Ok(Some(
+                    wacore::types::byte_roles::IdentityKeyBytes::from_bytes(bytes),
                 ))
-            })?)),
+            }
         }
     }
 
     async fn load_identities_batch(
         &self,
         addresses: &[Arc<str>],
-    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+    ) -> Result<Option<Vec<(Arc<str>, wacore::types::byte_roles::IdentityKeyBytes)>>> {
         if addresses.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -3794,14 +3824,16 @@ impl SignalStore for SqliteStore {
                 for row in rows {
                     let (address, key) =
                         row.map_err(|error| StoreError::Database(Box::new(error)))?;
-                    let key = key.try_into().map_err(|key: Vec<u8>| {
+                    let len = key.len();
+                    let bytes: [u8; 32] = key.try_into().map_err(|_| {
                         StoreError::Validation(format!(
-                            "identity key for '{}' has invalid length {} (expected 32)",
-                            address,
-                            key.len()
+                            "identity key for '{address}' has invalid length {len} (expected 32)"
                         ))
                     })?;
-                    out.push((address, key));
+                    out.push((
+                        address,
+                        wacore::types::byte_roles::IdentityKeyBytes::from_bytes(bytes),
+                    ));
                 }
             }
             Ok(Some(out))
@@ -4081,7 +4113,12 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: bool) -> Result<()> {
+    async fn store_prekey(
+        &self,
+        id: u32,
+        record: &[u8],
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         let device_id = self.device_id;
         // One copy, then refcount clones per attempt (see put_session_for_device).
         let record = Bytes::copy_from_slice(record);
@@ -4092,14 +4129,14 @@ impl SignalStore for SqliteStore {
                     .values((
                         prekeys::id.eq(id as i32),
                         prekeys::key.eq(record.as_ref()),
-                        prekeys::uploaded.eq(uploaded),
+                        prekeys::uploaded.eq(uploaded.is_uploaded()),
                         prekeys::device_id.eq(device_id),
                     ))
                     .on_conflict((prekeys::id, prekeys::device_id))
                     .do_update()
                     .set((
                         prekeys::key.eq(record.as_ref()),
-                        prekeys::uploaded.eq(uploaded),
+                        prekeys::uploaded.eq(uploaded.is_uploaded()),
                     ))
                     .execute(conn)
             })
@@ -4108,7 +4145,11 @@ impl SignalStore for SqliteStore {
         .map(|_| ())
     }
 
-    async fn store_prekeys_batch(&self, keys: &[(u32, Bytes)], uploaded: bool) -> Result<()> {
+    async fn store_prekeys_batch(
+        &self,
+        keys: &[(u32, Bytes)],
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -4127,7 +4168,11 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn store_packed_prekeys(&self, keys: PackedPreKeys, uploaded: bool) -> Result<()> {
+    async fn store_packed_prekeys(
+        &self,
+        keys: PackedPreKeys,
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         let device_id = self.device_id;
         let batch = Arc::new(keys);
         self.with_retry("store_prekeys_batch", || {
@@ -4423,7 +4468,7 @@ impl SignalStore for SqliteStore {
                             .values((
                                 kyber_prekeys::id.eq(key.id as i32),
                                 kyber_prekeys::record.eq(key.record.as_ref()),
-                                kyber_prekeys::last_resort.eq(key.last_resort),
+                                kyber_prekeys::last_resort.eq(key.kind.is_last_resort()),
                                 kyber_prekeys::uploaded.eq(false),
                                 kyber_prekeys::created_at.eq(key.created_at_ms),
                                 kyber_prekeys::device_id.eq(device_id),
@@ -4529,7 +4574,7 @@ impl SignalStore for SqliteStore {
 
     async fn load_latest_kyber_last_resort(
         &self,
-        uploaded: bool,
+        uploaded: PreKeyUploadState,
     ) -> Result<Option<KyberPreKeyRow>> {
         let device_id = self.device_id;
         self.read_query(move |conn| {
@@ -4543,7 +4588,7 @@ impl SignalStore for SqliteStore {
                 ))
                 .filter(kyber_prekeys::device_id.eq(device_id))
                 .filter(kyber_prekeys::last_resort)
-                .filter(kyber_prekeys::uploaded.eq(uploaded))
+                .filter(kyber_prekeys::uploaded.eq(uploaded.is_uploaded()))
                 .order((kyber_prekeys::created_at.desc(), kyber_prekeys::id.desc()))
                 .first::<(i32, Vec<u8>, bool, bool, i64)>(conn)
                 .optional()
@@ -4706,8 +4751,8 @@ fn kyber_row(
     KyberPreKeyRow {
         id: id as u32,
         record: Bytes::from(record),
-        last_resort,
-        uploaded,
+        kind: KyberKeyKind::from_last_resort(last_resort),
+        upload_state: PreKeyUploadState::from_uploaded(uploaded),
         created_at_ms,
     }
 }
@@ -4757,13 +4802,20 @@ impl AppSyncStore for SqliteStore {
         .await
     }
 
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
-        self.get_app_state_sync_key_for_device(key_id, self.device_id)
+    async fn get_sync_key(
+        &self,
+        key_id: &wacore::types::byte_roles::AppStateKeyId,
+    ) -> Result<Option<AppStateSyncKey>> {
+        self.get_app_state_sync_key_for_device(key_id.as_slice(), self.device_id)
             .await
     }
 
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
-        self.set_app_state_sync_key_for_device(key_id, key, self.device_id)
+    async fn set_sync_key(
+        &self,
+        key_id: &wacore::types::byte_roles::AppStateKeyId,
+        key: AppStateSyncKey,
+    ) -> Result<()> {
+        self.set_app_state_sync_key_for_device(key_id.as_slice(), key, self.device_id)
             .await
     }
 
@@ -4792,21 +4844,32 @@ impl AppSyncStore for SqliteStore {
             .await
     }
 
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.get_app_state_mutation_mac_for_device(name, index_mac, self.device_id)
-            .await
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &wacore::appstate::processor::AppStateIndexMac,
+    ) -> Result<Option<wacore::appstate::processor::AppStateValueMac>> {
+        Ok(self
+            .get_app_state_mutation_mac_for_device(name, index_mac.as_slice(), self.device_id)
+            .await?
+            .map(wacore::appstate::processor::AppStateValueMac::from_vec))
     }
 
     async fn get_mutation_macs(
         &self,
         name: &str,
         index_macs: &[[u8; 32]],
-    ) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>
+    {
         self.get_app_state_mutation_macs_batch_for_device(name, index_macs, self.device_id)
             .await
     }
 
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
+    async fn delete_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[wacore::appstate::processor::AppStateIndexMac],
+    ) -> Result<()> {
         if index_macs.is_empty() {
             return Ok(());
         }
@@ -4818,7 +4881,7 @@ impl AppSyncStore for SqliteStore {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[wacore::appstate::processor::AppStateIndexMac],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
         self.commit_app_state_patch_with_labels_for_device(
@@ -4851,16 +4914,20 @@ impl AppSyncStore for SqliteStore {
         .await
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        self.get_latest_app_state_sync_key_id_for_device(self.device_id)
-            .await
+    async fn get_latest_sync_key_id(
+        &self,
+    ) -> Result<Option<wacore::types::byte_roles::AppStateKeyId>> {
+        Ok(self
+            .get_latest_app_state_sync_key_id_for_device(self.device_id)
+            .await?
+            .map(wacore::types::byte_roles::AppStateKeyId::from_vec))
     }
 
     async fn commit_patch_with_labels(
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[wacore::appstate::processor::AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
@@ -5350,72 +5417,30 @@ impl ProtocolStore for SqliteStore {
     }
 
     async fn get_lid_mapping(&self, lid: &str) -> Result<Option<LidPnMappingEntry>> {
-        // On the write queue: the alternate-namespace secret lookup resolves the
-        // peer through here with no cache in front, and a miss there is terminal
-        // for the addon. Waiting out a concurrent mapping write costs less.
-        let pool = self.pool.clone();
-        let device_id = self.device_id;
-        let lid = lid.to_string();
-        self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
-            let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
-                .select((
-                    lid_pn_mapping::lid,
-                    lid_pn_mapping::phone_number,
-                    lid_pn_mapping::created_at,
-                    lid_pn_mapping::learning_source,
-                    lid_pn_mapping::updated_at,
-                ))
-                .filter(lid_pn_mapping::lid.eq(&lid))
-                .filter(lid_pn_mapping::device_id.eq(device_id))
-                .first(&mut *conn)
-                .optional()
-                .map_err(database_error)?;
-            Ok(row.map(
-                |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
-                    lid,
-                    phone_number,
-                    created_at,
-                    updated_at,
-                    learning_source,
-                },
-            ))
-        })
-        .await
+        self.get_single_lid_pn_mapping(lid, LidPnLookupDirection::Lid)
+            .await
     }
 
     async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>> {
-        // On the write queue for the same reason as get_lid_mapping.
-        let pool = self.pool.clone();
+        self.get_single_lid_pn_mapping(phone, LidPnLookupDirection::Phone)
+            .await
+    }
+
+    async fn get_lid_pn_mapping_snapshot(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> Result<LidPnMappingSnapshot> {
         let device_id = self.device_id;
-        let phone = phone.to_string();
-        self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
-            let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
-                .select((
-                    lid_pn_mapping::lid,
-                    lid_pn_mapping::phone_number,
-                    lid_pn_mapping::created_at,
-                    lid_pn_mapping::learning_source,
-                    lid_pn_mapping::updated_at,
-                ))
-                .filter(lid_pn_mapping::phone_number.eq(&phone))
-                .filter(lid_pn_mapping::device_id.eq(device_id))
-                .order(lid_pn_mapping::updated_at.desc())
-                .first(&mut *conn)
-                .optional()
-                .map_err(database_error)?;
-            Ok(row.map(
-                |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
-                    lid,
-                    phone_number,
-                    created_at,
-                    updated_at,
-                    learning_source,
-                },
-            ))
-        })
-        .await
+        let phone = phone.to_owned();
+        let lid = lid.to_owned();
+        let read = move |conn: &mut SqliteConnection| {
+            Ok(LidPnMappingSnapshot {
+                by_phone: read_lid_pn_mapping(conn, device_id, LidPnMappingLookup::Phone(&phone))?,
+                by_lid: read_lid_pn_mapping(conn, device_id, LidPnMappingLookup::Lid(&lid))?,
+            })
+        };
+        self.read_erased(Box::new(read), ReadScope::Snapshot).await
     }
 
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
@@ -5779,7 +5804,11 @@ impl ProtocolStore for SqliteStore {
         .await
     }
 
-    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &wacore::types::byte_roles::GroupRetirementToken,
+    ) -> Result<()> {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
         let token = *token;
@@ -5795,7 +5824,7 @@ impl ProtocolStore for SqliteStore {
             .into_boxed::<diesel::sqlite::Sqlite>()
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .bind::<diesel::sql_types::Text, _>(&group_jid)
-            .bind::<diesel::sql_types::Binary, _>(&token[..])
+            .bind::<diesel::sql_types::Binary, _>(token.as_bytes() as &[u8])
             .execute(conn)
             .map_err(database_error)?;
             Ok(())
@@ -5803,7 +5832,10 @@ impl ProtocolStore for SqliteStore {
         .await
     }
 
-    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        group_jid: &str,
+    ) -> Result<Option<wacore::types::byte_roles::GroupRetirementToken>> {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
         self.read_query(move |conn| {
@@ -5825,9 +5857,10 @@ impl ProtocolStore for SqliteStore {
             .optional()
             .map_err(database_error)?;
             row.map(|row| {
-                row.token
-                    .try_into()
-                    .map_err(|_| StoreError::Validation("malformed group retirement intent token".into()))
+                wacore::types::byte_roles::GroupRetirementToken::try_from(row.token.as_slice())
+                    .map_err(|_| {
+                        StoreError::Validation("malformed group retirement intent token".into())
+                    })
             })
             .transpose()
         })
@@ -5837,7 +5870,7 @@ impl ProtocolStore for SqliteStore {
     async fn clear_group_retirement_intent(
         &self,
         group_jid: &str,
-        token: &[u8; 16],
+        token: &wacore::types::byte_roles::GroupRetirementToken,
     ) -> Result<bool> {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
@@ -5852,7 +5885,7 @@ impl ProtocolStore for SqliteStore {
             .into_boxed::<diesel::sqlite::Sqlite>()
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .bind::<diesel::sql_types::Text, _>(&group_jid)
-            .bind::<diesel::sql_types::Binary, _>(&token[..])
+            .bind::<diesel::sql_types::Binary, _>(token.as_bytes() as &[u8])
             .execute(conn)
             .map_err(database_error)?;
             Ok(deleted > 0)
@@ -5885,7 +5918,7 @@ impl ProtocolStore for SqliteStore {
                 .map_err(database_error)?;
             Ok(
                 row.map(|(token, token_timestamp, sender_timestamp)| TcTokenEntry {
-                    token,
+                    token: wacore::types::byte_roles::TcToken::from_vec(token),
                     token_timestamp,
                     sender_timestamp,
                 }),
@@ -5926,7 +5959,7 @@ impl ProtocolStore for SqliteStore {
                     found.insert(
                         jid,
                         TcTokenEntry {
-                            token,
+                            token: wacore::types::byte_roles::TcToken::from_vec(token),
                             token_timestamp,
                             sender_timestamp,
                         },
@@ -5947,7 +5980,7 @@ impl ProtocolStore for SqliteStore {
             diesel::insert_into(tc_tokens::table)
                 .values((
                     tc_tokens::jid.eq(&jid),
-                    tc_tokens::token.eq(&entry.token),
+                    tc_tokens::token.eq(entry.token.as_slice()),
                     tc_tokens::token_timestamp.eq(entry.token_timestamp),
                     tc_tokens::sender_timestamp.eq(entry.sender_timestamp),
                     tc_tokens::device_id.eq(device_id),
@@ -5956,7 +5989,7 @@ impl ProtocolStore for SqliteStore {
                 .on_conflict((tc_tokens::jid, tc_tokens::device_id))
                 .do_update()
                 .set((
-                    tc_tokens::token.eq(&entry.token),
+                    tc_tokens::token.eq(entry.token.as_slice()),
                     tc_tokens::token_timestamp.eq(entry.token_timestamp),
                     tc_tokens::sender_timestamp.eq(entry.sender_timestamp),
                     tc_tokens::updated_at.eq(now),
@@ -6033,11 +6066,11 @@ impl ProtocolStore for SqliteStore {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &wacore::types::byte_roles::TcToken,
         token_timestamp: i64,
     ) -> Result<()> {
         let device_id = self.device_id;
-        let input = Arc::new((jid.to_owned(), token.to_vec()));
+        let input = Arc::new((jid.to_owned(), token.as_slice().to_vec()));
         let updated_at = self.wall_time_secs();
         self.with_retry("store_received_tc_token", || {
             let input = Arc::clone(&input);
@@ -7277,6 +7310,7 @@ mod retry_tests {
 mod tests {
     use super::*;
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+    use wacore::types::byte_roles::IdentityKeyBytes;
 
     const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
@@ -7293,6 +7327,49 @@ mod tests {
         SqliteStore::open(&db_name)
             .await
             .expect("Failed to create test store")
+    }
+
+    #[tokio::test]
+    async fn device_projection_rebinds_without_swapping_same_type_columns() {
+        use diesel::connection::{InstrumentationEvent, SimpleConnection};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let first = create_test_store().await;
+        let second = first.share_for_device(42);
+        first.create().await.unwrap();
+        second.create().await.unwrap();
+        let cached = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = first.pool.get().unwrap();
+            conn.batch_execute(
+                "UPDATE device SET app_version_primary = 11, app_version_secondary = 22,
+                 app_version_tertiary = 3000000000, app_version_last_fetched_ms = 4000000000,
+                 next_pre_key_id = 51, first_unupload_pre_key_id = 32, login_counter = 9,
+                 server_has_prekeys = 1, lid_migrated = 0, read_receipts_disabled = 1
+                 WHERE id = 42",
+            )
+            .unwrap();
+            let observed = cached.clone();
+            conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+                if let InstrumentationEvent::CacheQuery { .. } = event {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        for _ in 0..2 {
+            assert_eq!(first.load().await.unwrap().unwrap().login_counter, 0);
+            assert!(first.share_for_device(43).load().await.unwrap().is_none());
+            let row = second.load().await.unwrap().unwrap();
+            assert_eq!(row.app_version_primary, 11);
+            assert_eq!(row.app_version_secondary, 22);
+            assert_eq!(row.app_version_tertiary, 3_000_000_000);
+            assert_eq!(row.app_version_last_fetched_ms, 4_000_000_000);
+            assert_eq!(row.next_pre_key_id, 51);
+            assert_eq!(row.first_unupload_pre_key_id, 32);
+            assert_eq!(row.login_counter, 9);
+            assert!(row.server_has_prekeys && !row.lid_migrated && row.read_receipts_disabled);
+        }
+        assert_eq!(cached.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -7316,7 +7393,7 @@ mod tests {
                     "regular",
                     HashState {
                         version,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                     AppStateCommit::Version,
@@ -7410,7 +7487,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 AppStateCommit::Version,
@@ -7436,7 +7513,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 2,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 AppStateCommit::Version,
@@ -7468,12 +7545,12 @@ mod tests {
         );
     }
 
-    fn test_kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+    fn test_kyber_row(id: u32, kind: KyberKeyKind, created_at_ms: i64) -> KyberPreKeyRow {
         KyberPreKeyRow {
             id,
             record: Bytes::from(vec![id as u8; 4]),
-            last_resort,
-            uploaded: true,
+            kind,
+            upload_state: PreKeyUploadState::Uploaded,
             created_at_ms,
         }
     }
@@ -7489,7 +7566,10 @@ mod tests {
         let anchor = ProtocolAddress::new("100000000000007@lid", 1.into());
         let old = [7u8; 32];
         let new = [8u8; 32];
-        store.put_identity(anchor.as_str(), old).await.unwrap();
+        store
+            .put_identity(anchor.as_str(), IdentityKeyBytes::from_bytes(old))
+            .await
+            .unwrap();
         {
             let mut conn = store.pool.get().unwrap();
             diesel::sql_query(
@@ -7538,7 +7618,7 @@ mod tests {
         );
         assert_eq!(
             store.load_identity(anchor.as_str()).await.unwrap(),
-            Some(new)
+            Some(IdentityKeyBytes::from_bytes(new))
         );
     }
 
@@ -7546,7 +7626,7 @@ mod tests {
     async fn kyber_retirement_and_session_roll_back_together() {
         let store = create_test_store().await;
         store
-            .store_kyber_prekeys(&[test_kyber_row(7, false, 0)])
+            .store_kyber_prekeys(&[test_kyber_row(7, KyberKeyKind::OneTime, 0)])
             .await
             .unwrap();
         {
@@ -7617,35 +7697,58 @@ mod tests {
         let (_, sibling) = base.create_sibling_device_impl().await.unwrap();
         assert!(store.supports_kyber_prekeys());
         store
-            .store_kyber_prekeys(&[test_kyber_row(1, false, 10), test_kyber_row(2, false, 10)])
+            .store_kyber_prekeys(&[
+                test_kyber_row(1, KyberKeyKind::OneTime, 10),
+                test_kyber_row(2, KyberKeyKind::OneTime, 10),
+            ])
             .await
             .unwrap();
         let first = store.load_kyber_prekey(1).await.unwrap().unwrap();
-        assert!(!first.uploaded, "a fresh row waits for the server");
+        assert_eq!(
+            first.upload_state,
+            PreKeyUploadState::Pending,
+            "a fresh row waits for the server"
+        );
         assert_eq!(first.record.as_ref(), [1; 4]);
         assert!(sibling.load_kyber_prekey(1).await.unwrap().is_none());
 
         // The same record again is a no-op; a different record under a live
         // id rolls back the whole batch.
         store
-            .store_kyber_prekeys(&[test_kyber_row(1, false, 10)])
+            .store_kyber_prekeys(&[test_kyber_row(1, KyberKeyKind::OneTime, 10)])
             .await
             .unwrap();
         let conflict = KyberPreKeyRow {
             record: Bytes::from_static(b"other"),
-            ..test_kyber_row(2, false, 10)
+            ..test_kyber_row(2, KyberKeyKind::OneTime, 10)
         };
         assert!(
             store
-                .store_kyber_prekeys(&[test_kyber_row(3, false, 10), conflict])
+                .store_kyber_prekeys(&[test_kyber_row(3, KyberKeyKind::OneTime, 10), conflict])
                 .await
                 .is_err()
         );
         assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
 
         store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
-        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
-        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        assert_eq!(
+            store
+                .load_kyber_prekey(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Uploaded
+        );
+        assert_eq!(
+            store
+                .load_kyber_prekey(2)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Pending
+        );
         store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
         assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
         // Marking a removed key must not bring it back.
@@ -7658,17 +7761,17 @@ mod tests {
         let store = create_test_store().await;
         assert!(
             store
-                .load_latest_kyber_last_resort(true)
+                .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
                 .await
                 .unwrap()
                 .is_none()
         );
         store
             .store_kyber_prekeys(&[
-                test_kyber_row(900, true, 10),
-                test_kyber_row(5, true, 20),
-                test_kyber_row(7, true, 30),
-                test_kyber_row(8, false, 40),
+                test_kyber_row(900, KyberKeyKind::LastResort, 10),
+                test_kyber_row(5, KyberKeyKind::LastResort, 20),
+                test_kyber_row(7, KyberKeyKind::LastResort, 30),
+                test_kyber_row(8, KyberKeyKind::OneTime, 40),
             ])
             .await
             .unwrap();
@@ -7677,13 +7780,13 @@ mod tests {
             .await
             .unwrap();
         let latest = store
-            .load_latest_kyber_last_resort(true)
+            .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, 5);
         let pending = store
-            .load_latest_kyber_last_resort(false)
+            .load_latest_kyber_last_resort(PreKeyUploadState::Pending)
             .await
             .unwrap()
             .unwrap();
@@ -7807,7 +7910,7 @@ mod tests {
             .await
             .unwrap();
         sibling
-            .put_identity("12025550181:8@lid.0", [2; 32])
+            .put_identity("12025550181:8@lid.0", IdentityKeyBytes::from_bytes([2; 32]))
             .await
             .unwrap();
         sibling
@@ -9365,7 +9468,9 @@ mod tests {
                 chat: Arc::from("19045550180@s.whatsapp.net"),
                 sender: Arc::from("19045550180@s.whatsapp.net"),
                 msg_id: Arc::from("OLD_ROW"),
-                secret: [0x42; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x42; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             }])
@@ -9522,18 +9627,18 @@ mod tests {
             .store(1);
 
         let mac = AppStateMutationMAC {
-            index_mac: vec![1u8; 32],
-            value_mac: vec![2u8; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1u8; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![2u8; 32]),
         };
         store
             .put_app_state_mutation_macs_for_device("c", 1, std::slice::from_ref(&mac), 1)
             .await
             .unwrap();
         let got = store
-            .get_app_state_mutation_mac_for_device("c", &mac.index_mac, 1)
+            .get_app_state_mutation_mac_for_device("c", mac.index_mac.as_slice(), 1)
             .await
             .unwrap();
-        assert_eq!(got, Some(mac.value_mac));
+        assert_eq!(got.as_deref(), Some(mac.value_mac.as_slice()));
 
         // The custom PRAGMAs actually reached SQLite, so the config wiring can't silently
         // regress.
@@ -9666,8 +9771,8 @@ mod tests {
 
         // The store still works normally after the hook.
         let mac = AppStateMutationMAC {
-            index_mac: vec![3u8; 32],
-            value_mac: vec![4u8; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![3u8; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![4u8; 32]),
         };
         store
             .put_app_state_mutation_macs_for_device("ci", 1, std::slice::from_ref(&mac), 1)
@@ -9675,10 +9780,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .get_app_state_mutation_mac_for_device("ci", &mac.index_mac, 1)
+                .get_app_state_mutation_mac_for_device("ci", mac.index_mac.as_slice(), 1)
                 .await
-                .unwrap(),
-            Some(mac.value_mac)
+                .unwrap()
+                .as_deref(),
+            Some(mac.value_mac.as_slice())
         );
     }
 
@@ -9725,8 +9831,8 @@ mod tests {
                 let mut index_mac = vec![0u8; 32];
                 index_mac[0] = i;
                 AppStateMutationMAC {
-                    index_mac,
-                    value_mac: vec![i; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(index_mac),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![i; 32]),
                 }
             })
             .collect();
@@ -9753,10 +9859,13 @@ mod tests {
             let key: [u8; 32] = m.index_mac.as_slice().try_into().unwrap();
             // parity with the per-item path it replaces
             let per_item = store
-                .get_app_state_mutation_mac_for_device(name, &m.index_mac, device_id)
+                .get_app_state_mutation_mac_for_device(name, m.index_mac.as_slice(), device_id)
                 .await
                 .unwrap();
-            assert_eq!(per_item.as_ref(), batch.get(&key));
+            assert_eq!(
+                per_item.as_deref(),
+                batch.get(&key).map(|mac| mac.as_slice())
+            );
             assert_eq!(batch.get(&key), Some(&m.value_mac));
         }
 
@@ -9772,8 +9881,8 @@ mod tests {
     async fn clear_mutation_macs_wipes_only_named_collection() {
         let store = create_test_store().await;
         let mac = |i: u8| AppStateMutationMAC {
-            index_mac: vec![i; 32],
-            value_mac: vec![i; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![i; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![i; 32]),
         };
         store
             .put_mutation_macs("regular", 1, &[mac(1)])
@@ -9788,14 +9897,20 @@ mod tests {
 
         assert!(
             store
-                .get_mutation_mac("regular", &[1; 32])
+                .get_mutation_mac(
+                    "regular",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+                )
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             store
-                .get_mutation_mac("critical", &[2; 32])
+                .get_mutation_mac(
+                    "critical",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+                )
                 .await
                 .unwrap()
                 .is_some()
@@ -9823,11 +9938,11 @@ mod tests {
             );
         }
 
-        let identities: Vec<(Arc<str>, [u8; 32])> = (0..5u8)
+        let identities: Vec<(Arc<str>, IdentityKeyBytes)> = (0..5u8)
             .map(|i| {
                 (
                     Arc::from(format!("user{i}@s.whatsapp.net").as_str()),
-                    [i; 32],
+                    IdentityKeyBytes::from_bytes([i; 32]),
                 )
             })
             .collect();
@@ -9893,16 +10008,25 @@ mod tests {
         let hits: Arc<str> = Arc::from("15550001000.1");
         let missing: Arc<str> = Arc::from("15550001001.1");
         let invalid: Arc<str> = Arc::from("15550001002.1");
-        store.put_identity(&hits, [1; 32]).await.unwrap();
-        sibling.put_identity(&hits, [2; 32]).await.unwrap();
-        sibling.put_identity(&missing, [3; 32]).await.unwrap();
+        store
+            .put_identity(&hits, IdentityKeyBytes::from_bytes([1; 32]))
+            .await
+            .unwrap();
+        sibling
+            .put_identity(&hits, IdentityKeyBytes::from_bytes([2; 32]))
+            .await
+            .unwrap();
+        sibling
+            .put_identity(&missing, IdentityKeyBytes::from_bytes([3; 32]))
+            .await
+            .unwrap();
         assert_eq!(
             store
                 .load_identities_batch(&[missing, hits.clone()])
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![(hits.clone(), [1; 32])],
+            vec![(hits.clone(), IdentityKeyBytes::from_bytes([1; 32]))],
         );
         let key = invalid.clone();
         let device_id = store.device_id;
@@ -10649,7 +10773,7 @@ mod tests {
         let store = create_test_store().await;
 
         let entry = TcTokenEntry {
-            token: vec![1, 2, 3, 4, 5],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3, 4, 5]),
             token_timestamp: 1707000000,
             sender_timestamp: Some(1707000100),
         };
@@ -10665,7 +10789,7 @@ mod tests {
             .expect("get failed")
             .expect("should exist");
 
-        assert_eq!(loaded.token, vec![1, 2, 3, 4, 5]);
+        assert_eq!(loaded.token.as_slice(), [1, 2, 3, 4, 5]);
         assert_eq!(loaded.token_timestamp, 1707000000);
         assert_eq!(loaded.sender_timestamp, Some(1707000100));
     }
@@ -10681,7 +10805,7 @@ mod tests {
                 .put_tc_token(
                     jid,
                     &TcTokenEntry {
-                        token: vec![byte],
+                        token: wacore::types::byte_roles::TcToken::from_vec(vec![byte]),
                         token_timestamp: 1000 + i64::from(byte),
                         sender_timestamp: None,
                     },
@@ -10703,7 +10827,12 @@ mod tests {
             got.iter()
                 .map(|entry| entry.as_ref().map(|entry| entry.token.clone()))
                 .collect::<Vec<_>>(),
-            vec![Some(vec![3]), None, Some(vec![1]), Some(vec![3])],
+            vec![
+                Some(wacore::types::byte_roles::TcToken::from_vec(vec![3])),
+                None,
+                Some(wacore::types::byte_roles::TcToken::from_vec(vec![1])),
+                Some(wacore::types::byte_roles::TcToken::from_vec(vec![3])),
+            ],
         );
         assert!(
             store
@@ -10719,21 +10848,21 @@ mod tests {
         let store = create_test_store().await;
 
         let entry1 = TcTokenEntry {
-            token: vec![1, 2, 3],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
         store.put_tc_token("user@lid", &entry1).await.unwrap();
 
         let entry2 = TcTokenEntry {
-            token: vec![4, 5, 6],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![4, 5, 6]),
             token_timestamp: 2000,
             sender_timestamp: Some(1500),
         };
         store.put_tc_token("user@lid", &entry2).await.unwrap();
 
         let loaded = store.get_tc_token("user@lid").await.unwrap().unwrap();
-        assert_eq!(loaded.token, vec![4, 5, 6]);
+        assert_eq!(loaded.token.as_slice(), [4, 5, 6]);
         assert_eq!(loaded.token_timestamp, 2000);
         assert_eq!(loaded.sender_timestamp, Some(1500));
     }
@@ -10743,7 +10872,7 @@ mod tests {
         let store = create_test_store().await;
 
         let entry = TcTokenEntry {
-            token: vec![1, 2, 3],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
@@ -10765,11 +10894,15 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_received_tc_token("user@lid", &[7, 8, 9], 4000)
+            .store_received_tc_token(
+                "user@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![7, 8, 9]),
+                4000,
+            )
             .await
             .unwrap();
         let a = store.get_tc_token("user@lid").await.unwrap().unwrap();
-        assert_eq!(a.token, vec![7, 8, 9]);
+        assert_eq!(a.token.as_slice(), [7, 8, 9]);
         assert_eq!(a.token_timestamp, 4000);
         assert_eq!(a.sender_timestamp, Some(5000));
 
@@ -10779,7 +10912,11 @@ mod tests {
             .await
             .unwrap();
         let b = store.get_tc_token("user@lid").await.unwrap().unwrap();
-        assert_eq!(b.token, vec![7, 8, 9], "touch must keep the real token");
+        assert_eq!(
+            b.token.as_slice(),
+            [7, 8, 9],
+            "touch must keep the real token"
+        );
         assert_eq!(b.sender_timestamp, Some(6000));
 
         // An older touch must not regress the sender bucket.
@@ -10797,27 +10934,43 @@ mod tests {
 
         // First real token at t=5000.
         store
-            .store_received_tc_token("c@lid", &[1, 1, 1], 5000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![1, 1, 1]),
+                5000,
+            )
             .await
             .unwrap();
 
         // A stale write (older timestamp) must not clobber the fresher token —
         // this is the atomic newer-wins that replaces the tc_token_lock.
         store
-            .store_received_tc_token("c@lid", &[2, 2, 2], 3000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![2, 2, 2]),
+                3000,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![1, 1, 1], "older write must not overwrite");
+        assert_eq!(
+            e.token.as_slice(),
+            [1, 1, 1],
+            "older write must not overwrite"
+        );
         assert_eq!(e.token_timestamp, 5000);
 
         // A newer write wins.
         store
-            .store_received_tc_token("c@lid", &[3, 3, 3], 7000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![3, 3, 3]),
+                7000,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![3, 3, 3]);
+        assert_eq!(e.token.as_slice(), [3, 3, 3]);
         assert_eq!(e.token_timestamp, 7000);
 
         store
@@ -10825,15 +10978,23 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_received_tc_token("c@lid", &[0, 5], 7000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![0, 5]),
+                7000,
+            )
             .await
             .unwrap();
         store
-            .store_received_tc_token("c@lid", &[6], 6999)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![6]),
+                6999,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![0, 5]);
+        assert_eq!(e.token.as_slice(), [0, 5]);
         assert_eq!(e.token_timestamp, 7000);
         assert_eq!(e.sender_timestamp, Some(8000));
 
@@ -10844,11 +11005,19 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_received_tc_token("p@lid", &[4, 4, 4], 6000)
+            .store_received_tc_token(
+                "p@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![4, 4, 4]),
+                6000,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("p@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![4, 4, 4], "placeholder must accept real token");
+        assert_eq!(
+            e.token.as_slice(),
+            [4, 4, 4],
+            "placeholder must accept real token"
+        );
         assert_eq!(e.token_timestamp, 6000);
         assert_eq!(e.sender_timestamp, Some(9000), "sender bucket preserved");
     }
@@ -10873,7 +11042,7 @@ mod tests {
             .put_tc_token(
                 "expired_live_sender@lid",
                 &TcTokenEntry {
-                    token: vec![1],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
                     token_timestamp: 1,
                     sender_timestamp: Some(2500),
                 },
@@ -10885,7 +11054,7 @@ mod tests {
             .put_tc_token(
                 "orphan_expired@lid",
                 &TcTokenEntry {
-                    token: vec![2],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![2]),
                     token_timestamp: 1,
                     sender_timestamp: None,
                 },
@@ -10918,7 +11087,7 @@ mod tests {
         let store = create_test_store().await;
 
         let entry = TcTokenEntry {
-            token: vec![1],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
@@ -10936,12 +11105,12 @@ mod tests {
         let store = create_test_store().await;
 
         let old = TcTokenEntry {
-            token: vec![1],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
         let recent = TcTokenEntry {
-            token: vec![2],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![2]),
             token_timestamp: 5000,
             sender_timestamp: None,
         };
@@ -11023,11 +11192,11 @@ mod tests {
     async fn mark_prekeys_uploaded_never_resurrects_deleted_rows() {
         let store = create_test_store().await;
         store
-            .store_prekey(1, b"record-1", false)
+            .store_prekey(1, b"record-1", PreKeyUploadState::Pending)
             .await
             .expect("store");
         store
-            .store_prekey(2, b"record-2", false)
+            .store_prekey(2, b"record-2", PreKeyUploadState::Pending)
             .await
             .expect("store");
         store.remove_prekey(1).await.expect("consume");
@@ -11055,7 +11224,7 @@ mod tests {
             .map(|id| (id, Bytes::from(vec![id as u8; 16])))
             .collect();
         store
-            .store_prekeys_batch(&batch, false)
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
             .await
             .expect("store batch");
 
@@ -11092,7 +11261,7 @@ mod tests {
             .map(|id| (id, Bytes::from(vec![0xAA; 16])))
             .collect();
         store
-            .store_prekeys_batch(&updated, true)
+            .store_prekeys_batch(&updated, PreKeyUploadState::Uploaded)
             .await
             .expect("upsert batch");
         for id in 1..=4u32 {
@@ -11131,7 +11300,7 @@ mod tests {
         assert!(remaining.is_empty(), "batched remove must delete every key");
 
         store
-            .store_prekeys_batch(&[], false)
+            .store_prekeys_batch(&[], PreKeyUploadState::Pending)
             .await
             .expect("empty ok");
         store.remove_prekeys_batch(&[]).await.expect("empty ok");
@@ -11141,7 +11310,10 @@ mod tests {
     async fn packed_prekeys_persist_each_record_at_its_id() {
         let store = create_test_store().await;
         let batch = PackedPreKeys::new(8, Bytes::from_static(b"abCDEf"), vec![2, 5, 6]).unwrap();
-        store.store_packed_prekeys(batch, false).await.unwrap();
+        store
+            .store_packed_prekeys(batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         assert_eq!(
             store.load_prekey(8).await.unwrap().as_deref(),
             Some(&b"ab"[..])
@@ -11285,10 +11457,10 @@ mod tests {
             let mut source = CoreDevice::new();
             if with_mobile && id == 142 {
                 let binding = MobileSessionBinding::new(
-                    [1; 32],
+                    wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
                     source.mobile_identity_hash(),
                     StoredMobilePlatform::Android,
-                    vec![3],
+                    wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![3]),
                     None,
                 )
                 .unwrap();
@@ -11420,10 +11592,10 @@ mod tests {
         for (id, pn) in [(131, "15550000001"), (132, "15550000002")] {
             let mut source = CoreDevice::new();
             let binding = MobileSessionBinding::new(
-                [id as u8; 32],
+                wacore::types::byte_roles::EnvironmentHash::from_bytes([id as u8; 32]),
                 source.mobile_identity_hash(),
                 StoredMobilePlatform::Android,
-                vec![id as u8],
+                wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![id as u8]),
                 None,
             )
             .unwrap();
@@ -11471,10 +11643,10 @@ mod tests {
         let store = database.store(121);
         let mut device = CoreDevice::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
             None,
         )
         .unwrap();
@@ -11547,12 +11719,12 @@ mod tests {
             .unwrap();
         let chain = CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xAB; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAB; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0xCD; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCD; 32]),
                 not_before: 1_700_000_500,
                 not_after: 1_899_999_500,
             },
@@ -11563,10 +11735,10 @@ mod tests {
             ..CoreDevice::new()
         };
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
             None,
         )
         .unwrap();
@@ -11616,11 +11788,11 @@ mod tests {
         let store = database.store(117);
         let mut device = CoreDevice::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
-            Some(vec![3]),
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
+            Some(wacore::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![3])),
         )
         .unwrap();
         apply_command_to_device(
@@ -11666,14 +11838,16 @@ mod tests {
         let store = database.store(117);
         let mut device = CoreDevice::new();
         let mut binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
-            Some(vec![3]),
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
+            Some(wacore::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![3])),
         )
         .unwrap();
-        binding.primary_state = Some(vec![4, 5]);
+        binding.primary_state = Some(wacore::types::byte_roles::MobilePrimaryState::from_vec(
+            vec![4, 5],
+        ));
         apply_command_to_device(
             &mut device,
             DeviceCommand::SetMobileSessionBinding(binding.clone()),
@@ -11755,31 +11929,31 @@ mod tests {
         assert_ne!(allocated.device_id(), sibling.device_id());
         assert!(sibling.device_id() > allocated.device_id());
         allocated
-            .put_identity("import-marker", [7; 32])
+            .put_identity("import-marker", [7; 32].into())
             .await
             .unwrap();
         assert_eq!(allocated.load().await.unwrap().unwrap().pn, device.pn);
         assert_eq!(sibling.load().await.unwrap().unwrap().pn, device.pn);
         assert_eq!(
             allocated.load_identity("import-marker").await.unwrap(),
-            Some([7; 32])
+            Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
         let future_id = sibling.device_id() + 1;
         let orphan = database.store(future_id);
         orphan
-            .put_identity("preexisting-orphan", [8; 32])
+            .put_identity("preexisting-orphan", [8; 32].into())
             .await
             .unwrap();
         assert!(database.import_mobile_device(&device).await.is_err());
         assert!(!database.device_exists(future_id).await.unwrap());
         assert_eq!(
             orphan.load_identity("preexisting-orphan").await.unwrap(),
-            Some([8; 32])
+            Some(IdentityKeyBytes::from_bytes([8; 32]))
         );
         assert_eq!(database.list_devices().await.unwrap().len(), before + 2);
         assert_eq!(
             allocated.load_identity("import-marker").await.unwrap(),
-            Some([7; 32])
+            Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
     }
 
@@ -11889,12 +12063,12 @@ mod tests {
         let device_id = 7;
         let chain = CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xAB; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAB; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0xCD; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCD; 32]),
                 not_before: 1_700_000_500,
                 not_after: 1_899_999_500,
             },
@@ -12092,8 +12266,10 @@ mod tests {
             .set_app_state_sync_key_for_device(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: vec![7u8; 32],
-                    fingerprint: vec![1, 2, 3],
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7u8; 32]),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![
+                        1, 2, 3,
+                    ]),
                     timestamp: 99,
                 },
                 device_id,
@@ -12105,7 +12281,7 @@ mod tests {
             .await
             .expect("get key")
             .expect("re-shared key must persist over the legacy row");
-        assert_eq!(healed_key.key_data, vec![7u8; 32]);
+        assert_eq!(healed_key.key_data.as_slice(), [7u8; 32]);
         assert_eq!(healed_key.timestamp, 99);
 
         store
@@ -12176,8 +12352,10 @@ mod tests {
             .set_app_state_sync_key_for_device(
                 &good_id,
                 AppStateSyncKey {
-                    key_data: vec![7u8; 32],
-                    fingerprint: vec![1],
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7u8; 32]),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![
+                        1,
+                    ]),
                     timestamp: 1,
                 },
                 device_id,
@@ -12249,7 +12427,7 @@ mod tests {
     #[tokio::test]
     async fn msg_secret_round_trip_sqlite() {
         let store = create_test_store().await;
-        let secret = [0xABu8; 32];
+        let secret = MessageSecret::from_bytes([0xABu8; 32]);
         store
             .put_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1", &secret)
             .await
@@ -12259,7 +12437,7 @@ mod tests {
             .await
             .expect("get")
             .expect("must exist");
-        assert_eq!(got, secret.to_vec());
+        assert_eq!(got, secret);
     }
 
     #[tokio::test]
@@ -12278,34 +12456,38 @@ mod tests {
     async fn msg_secret_upsert_replaces_secret() {
         let store = create_test_store().await;
         store
-            .put_msg_secret("c", "s", "M", &[1u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .expect("put 1");
         store
-            .put_msg_secret("c", "s", "M", &[9u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([9u8; 32]))
             .await
             .expect("put 2");
         let got = store.get_msg_secret("c", "s", "M").await.unwrap().unwrap();
-        assert_eq!(got, vec![9u8; 32], "ON CONFLICT must overwrite");
+        assert_eq!(
+            got,
+            MessageSecret::from_bytes([9u8; 32]),
+            "ON CONFLICT must overwrite"
+        );
     }
 
     #[tokio::test]
     async fn msg_secret_scoped_by_three_columns() {
         let store = create_test_store().await;
         store
-            .put_msg_secret("c1", "s1", "M1", &[1u8; 32])
+            .put_msg_secret("c1", "s1", "M1", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         store
-            .put_msg_secret("c1", "s1", "M2", &[2u8; 32])
+            .put_msg_secret("c1", "s1", "M2", &MessageSecret::from_bytes([2u8; 32]))
             .await
             .unwrap();
         store
-            .put_msg_secret("c1", "s2", "M1", &[3u8; 32])
+            .put_msg_secret("c1", "s2", "M1", &MessageSecret::from_bytes([3u8; 32]))
             .await
             .unwrap();
         store
-            .put_msg_secret("c2", "s1", "M1", &[4u8; 32])
+            .put_msg_secret("c2", "s1", "M1", &MessageSecret::from_bytes([4u8; 32]))
             .await
             .unwrap();
 
@@ -12320,7 +12502,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("missing ({chat},{sender},{msg_id})"));
-            assert_eq!(got, vec![expected; 32]);
+            assert_eq!(got, MessageSecret::from_bytes([expected; 32]));
         }
     }
 
@@ -12335,7 +12517,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: format!("M{index}").into(),
-                secret: [ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 0,
             })
@@ -12346,7 +12530,9 @@ mod tests {
             chat: "c".into(),
             sender: "s".into(),
             msg_id: "M0".into(),
-            secret: [UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            secret: MessageSecret::from_bytes(
+                [UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            ),
             expires_at: 0,
             message_ts: 0,
         });
@@ -12356,7 +12542,9 @@ mod tests {
         assert_eq!(stored, expected_stored);
         assert_eq!(
             store.get_msg_secret("c", "s", "M0").await.unwrap().unwrap(),
-            vec![UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            MessageSecret::from_bytes(
+                [UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            )
         );
         assert_eq!(
             store
@@ -12364,7 +12552,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            MessageSecret::from_bytes(
+                [ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            )
         );
     }
 
@@ -12378,7 +12568,9 @@ mod tests {
                     chat: "c".into(),
                     sender: "s".into(),
                     msg_id: "NEVER".into(),
-                    secret: [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -12386,7 +12578,9 @@ mod tests {
                     chat: "c".into(),
                     sender: "s".into(),
                     msg_id: "FUTURE".into(),
-                    secret: [2u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [2u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: now + 86_400,
                     message_ts: 0,
                 },
@@ -12394,7 +12588,9 @@ mod tests {
                     chat: "c".into(),
                     sender: "s".into(),
                     msg_id: "PAST".into(),
-                    secret: [3u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [3u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: now - 86_400,
                     message_ts: 0,
                 },
@@ -12444,7 +12640,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "M".into(),
-                secret: [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: now + 90 * 86_400,
                 message_ts: 0,
             }])
@@ -12455,7 +12653,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "M".into(),
-                secret: [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: now + 30 * 86_400,
                 message_ts: 0,
             }])
@@ -12470,7 +12670,7 @@ mod tests {
 
         // A never-expire (0) write must override any finite deadline.
         store
-            .put_msg_secret("c", "s", "M", &[1u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         let removed = store
@@ -12489,7 +12689,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "M".into(),
-                secret: [5u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [5u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: parent_ts,
             }])
@@ -12505,7 +12707,7 @@ mod tests {
 
         // A later write with an unknown ts (0) must not clobber the known one.
         store
-            .put_msg_secret("c", "s", "M", &[5u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([5u8; 32]))
             .await
             .unwrap();
         assert_eq!(
@@ -12612,7 +12814,7 @@ mod tests {
                 &bot.parse().unwrap(),
                 &lid.parse().unwrap(),
                 "PROMPT-SQLITE-1",
-                [0x88; 32],
+                MessageSecret::from_bytes([0x88; 32]),
                 1_900_000_000,
                 100,
             )])
@@ -12771,7 +12973,7 @@ mod tests {
     async fn named_secret_read_reports_unknown_and_invalid_persisted_data() {
         let store = create_test_store().await;
         store
-            .put_msg_secret("c", "s", "M", &[177; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([177; 32]))
             .await
             .unwrap();
         let stored = store
@@ -12845,7 +13047,7 @@ mod tests {
             .store(2);
 
         store_a
-            .put_msg_secret("c", "s", "M", &[7u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([7u8; 32]))
             .await
             .unwrap();
         assert!(
@@ -12862,7 +13064,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![7u8; 32],
+            MessageSecret::from_bytes([7u8; 32]),
             "device_a still sees its own write"
         );
     }
@@ -12880,8 +13082,10 @@ mod tests {
                 let mut index_mac = vec![0u8; 32];
                 index_mac[..4].copy_from_slice(&i.to_le_bytes());
                 AppStateMutationMAC {
-                    index_mac,
-                    value_mac: vec![(i % 251) as u8; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(index_mac),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
+                        vec![(i % 251) as u8; 32],
+                    ),
                 }
             })
             .collect();
@@ -12972,7 +13176,10 @@ mod tests {
             .expect("mmap store builds")
             .store(1);
         store
-            .put_identity("559980000001@s.whatsapp.net", [9u8; 32])
+            .put_identity(
+                "559980000001@s.whatsapp.net",
+                IdentityKeyBytes::from_bytes([9u8; 32]),
+            )
             .await
             .expect("store operates with mmap set");
         // The read-back is the configured limit where the VFS supports mmap, or
@@ -12999,6 +13206,7 @@ mod reader_lifecycle_tests;
 #[cfg(test)]
 mod read_routing_tests {
     use super::*;
+    use wacore::types::byte_roles::IdentityKeyBytes;
 
     /// A file-backed store: reader connections need real WAL, which an
     /// in-memory database has none of. Removed on drop.
@@ -13088,12 +13296,23 @@ mod read_routing_tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(store.get_sync_key(b"k1").await.unwrap().is_none());
+        assert!(
+            store
+                .get_sync_key(&wacore::types::byte_roles::AppStateKeyId::from_vec(
+                    b"k1".to_vec()
+                ))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(store.get_latest_sync_key_id().await.unwrap(), None);
         assert!(store.get_version("critical").await.unwrap().is_none());
         assert_eq!(
             store
-                .get_mutation_mac("critical", &[1u8; 32])
+                .get_mutation_mac(
+                    "critical",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1u8; 32]),
+                )
                 .await
                 .unwrap(),
             None
@@ -13148,8 +13367,14 @@ mod read_routing_tests {
         );
 
         // Write, then read back through the (possibly separate) connection.
-        store.put_identity(ADDR, [4u8; 32]).await.unwrap();
-        assert_eq!(store.load_identity(ADDR).await.unwrap(), Some([4u8; 32]));
+        store
+            .put_identity(ADDR, IdentityKeyBytes::from_bytes([4u8; 32]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_identity(ADDR).await.unwrap(),
+            Some(IdentityKeyBytes::from_bytes([4u8; 32]))
+        );
 
         store.put_session(ADDR, b"session-blob").await.unwrap();
         assert_eq!(
@@ -13170,7 +13395,10 @@ mod read_routing_tests {
             Some(b"sk-blob".to_vec())
         );
 
-        store.store_prekey(7, b"pk", false).await.unwrap();
+        store
+            .store_prekey(7, b"pk", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         assert_eq!(
             store.load_prekey(7).await.unwrap().as_deref(),
             Some(&b"pk"[..])
@@ -13192,18 +13420,32 @@ mod read_routing_tests {
         assert_eq!(store.get_sender_key_devices(GROUP).await.unwrap().len(), 1);
 
         let key = AppStateSyncKey {
-            key_data: vec![1; 32],
-            fingerprint: vec![2; 4],
+            key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![1; 32]),
+            fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![2; 4]),
             timestamp: 99,
         };
-        store.set_sync_key(b"k1", key.clone()).await.unwrap();
-        let got = store.get_sync_key(b"k1").await.unwrap().expect("sync key");
+        store
+            .set_sync_key(
+                &wacore::types::byte_roles::AppStateKeyId::from_vec(b"k1".to_vec()),
+                key.clone(),
+            )
+            .await
+            .unwrap();
+        let got = store
+            .get_sync_key(&wacore::types::byte_roles::AppStateKeyId::from_vec(
+                b"k1".to_vec(),
+            ))
+            .await
+            .unwrap()
+            .expect("sync key");
         assert_eq!(got.key_data, key.key_data);
         assert_eq!(got.fingerprint, key.fingerprint);
         assert_eq!(got.timestamp, key.timestamp);
         assert_eq!(
             store.get_latest_sync_key_id().await.unwrap(),
-            Some(b"k1".to_vec())
+            Some(wacore::types::byte_roles::AppStateKeyId::from_vec(
+                b"k1".to_vec()
+            ))
         );
 
         let state = HashState {
@@ -13222,8 +13464,8 @@ mod read_routing_tests {
         );
 
         let mac = AppStateMutationMAC {
-            index_mac: vec![1u8; 32],
-            value_mac: vec![9u8; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1u8; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![9u8; 32]),
         };
         store
             .put_mutation_macs("critical", 1, std::slice::from_ref(&mac))
@@ -13303,7 +13545,7 @@ mod read_routing_tests {
             .put_tc_token(
                 "559990000001@s.whatsapp.net",
                 &TcTokenEntry {
-                    token: vec![7],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![7]),
                     token_timestamp: 3,
                     sender_timestamp: None,
                 },
@@ -13324,7 +13566,7 @@ mod read_routing_tests {
                 chat: GROUP.into(),
                 sender: ADDR.into(),
                 msg_id: "m1".into(),
-                secret: [5u8; 32],
+                secret: MessageSecret::from_bytes([5u8; 32]),
                 expires_at: 0,
                 message_ts: 11,
             }])
@@ -13332,7 +13574,7 @@ mod read_routing_tests {
             .unwrap();
         assert_eq!(
             store.get_msg_secret(GROUP, ADDR, "m1").await.unwrap(),
-            Some(vec![5u8; 32])
+            Some(MessageSecret::from_bytes([5u8; 32]))
         );
         assert_eq!(
             store
@@ -13399,6 +13641,14 @@ mod read_routing_tests {
         let store = store_with(2, &db).await;
         store.put_session(ADDR, b"blob").await.unwrap();
 
+        let mapping = LidPnMappingEntry {
+            lid: "100000000000169".into(),
+            phone_number: "15555550169".into(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".into(),
+        };
+        store.put_lid_mapping(&mapping).await.unwrap();
         let _permit = store
             .db_semaphore
             .clone()
@@ -13411,6 +13661,15 @@ mod read_routing_tests {
             .expect("a read must not queue behind the write permit")
             .expect("read succeeds");
         assert_eq!(got.as_deref(), Some(&b"blob"[..]));
+        let pair = tokio::time::timeout(
+            Duration::from_secs(10),
+            store.get_lid_pn_mapping_snapshot(&mapping.phone_number, &mapping.lid),
+        )
+        .await
+        .expect("a precedence snapshot must not queue behind an unrelated write")
+        .unwrap();
+        assert_eq!(pair.by_phone.unwrap().lid, mapping.lid);
+        assert_eq!(pair.by_lid.unwrap().phone_number, mapping.phone_number);
     }
 
     /// A reader-pool read proceeds beside a held burst; a write-queue read waits
@@ -13424,8 +13683,8 @@ mod read_routing_tests {
         let db = TempDb::new("held_burst");
         let mut store = store_with(1, &db).await;
         let rows = vec![AppStateMutationMAC {
-            index_mac: vec![0xA1; 32],
-            value_mac: vec![0xC5; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![0xA1; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![0xC5; 32]),
         }];
 
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -13785,11 +14044,10 @@ mod read_routing_tests {
              out a concurrent secret write rather than read the snapshot before it",
         ),
         (
-            "get_lid_mapping",
+            "get_single_lid_pn_mapping",
             "resolves the alternate namespace for that same secret lookup, with no \
              cache in front on that path, so a stale miss loses the addon too",
         ),
-        ("get_pn_mapping", "same as get_lid_mapping"),
         (
             "get_app_state_sync_key_for_device",
             "a stale absent answer is sent on the wire as an orphan reply to a \
@@ -14051,7 +14309,9 @@ mod share_for_device_tests {
                     chat: Arc::from("19045550180@s.whatsapp.net"),
                     sender: Arc::from("19045550180@s.whatsapp.net"),
                     msg_id: Arc::from("SHARED_EXPIRED"),
-                    secret: [marker; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [marker; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: now - 86_400,
                     message_ts: 0,
                 }])
@@ -14770,7 +15030,9 @@ mod maintenance_tests {
                     chat: Arc::from(format!("1904555{:04}@s.whatsapp.net", i % 50).as_str()),
                     sender: Arc::from("100000000000002@lid"),
                     msg_id: Arc::from(format!("AV{i:016X}").as_str()),
-                    secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: if i % 2 == 0 { 0 } else { 1 },
                     message_ts: 1_700_000_000,
                 }])
@@ -14792,7 +15054,7 @@ mod maintenance_tests {
         let db = TempDb::new("maintenance_av_populated");
         let plain = SqliteStore::open(&db.url()).await.expect("store opens");
         plain
-            .put_msg_secret("c", "s", "M", &[1u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .expect("populate");
         drop(plain);
@@ -14888,7 +15150,9 @@ mod maintenance_tests {
                 chat: Arc::from("19045550180@s.whatsapp.net"),
                 sender: Arc::from("100000000000002@lid"),
                 msg_id: Arc::from("MSGURIESCAPED"),
-                secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             }])
@@ -14918,7 +15182,9 @@ mod maintenance_tests {
                 chat: Arc::from("19045550180@s.whatsapp.net"),
                 sender: Arc::from("100000000000002@lid"),
                 msg_id: Arc::from("MSGURIWAL"),
-                secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             }])
@@ -14948,7 +15214,9 @@ mod maintenance_tests {
                 chat: Arc::from(format!("1904555{:04}@s.whatsapp.net", i % 10_000).as_str()),
                 sender: Arc::from("100000000000002@lid"),
                 msg_id: Arc::from(format!("MSG{i:016X}").as_str()),
-                secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             })
@@ -15038,7 +15306,7 @@ mod retention_sweep_tests {
             .put_tc_token(
                 "old@lid",
                 &TcTokenEntry {
-                    token: vec![1],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
                     token_timestamp: now - 86_400,
                     sender_timestamp: None,
                 },
@@ -15049,7 +15317,7 @@ mod retention_sweep_tests {
             .put_tc_token(
                 "new@lid",
                 &TcTokenEntry {
-                    token: vec![2],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![2]),
                     token_timestamp: now,
                     sender_timestamp: None,
                 },
@@ -15193,8 +15461,12 @@ mod retention_sweep_tests {
                             index[..8].copy_from_slice(&i.to_be_bytes());
                             index[8] = seed;
                             AppStateMutationMAC {
-                                index_mac: index.to_vec(),
-                                value_mac: vec![0xC5; 32],
+                                index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(
+                                    index.to_vec(),
+                                ),
+                                value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
+                                    vec![0xC5; 32],
+                                ),
                             }
                         })
                         .collect();

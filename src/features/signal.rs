@@ -1,6 +1,7 @@
 //! Low-level Signal protocol and raw transport APIs.
 //!
 //! Encryption, decryption, session management, and participant node creation.
+use wacore::types::byte_roles::SignalBaseKey;
 
 use thiserror::Error;
 use wacore::libsignal::protocol::{
@@ -79,7 +80,7 @@ impl From<crate::client::SessionEnsureError> for SignalError {
 #[non_exhaustive]
 pub struct SignalSessionInfo {
     /// Local base key identifying the active session state.
-    pub base_key: Vec<u8>,
+    pub base_key: SignalBaseKey,
     /// Remote registration identifier recorded by the session.
     pub registration_id: u32,
 }
@@ -214,7 +215,7 @@ impl<'a> Signal<'a> {
         let base_key = session.alice_base_key()?;
         let registration_id = session.remote_registration_id()?;
         Ok(Some(SignalSessionInfo {
-            base_key: base_key.to_vec(),
+            base_key: SignalBaseKey::from_vec(base_key.to_vec()),
             registration_id,
         }))
     }
@@ -839,13 +840,15 @@ impl<'a> Signal<'a> {
         let device_jids = self.client.get_user_devices(recipient_jids).await?;
         self.client.ensure_e2e_sessions(&device_jids).await?;
 
-        // Acquire per-device session locks before encrypting (matches DM send path)
-        let lock_jids = self.client.build_session_lock_keys(&device_jids).await;
-        let session_guards = self.client.session_guards_for(&lock_jids).await;
+        // Acquire per-device session locks before encrypting (matches DM
+        // send path), keeping the anchor bindings so a companion left cold
+        // by the ensure above validates against the locked alias.
+        let (session_guards, session_guard) =
+            self.client.lock_device_session_guards(&device_jids).await;
 
         let plaintext = MessageUtils::encode_and_pad(message);
         let mediatype = wacore::send::media_type_from_message(message);
-        let hide_decrypt_fail = wacore::send::should_hide_decrypt_fail(message);
+        let decrypt_fail = wacore::send::decrypt_fail_visibility(message);
 
         let result = {
             let mut adapter = self
@@ -854,14 +857,15 @@ impl<'a> Signal<'a> {
                 .with_session_fence(session_guards);
             let mut stores = adapter.as_signal_stores();
             wacore::session_engine::publication::PreparedSignal::new(
-                wacore::send::encrypt_for_devices(
+                wacore::send::encrypt_for_devices_guarded(
                     &*self.client.runtime,
                     &mut stores,
                     self.client,
                     &device_jids,
                     &plaintext,
-                    hide_decrypt_fail,
+                    decrypt_fail,
                     mediatype,
+                    session_guard,
                 )
                 .await?,
             )
@@ -1095,7 +1099,7 @@ mod tests {
             None,
             device.signed_pre_key_id.into(),
             device.signed_pre_key.public_key,
-            device.signed_pre_key_signature.to_vec(),
+            device.signed_pre_key_signature.as_bytes().to_vec(),
             IdentityKey::new(device.identity_key.public_key),
         )
         .unwrap();
@@ -1789,7 +1793,7 @@ mod tests {
     async fn device_fanout_forwards_the_runtime_provider_inline_and_in_spawned_chunks() {
         use crate::test_utils::{create_test_client_with_runtime, crypto::CountingCrypto};
         use wacore::runtime::CryptoRuntime;
-        use wacore::send::{SessionPlan, encrypt_for_devices_with_sessions};
+        use wacore::send::{DecryptFailVisibility, SessionPlan, encrypt_for_devices_with_sessions};
         let provider = Arc::new(CountingCrypto::default());
         let client = create_test_client_with_runtime(
             "fanout-provider",
@@ -1814,7 +1818,7 @@ mod tests {
                 &mut adapter.as_signal_stores(),
                 &devices,
                 b"fanout provider contract",
-                false,
+                DecryptFailVisibility::Visible,
                 None,
                 SessionPlan::assume_ready(devices.len()),
             )

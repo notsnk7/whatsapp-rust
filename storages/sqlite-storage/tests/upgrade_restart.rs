@@ -21,9 +21,9 @@ use wacore::libsignal::protocol::{
     SessionRecord, SessionState, group_decrypt, group_encrypt,
 };
 use wacore::store::traits::{
-    AppSyncStore, DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord, DeviceStore,
-    KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore, ProtocolStore, SignalStore,
-    WasaRootUpdate,
+    AppSyncStore, DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord, DeviceStore, KyberKeyKind,
+    KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore, PreKeyUploadState, ProtocolStore,
+    SignalStore, WasaRootUpdate,
 };
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig, SqliteStore};
 
@@ -218,8 +218,14 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
         assert_eq!(keypair_bytes(&device.noise_key), seed.noise);
         assert_eq!(keypair_bytes(&device.signed_pre_key), seed.signed_pre_key);
         assert_eq!(device.signed_pre_key_id, 8);
-        assert_eq!(device.signed_pre_key_signature, [seed.marker; 64]);
-        assert_eq!(device.adv_secret_key, [seed.marker + 10; 32]);
+        assert_eq!(
+            device.signed_pre_key_signature,
+            wacore::types::byte_roles::SignedPreKeySignature::from_bytes([seed.marker; 64])
+        );
+        assert_eq!(
+            device.adv_secret_key,
+            wacore::types::byte_roles::AdvSecretKey::from_bytes([seed.marker + 10; 32])
+        );
         assert_eq!(device.pn.unwrap().to_string(), JID);
         assert_eq!(
             store
@@ -254,15 +260,28 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
                 .public_key_bytes()
         );
         assert_eq!(state.get_sender_chain_key().unwrap().index(), 4);
-        let key = store.get_sync_key(&[1]).await.unwrap().unwrap();
-        assert_eq!(key.key_data, [0x11; 32]);
-        assert_eq!(key.fingerprint, b"fp");
+        let key = store
+            .get_sync_key(&wacore::types::byte_roles::AppStateKeyId::from_vec(vec![1]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            key.key_data,
+            wacore::types::byte_roles::AppStateKeyData::from_vec(vec![0x11; 32])
+        );
+        assert_eq!(
+            key.fingerprint,
+            wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(b"fp".to_vec())
+        );
         assert_eq!(key.timestamp, 7);
         let hash = store.get_version("regular").await.unwrap().unwrap();
         assert_eq!(hash.version, 7);
         assert_eq!(hash.hash, [0x22; 128]);
-        assert!(hash.mac_mismatch_fatal);
-        assert!(!hash.bootstrapped, "older rows must request bootstrap once");
+        assert!(hash.mac_trust.is_mismatch_fatal());
+        assert!(
+            !hash.bootstrap.is_complete(),
+            "older rows must request bootstrap once"
+        );
         assert_eq!(
             store
                 .get_sent_message(JID, "retry")
@@ -458,12 +477,12 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
     };
     async fn assert_new_tables(store: &SqliteStore, sibling: &SqliteStore, plan: KyberSetPlan) {
         let kyber = store.load_kyber_prekey(42).await.unwrap().unwrap();
-        assert!(kyber.last_resort);
-        assert!(kyber.uploaded);
+        assert_eq!(kyber.kind, KyberKeyKind::LastResort);
+        assert_eq!(kyber.upload_state, PreKeyUploadState::Uploaded);
         assert_eq!(kyber.record.as_ref(), [0xAA; 4]);
         assert_eq!(
             store
-                .load_latest_kyber_last_resort(true)
+                .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
                 .await
                 .unwrap()
                 .map(|row| row.id),
@@ -504,8 +523,8 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
             .store_kyber_prekeys(&[KyberPreKeyRow {
                 id: 42,
                 record: vec![0xAA; 4].into(),
-                last_resort: true,
-                uploaded: false,
+                kind: KyberKeyKind::LastResort,
+                upload_state: PreKeyUploadState::Pending,
                 created_at_ms: 1_700,
             }])
             .await

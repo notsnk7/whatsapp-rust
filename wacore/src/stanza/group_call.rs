@@ -9,7 +9,7 @@ use core::mem::size_of;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeRef, Server};
 
-use crate::types::call::CallActionTag;
+use crate::types::call::{CallActionTag, CallMedia};
 use crate::types::group_call::{
     CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, GROUP_CALL_MAX_PARTICIPANTS,
     GroupCallDevice, GroupCallEncRekey, GroupCallParticipant, GroupCallRelay,
@@ -47,6 +47,12 @@ pub enum GroupCallBuildError {
     InvalidAudioRate,
     #[error("group offer group_jid must use @g.us")]
     InvalidGroupJid,
+    #[error("lightweight voice chat calls are audio-only")]
+    LightweightVideoNotSupported,
+    #[error("lightweight voice chat requires a group_jid")]
+    LightweightRequiresGroup,
+    #[error("phash-based lightweight voice chat requires at least self participant")]
+    LightweightPhashNeedsSelf,
     #[error("group invite target is required")]
     MissingInviteTarget,
     #[error("group invite requires at least one target device")]
@@ -175,6 +181,9 @@ debug_as_display!(GroupCallParseError);
 // Group signaling is control-plane traffic. Marking its entry points cold keeps fat LTO from
 // expanding parser and builder error paths into the default call handler.
 
+mod offers;
+pub use offers::*;
+
 /// Initial ad-hoc or group-bound call offer.
 pub struct InitialGroupOfferParams<'a> {
     pub call_id: &'a str,
@@ -207,7 +216,7 @@ pub struct GroupEncRekeyParams<'a> {
     pub call_creator: &'a Jid,
     pub transaction_id: u32,
     pub device_key: &'a OfferDeviceKey,
-    pub device_identity: Option<&'a [u8]>,
+    pub device_identity: Option<&'a crate::types::byte_roles::DeviceIdentityBytes>,
 }
 
 /// Build the eager preparation response for an invitation into an active group call.
@@ -216,7 +225,7 @@ pub fn build_active_group_preaccept(
     call_id: &str,
     call_creator: &Jid,
     request_id: &str,
-    video: bool,
+    media: CallMedia,
 ) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, call_creator)?;
     Ok(build_preaccept(
@@ -225,7 +234,7 @@ pub fn build_active_group_preaccept(
         call_creator,
         request_id,
         &["16000"],
-        video,
+        media,
     ))
 }
 
@@ -235,7 +244,7 @@ pub fn build_active_group_accept(
     call_id: &str,
     call_creator: &Jid,
     request_id: &str,
-    video: bool,
+    media: CallMedia,
 ) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, call_creator)?;
     Ok(build_accept(&AcceptParams {
@@ -248,97 +257,10 @@ pub fn build_active_group_accept(
         rte: None,
         voip_settings: None,
         capability: None,
-        video,
+        media,
         peer_abtest_bucket: None,
         peer_abtest_bucket_id_list: None,
     }))
-}
-
-/// Build an initial group offer in the server-enforced child order.
-#[cold]
-pub fn build_initial_group_offer(
-    params: &InitialGroupOfferParams<'_>,
-) -> Result<Node, GroupCallBuildError> {
-    validate_call_identity(params.call_id, params.id, params.call_creator)?;
-    let min_remote = group_call_min_remote_participants(params.group_jid.is_some());
-    if params.participants.len() < 1 + min_remote {
-        if params.group_jid.is_some() {
-            return Err(GroupCallBuildError::GroupOfferNeedsRemote);
-        }
-        return Err(GroupCallBuildError::OfferNeedsTwoRemotes);
-    }
-    if params.participants.len() > GROUP_CALL_MAX_PARTICIPANTS {
-        return Err(GroupCallBuildError::TooManyParticipants {
-            actual: params.participants.len(),
-        });
-    }
-    if params.audio_rate == 0 {
-        return Err(GroupCallBuildError::InvalidAudioRate);
-    }
-
-    let users = build_group_users(params.participants, Some(params.call_creator), params.video)?;
-    let audio_rate = params.audio_rate.to_string();
-    let mut children = vec![audio_opus(&audio_rate)];
-    if params.video {
-        // No handle exists for a call still being offered, so no rotation can
-        // have been set for it yet.
-        children.push(video_offer_node(0));
-    }
-    children.push(NodeBuilder::new("net").attr("medium", "3").build());
-    children.push(NodeBuilder::new("group_info").children(users).build());
-
-    let mut action = call_action("offer", params.call_id, params.call_creator, children);
-    if let Some(group_jid) = params.group_jid {
-        if group_jid.server != Server::Group {
-            return Err(GroupCallBuildError::InvalidGroupJid);
-        }
-        action.attrs.insert("group-jid", group_jid);
-    }
-    Ok(call_wrap(
-        &Jid::new(params.call_id, Server::Call),
-        params.id,
-        action,
-    ))
-}
-
-/// Build a singular offer for a participant joining an already-active call.
-#[cold]
-pub fn build_group_invite_offer(
-    params: &GroupInviteOfferParams<'_>,
-) -> Result<Node, GroupCallBuildError> {
-    validate_call_identity(params.call_id, params.id, params.call_creator)?;
-    if params.to.user.is_empty() {
-        return Err(GroupCallBuildError::MissingInviteTarget);
-    }
-    if params.target_devices.is_empty() {
-        return Err(GroupCallBuildError::MissingInviteDevices);
-    }
-    if params.participants.is_empty() {
-        return Err(GroupCallBuildError::MissingInviteRoster);
-    }
-
-    if params.device_orientation > 3 {
-        return Err(GroupCallBuildError::InvalidOrientation);
-    }
-
-    let mut children = vec![audio_opus("16000")];
-    if params.video {
-        children.push(video_offer_node(params.device_orientation));
-    }
-    children.push(NodeBuilder::new("net").attr("medium", "2").build());
-    children.push(destination_to(params.target_devices));
-    children.push(
-        NodeBuilder::new("group_info")
-            // Preserve the server-authoritative roster verbatim: a video invitation advertises
-            // video separately and must not upgrade capability blobs owned by other participants.
-            .children(build_group_users(params.participants, None, false)?)
-            .build(),
-    );
-    Ok(call_wrap(
-        params.to,
-        params.id,
-        call_action("offer", params.call_id, params.call_creator, children),
-    ))
 }
 
 #[cold]
@@ -358,66 +280,6 @@ fn validate_call_identity(
         return Err(GroupCallBuildError::MissingCreator);
     }
     Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn build_group_users(
-    participants: &[GroupCallParticipant],
-    video_creator: Option<&Jid>,
-    video: bool,
-) -> Result<Vec<Node>, GroupCallBuildError> {
-    let mut users = Vec::with_capacity(participants.len());
-    for (participant_index, participant) in participants.iter().enumerate() {
-        if participant.jid.user.is_empty() {
-            return Err(GroupCallBuildError::MissingParticipantJid {
-                participant: participant_index,
-            });
-        }
-        if participant.devices.is_empty() {
-            return Err(GroupCallBuildError::MissingParticipantDevices {
-                participant: participant_index,
-            });
-        }
-        let mut devices = Vec::with_capacity(participant.devices.len());
-        for (device_index, device) in participant.devices.iter().enumerate() {
-            if device.jid.user.is_empty() {
-                return Err(GroupCallBuildError::MissingParticipantDeviceJid {
-                    participant: participant_index,
-                    device: device_index,
-                });
-            }
-            let mut builder = NodeBuilder::new("device").attr("jid", &device.jid);
-            if !device.capability.is_empty() {
-                let capability = if video
-                    && video_creator
-                        .is_some_and(|creator| creator.to_non_ad() == device.jid.to_non_ad())
-                {
-                    if device.capability == CAPABILITY_OFFER {
-                        CAPABILITY_VIDEO_OFFER.to_vec()
-                    } else if device.capability == CAPABILITY_STANDARD_OPUS_OFFER {
-                        CAPABILITY_STANDARD_OPUS_VIDEO_OFFER.to_vec()
-                    } else {
-                        device.capability.clone()
-                    }
-                } else {
-                    device.capability.clone()
-                };
-                let mut cap = NodeBuilder::new("capability");
-                if let Some(version) = device.capability_version {
-                    cap = cap.attr("ver", version.to_string());
-                }
-                builder = builder.children([cap.bytes(capability).build()]);
-            }
-            devices.push(builder.build());
-        }
-        let mut builder = NodeBuilder::new("user").attr("jid", &participant.jid);
-        if let Some(state) = participant.state.as_deref() {
-            builder = builder.attr("state", state);
-        }
-        users.push(builder.children(devices).build());
-    }
-    Ok(users)
 }
 
 /// Parse the group snapshot embedded in an active-call invitation.
@@ -856,7 +718,7 @@ pub fn build_group_enc_rekey_for_role(
     if let Some(identity) = device_identity {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(identity.to_vec())
+                .bytes(identity.as_slice().to_vec())
                 .build(),
         );
     }
@@ -1990,7 +1852,8 @@ mod tests {
     fn active_group_preaccept_and_accept_use_call_scoped_routing() {
         let creator = jid("111111111111111", 0);
         let preaccept =
-            build_active_group_preaccept("ACTIVE-CALL", &creator, "PRE-ID", true).unwrap();
+            build_active_group_preaccept("ACTIVE-CALL", &creator, "PRE-ID", CallMedia::Video)
+                .unwrap();
         assert_eq!(
             preaccept.as_node_ref().attrs().optional_jid("to").unwrap(),
             Jid::new("ACTIVE-CALL", Server::Call)
@@ -2000,7 +1863,9 @@ mod tests {
             ["audio", "video", "encopt", "capability"]
         );
 
-        let accept = build_active_group_accept("ACTIVE-CALL", &creator, "ACCEPT-ID", true).unwrap();
+        let accept =
+            build_active_group_accept("ACTIVE-CALL", &creator, "ACCEPT-ID", CallMedia::Video)
+                .unwrap();
         assert_eq!(
             accept.as_node_ref().attrs().optional_jid("to").unwrap(),
             Jid::new("ACTIVE-CALL", Server::Call)
@@ -2086,8 +1951,13 @@ mod tests {
         assert_eq!(update.participants[0].devices[0].pid, Some(22));
         let relay = update.relay.expect("relay");
         assert_eq!(relay.self_pid, Some(11));
-        assert_eq!(relay.key, b"relay-key");
-        assert_eq!(relay.tokens, [b"token".to_vec()]);
+        assert_eq!(relay.key.as_slice(), b"relay-key");
+        assert_eq!(
+            relay.tokens,
+            [crate::types::byte_roles::RelayToken::from_vec(
+                b"token".to_vec()
+            )]
+        );
         assert_eq!(relay.endpoints[0].ipv4.as_deref(), Some("1.2.3.4"));
         assert_eq!(relay.endpoints[0].port, Some(8080));
     }
@@ -2623,14 +2493,14 @@ mod tests {
         };
         let creator = jid("100001", 0);
         let target = jid("200002", 2);
-        let identity = [7, 8, 9];
+        let identity = crate::types::byte_roles::DeviceIdentityBytes::from_vec(vec![7, 8, 9]);
         for enc_type in ["pkmsg", "msg"] {
             let key = OfferDeviceKey {
                 device_jid: target.clone(),
                 ciphertext: vec![4, 5, 6],
                 enc_type: enc_type.into(),
             };
-            for supplied in [None, Some(identity.as_slice())] {
+            for supplied in [None, Some(&identity)] {
                 let params = GroupEncRekeyParams {
                     call_id: "CID",
                     id: "REQ",
@@ -2664,7 +2534,11 @@ mod tests {
                         .and_then(|node| node.content_bytes());
                     assert_eq!(
                         encoded_identity,
-                        if policy == Omit { None } else { supplied }
+                        if policy == Omit {
+                            None
+                        } else {
+                            supplied.map(|identity| identity.as_slice())
+                        }
                     );
                 }
             }
@@ -2694,7 +2568,7 @@ mod tests {
             "a pre-key envelope is unusable without the sender's ADV identity"
         );
 
-        let identity = [7, 8, 9];
+        let identity = crate::types::byte_roles::DeviceIdentityBytes::from_vec(vec![7, 8, 9]);
         let node = build_group_enc_rekey(&GroupEncRekeyParams {
             call_id: "CID",
             id: "REQ",
@@ -3086,4 +2960,5 @@ mod tests {
             Some(recipient)
         );
     }
+    mod voice_chat;
 }

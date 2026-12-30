@@ -38,6 +38,7 @@ members = [
     "tools/xtask",
     "tools/oracle-task",
     "tools/xtask-support",
+    "tools/forge-bootstrap",
     "transports/tokio-transport",
     "wacore",
     "wacore/appstate",
@@ -522,6 +523,14 @@ required-features = ["bench-harness"]
 # fixture in ordinary examples and changes the shipping demo's feature graph.
 [[bench]]
 name = "jid_keyed_cache"
+harness = false
+required-features = ["bench-harness"]
+
+# Closed-enum vs trait-object HTTP dispatch (capability queries and a
+# network-free execute). Select bench-harness explicitly, as the CodSpeed
+# client shard does; the ureq arms compile only with the default adapter.
+[[bench]]
+name = "http_dispatch"
 harness = false
 required-features = ["bench-harness"]
 

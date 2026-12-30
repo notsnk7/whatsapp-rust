@@ -109,9 +109,12 @@ struct Host {
     fail_send: AtomicBool,
     gate_offer: AtomicBool,
     gate_sends: AtomicBool,
+    next_write: Mutex<Option<oneshot::Receiver<()>>>,
     without_group_support: AtomicBool,
+    unresolved_member: AtomicBool,
     fail_learn: AtomicBool,
     during_group_ack: OnceHook,
+    during_connection_check: OnceHook,
     during_session_prepare: OnceHook,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
@@ -146,9 +149,12 @@ impl Host {
             fail_send: AtomicBool::new(false),
             gate_offer: AtomicBool::new(false),
             gate_sends: AtomicBool::new(false),
+            next_write: Mutex::default(),
             without_group_support: AtomicBool::new(false),
+            unresolved_member: AtomicBool::new(false),
             fail_learn: AtomicBool::new(false),
             during_group_ack: Mutex::new(None),
+            during_connection_check: Mutex::default(),
             during_session_prepare: Mutex::new(None),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
@@ -193,8 +199,8 @@ impl DirectCallHost for Host {
         &self,
         _lid: &Jid,
         _pn: &Jid,
-        _offline: bool,
-        _has_username: bool,
+        _learning: direct::IdentityLearning,
+        _username: direct::CallerUsername,
     ) -> Result<(), CallError> {
         if self.fail_learn.load(Ordering::Relaxed) {
             return Err(CallError::Setup("synthetic identity store failure".into()));
@@ -202,14 +208,20 @@ impl DirectCallHost for Host {
         Ok(())
     }
     fn is_connected(&self) -> bool {
+        let hook = self.during_connection_check.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.connected.load(Ordering::Acquire)
     }
     fn generate_request_id(&self) -> String {
         format!("DIRECT-{}", self.next.fetch_add(1, Ordering::Relaxed))
     }
-    async fn resolve_peer(&self, _peer: &Jid) -> Result<Jid, CallError> {
+    async fn resolve_peer(&self, address: &Jid) -> Result<Jid, CallError> {
         self.resolutions.fetch_add(1, Ordering::Relaxed);
-        Ok(self.resolved_peer.clone())
+        (*address != Jid::pn("15550009999"))
+            .then(|| self.resolved_peer.clone())
+            .ok_or(CallError::NoDevices)
     }
     async fn prepare_keys(
         &self,
@@ -259,7 +271,10 @@ impl DirectCallHost for Host {
         message.call = waproto::protobuf::MessageField::some(call);
         Ok(MessageUtils::encode_and_pad(&message))
     }
-    async fn read_token(&self, _peer: &Jid) -> Result<Option<Vec<u8>>, CallError> {
+    async fn read_token(
+        &self,
+        _peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError> {
         if self.fail_token.load(Ordering::Relaxed) {
             return Err(CallError::Setup("synthetic token store failure".into()));
         }
@@ -268,13 +283,20 @@ impl DirectCallHost for Host {
             direct::disconnect(self);
             self.connected.store(true, Ordering::Release);
         }
-        Ok(Some(vec![0x31, 0x32]))
+        Ok(Some(wacore::types::byte_roles::TcToken::from_vec(vec![
+            0x31, 0x32,
+        ])))
     }
     async fn issue_token(&self, _peer: &Jid) {}
     async fn send_node(&self, node: Node) -> Result<(), CallError> {
         let is_outgoing_offer =
             node.tag == "call" && node.as_node_ref().get_optional_child("offer").is_some();
-        if is_outgoing_offer {
+        if is_outgoing_offer
+            && node
+                .get_optional_child("offer")
+                .and_then(|offer| offer.get_optional_child("silence"))
+                .is_none()
+        {
             let id = node
                 .attrs
                 .get("id")
@@ -292,6 +314,10 @@ impl DirectCallHost for Host {
                 .attrs
                 .get("type")
                 .is_some_and(|kind| kind.as_str() == "group_update");
+        let gate = self.next_write.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         self.sent.lock().unwrap().push(node);
         if is_group_update_ack {
             let hook = self.during_group_ack.lock().unwrap().take();
@@ -348,10 +374,15 @@ impl GroupCallHost for Host {
             .flat_map(|user| [user.to_non_ad(), user.to_non_ad().with_device(3)])
             .collect())
     }
-    async fn group_participants(&self, _group: &Jid) -> Result<Vec<Jid>, CallError> {
-        Ok(vec![own().to_non_ad(), peer(), group_peer()])
+    async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        Ok(voice_chat::test_members(self, group))
     }
     async fn prepare_device_sessions(&self, _devices: &[Jid]) -> Result<(), CallError> {
+        if self.fail_keys.load(Ordering::Relaxed) {
+            return Err(CallError::Setup(
+                "synthetic session preparation failure".into(),
+            ));
+        }
         let hook = self.during_session_prepare.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -635,7 +666,7 @@ async fn incoming_decrypts_through_host_and_opens_the_same_neutral_backend() {
     {
         let opened = host.backend.opened.lock().unwrap();
         assert_eq!(opened.len(), 1);
-        assert_eq!(opened[0].call_key, [0x55; 32]);
+        assert_eq!(opened[0].call_key, crate::CallKey::from_vec(vec![0x55; 32]));
         assert_eq!(opened[0].direction, CallDirection::Incoming);
     }
     assert!(handle.media_connected());
@@ -1548,28 +1579,17 @@ async fn host_group_invitation_rings_preaccepts_and_rejects() {
     ));
 }
 
-// A group offer reserves its ringing entry before the receipt write. Ingress cancelled during
-// that write never handed the offer to anyone, so the entry and its marker must not stay behind
-// holding ringing capacity.
 #[tokio::test]
 async fn a_cancelled_group_offer_releases_its_ringing_entry() {
     let host = Host::new();
     host.gate_sends.store(true, Ordering::Relaxed);
-    let mut ingesting = {
-        let host = host.clone();
-        tokio::spawn(async move {
-            direct::ingest_call(host, &group_offer_node().as_node_ref())
-                .await
-                .map(|_| ())
-        })
-    };
-    wait_for_sent(&host, &mut ingesting, "the offer receipt", |node| {
-        node.tag == "receipt"
-    })
-    .await;
+    let offer = group_offer_node();
+    let node = offer.as_node_ref();
+    let mut ingesting = Box::pin(direct::ingest_call(host.clone(), &node));
+    assert!(futures::poll!(ingesting.as_mut()).is_pending());
     assert!(host.call_registry().is_ringing("GROUP-CALL"));
-    ingesting.abort();
-    let _ = ingesting.await;
+    assert_eq!(host.sent.lock().unwrap()[0].tag, "receipt");
+    drop(ingesting);
     assert!(!host.call_registry().is_ringing("GROUP-CALL"));
     assert_eq!(host.call_registry().generation_of("GROUP-CALL"), None);
 }
@@ -1596,9 +1616,6 @@ async fn a_reconnect_during_group_startup_sends_nothing_on_the_new_connection() 
     assert_eq!(host.call_registry().memory_stats().entries, 0);
 }
 
-// A roster that overtook its offer is drained by the offer's delivery before the receipt write.
-// If that delivery is cancelled, the roster goes back to the buffer for the next delivery instead
-// of being lost with it.
 #[tokio::test]
 async fn a_cancelled_group_offer_hands_its_buffered_controls_back() {
     let host = Host::new();
@@ -2068,18 +2085,7 @@ async fn an_admitted_call_link_join_cancelled_before_registration_leaves_the_cal
         .await
     });
     answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "TEST-CALL-ID")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
+        voice_chat::link_cleanup::join_ack(id, "TEST-CALL-ID")
     })
     .await;
     // The current-thread test runtime runs the join only when this task yields; a few turns
@@ -2138,18 +2144,7 @@ async fn a_late_admission_after_the_join_deadline_is_left() {
     ));
     host.gate_sends.store(false, Ordering::Relaxed);
     answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "TEST-CALL-ID")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
+        voice_chat::link_cleanup::join_ack(id, "TEST-CALL-ID")
     })
     .await;
     wait_for("the late admission to be left", || {
@@ -2189,18 +2184,7 @@ async fn an_admission_after_the_join_was_cancelled_is_left() {
     assert!(joining.await.is_err_and(|error| error.is_cancelled()));
     host.gate_sends.store(false, Ordering::Relaxed);
     answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "TEST-CALL-ID")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
+        voice_chat::link_cleanup::join_ack(id, "TEST-CALL-ID")
     })
     .await;
     wait_for("the cancelled join's admission to be left", || {
@@ -2913,54 +2897,5 @@ async fn legacy_ingest_drops_an_offer_whose_identity_learning_fails() {
     assert!(ingested.call.is_some());
 }
 
-#[tokio::test]
-async fn the_answering_devices_mute_state_ahead_of_its_accept_is_applied() {
-    let host = Host::new();
-    let (source, sink) = ports();
-    let handle = direct::call_pcm(host.clone(), &peer(), source, sink)
-        .await
-        .expect("call");
-    let mut events = handle.take_events().expect("call events");
-    let creator = {
-        let sent = host.sent.lock().unwrap();
-        let offer = sent[0].as_node_ref();
-        let action = offer.get_optional_child("offer").expect("offer child");
-        action
-            .get_attr("call-creator")
-            .unwrap()
-            .as_str()
-            .to_string()
-    };
-    // A callee device sends its `<mute_v2>` a couple of milliseconds before its `<accept>`,
-    // while our call still rings.
-    let mute = NodeBuilder::new("call")
-        .attr("from", peer().with_device(2))
-        .attr("id", "MUTE-BEFORE-ACCEPT")
-        .attr("t", "1700000001")
-        .children([NodeBuilder::new("mute_v2")
-            .attr("call-id", handle.call_id())
-            .attr("call-creator", creator.as_str())
-            .attr("mute-state", "1")
-            .build()])
-        .build();
-    let ingested = direct::ingest_call(host.clone(), &mute.as_node_ref())
-        .await
-        .expect("ingest");
-    assert!(
-        ingested.call.is_some(),
-        "the mute state is applied, not rejected"
-    );
-    let muted = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if let wacore::voip_control::CallEvent::PeerMuteChanged { muted, .. } =
-                events.recv().await.expect("event")
-            {
-                break muted;
-            }
-        }
-    })
-    .await
-    .expect("the mute state surfaces");
-    assert!(muted);
-    handle.terminate().await;
-}
+mod early_controls;
+mod voice_chat;

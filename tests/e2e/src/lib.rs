@@ -6,13 +6,16 @@
 // `#[cfg(test)]`, so clippy's allow-print-in-tests does not reach it.
 #![allow(clippy::print_stderr)]
 
+mod group_events;
+
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use wacore::net::{HttpClient, HttpRequest};
 use wacore::store::InMemoryBackend;
 use wacore::store::traits::{AppSyncStore, TcTokenEntry};
-use wacore::types::events::{ChannelEventHandler, Event};
+use wacore::types::byte_roles::NctSalt;
+use wacore::types::events::{ChannelEventHandler, Event, EventInterest, EventKind};
 use wacore_binary::node::Node;
 use whatsapp_rust::Jid;
 use whatsapp_rust::bot::Bot;
@@ -20,7 +23,22 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
 use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
-async fn wait_for_initial_prekeys(
+/// Transport close can finish before the reader retires its connection.
+pub async fn wait_for_disconnected(
+    client: &whatsapp_rust::Client,
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+    while client.is_socket_connected() {
+        if tokio::time::Instant::now() >= deadline && client.is_socket_connected() {
+            anyhow::bail!("Timed out after {timeout_secs}s waiting for the client to go offline");
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+    }
+    Ok(())
+}
+
+pub async fn wait_for_initial_prekeys(
     client: &whatsapp_rust::Client,
     timeout: tokio::time::Duration,
 ) -> anyhow::Result<()> {
@@ -56,10 +74,6 @@ fn mock_server_authority() -> String {
         .to_owned()
 }
 
-/// Translate the `MOCK_SERVER_URL` (a `ws[s]://host:port/ws/chat` WebSocket
-/// URL) to the matching admin HTTP URL for the QR-scan endpoint exposed by
-/// bartender. Same host/port, scheme `ws`→`http` / `wss`→`https`, path
-/// `/admin/mock-phone/scan-qr`.
 fn mock_admin_scan_qr_url() -> String {
     let ws = mock_server_url();
     let http_scheme = if ws.starts_with("wss://") {
@@ -71,37 +85,36 @@ fn mock_admin_scan_qr_url() -> String {
     format!("{http_scheme}{host_port}/admin/mock-phone/scan-qr")
 }
 
-/// Spawn an in-test "phone" that watches `event_rx` for the first
-/// `Event::PairingQrCode` and POSTs the QR string to the mock-server's
-/// admin endpoint. This is the out-of-process equivalent of bartender's
-/// in-process `spawn_qr_autoresponder`. Idempotent: stops after one scan.
-fn spawn_qr_autoresponder_http(
-    event_rx: async_channel::Receiver<Arc<Event>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let url = mock_admin_scan_qr_url();
-        let http = UreqHttpClient::new();
-        while let Ok(event) = event_rx.recv().await {
-            if let Event::PairingQrCode(qr) = &*event {
-                let req = HttpRequest::post(url.clone()).with_body(qr.code.as_bytes().to_vec());
-                match http.execute(req).await {
-                    Ok(resp) if (200..300).contains(&resp.status_code) => return,
-                    Ok(resp) => {
-                        eprintln!(
-                            "qr-autoresponder: admin POST returned status {}: {}",
-                            resp.status_code,
-                            String::from_utf8_lossy(&resp.body)
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("qr-autoresponder: admin POST transport error: {e}");
-                        return;
-                    }
-                }
-            }
+pub fn is_last_history_chunk(event: &Event) -> bool {
+    matches!(event, Event::HistorySync(sync)
+        if sync.sync_type() == wa::history_sync::HistorySyncType::NON_BLOCKING_DATA as i32)
+}
+
+pub async fn scan_pairing_qr(code: &str) -> anyhow::Result<()> {
+    let req = HttpRequest::post(mock_admin_scan_qr_url()).with_body(code.as_bytes().to_vec());
+    let response = UreqHttpClient::new().execute(req).await?;
+    anyhow::ensure!(
+        (200..300).contains(&response.status_code),
+        "QR scan returned HTTP {}",
+        response.status_code
+    );
+    Ok(())
+}
+
+async fn pair_and_wait_for_history(
+    events: async_channel::Receiver<Arc<Event>>,
+) -> anyhow::Result<()> {
+    loop {
+        let event = events.recv().await?;
+        if let Event::PairingQrCode(qr) = &*event {
+            scan_pairing_qr(&qr.code).await?;
+            break;
         }
-    })
+    }
+    // Login and the offline drain can finish before Bartender sends its final
+    // chunk. It must arrive before a reconnect can start a new history batch.
+    while !is_last_history_chunk(events.recv().await?.as_ref()) {}
+    Ok(())
 }
 
 pub fn unique_push_name(prefix: &str) -> String {
@@ -287,30 +300,30 @@ impl TestClient {
         }
         client.subscribe_handler(event_handler.clone()).detach();
 
-        // The mock server no longer auto-pairs (legacy timer is off by
-        // default). Spawn an out-of-process "phone" that POSTs the first
-        // QR this client emits to the admin endpoint, mirroring the
-        // in-process autoresponder used by bartender's own e2e suite.
-        // Uses its own ChannelEventHandler because async_channel is MPMC:
-        // sharing event_rx would steal events from wait_for_event below.
+        // Keep pairing events available to tests on the main receiver.
         let (qr_handler, qr_rx) = ChannelEventHandler::new();
-        client.subscribe_handler(qr_handler).detach();
-        let _qr_responder = spawn_qr_autoresponder_http(qr_rx);
+        let _pairing = client.subscribe(
+            EventInterest::of(&[EventKind::PairingQrCode, EventKind::HistorySync]),
+            qr_handler,
+        );
 
         let run_handle = bot.spawn();
 
-        // Readiness gate: `wait_for_session_ready` resolves on the canonical
-        // `is_ready` signal (`dispatch_connected`, after the critical sync) via
-        // a notifier, so it does not race event arrival order or fall back to an
-        // orthogonal signal — the earlier flake, where a fixed 30s wait for
-        // `Connected` timed out under CI load. PairSuccess/Connected still land
-        // in the bounded `event_rx`; the predicate-filtered `wait_for_event`
-        // discards them.
         let startup = async {
-            client
-                .wait_for_session_ready(tokio::time::Duration::from_secs(60))
-                .await
-                .context("client did not become ready after pairing")?;
+            let timeout = tokio::time::Duration::from_secs(60);
+            tokio::try_join!(
+                async {
+                    tokio::time::timeout(timeout, pair_and_wait_for_history(qr_rx))
+                        .await
+                        .context("pairing or initial history timed out")?
+                },
+                async {
+                    client
+                        .wait_for_session_ready(timeout)
+                        .await
+                        .context("client did not become ready after pairing")
+                },
+            )?;
             // Ready/offline-sync completion does not wait for key publication.
             // A new companion cannot receive its first peer message until the
             // server acknowledges this upload. Check state, not elapsed time.
@@ -398,7 +411,7 @@ impl TestClient {
             .wait_for_sent_node(whatsapp_rust::NodeFilter::tag("message"))
     }
 
-    pub async fn nct_salt(&self) -> Option<Vec<u8>> {
+    pub async fn nct_salt(&self) -> Option<NctSalt> {
         self.client
             .persistence_manager()
             .get_device_snapshot()
@@ -406,7 +419,7 @@ impl TestClient {
             .clone()
     }
 
-    pub async fn wait_for_nct_salt(&self, timeout_secs: u64) -> anyhow::Result<Vec<u8>> {
+    pub async fn wait_for_nct_salt(&self, timeout_secs: u64) -> anyhow::Result<NctSalt> {
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
 
         loop {
@@ -506,17 +519,6 @@ impl TestClient {
         .await
     }
 
-    /// Wait for a w:gp2 group notification.
-    pub async fn wait_for_group_notification(
-        &mut self,
-        timeout_secs: u64,
-    ) -> anyhow::Result<Arc<Event>> {
-        self.wait_for_event(timeout_secs, |e| {
-            matches!(e, Event::Notification(node) if node.get().get_attr("type").is_some_and(|v| v.as_str() == "w:gp2"))
-        })
-        .await
-    }
-
     /// Assert that no event matching `forbidden` arrives before one matching
     /// `barrier` does.
     ///
@@ -597,7 +599,11 @@ impl TestClient {
         Ok(())
     }
 
-    pub async fn wait_for_sync_key(&self, key_id: &[u8], timeout_secs: u64) -> anyhow::Result<()> {
+    pub async fn wait_for_sync_key(
+        &self,
+        key_id: &whatsapp_rust::AppStateKeyId,
+        timeout_secs: u64,
+    ) -> anyhow::Result<()> {
         tokio::time::timeout(tokio::time::Duration::from_secs(timeout_secs), async {
             loop {
                 if self.backend.get_sync_key(key_id).await?.is_some() {
@@ -609,40 +615,17 @@ impl TestClient {
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "Timed out after {}s waiting for app-state sync key {key_id:02x?}",
+                "Timed out after {}s waiting for app-state sync key {:02x?}",
                 timeout_secs,
+                key_id.as_slice(),
             )
         })?
     }
 
     // ── Connection lifecycle ────────────────────────────────────────────────
 
-    /// Wait until the current connection is torn down.
-    ///
-    /// `reconnect()` / `reconnect_immediately()` only ask the transport to
-    /// close; the client is still bookkeeping-connected until the run loop
-    /// finishes `cleanup_connection_state`. Offline tests must observe that
-    /// transition before acting, and polling it is bounded and self-reporting
-    /// where a fixed sleep is neither.
     pub async fn wait_for_disconnected(&self, timeout_secs: u64) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
-
-        loop {
-            if !self.client.is_socket_connected() {
-                return Ok(());
-            }
-
-            // Re-sample the flag: the teardown runs on another task and can flip it
-            // between the check above and the deadline expiring, and a disconnect
-            // that lands in that window is a success, not a timeout.
-            if tokio::time::Instant::now() >= deadline && self.client.is_socket_connected() {
-                return Err(anyhow::anyhow!(
-                    "Timed out after {timeout_secs}s waiting for the client to go offline"
-                ));
-            }
-
-            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-        }
+        wait_for_disconnected(&self.client, timeout_secs).await
     }
 
     /// Take the client offline and keep it there until [`come_back_online`](Self::come_back_online).
@@ -663,20 +646,20 @@ impl TestClient {
         self.client.resume();
     }
 
-    /// Reconnect and wait for the Connected event.
-    pub async fn reconnect_and_wait(&mut self) -> anyhow::Result<()> {
-        // Drain any buffered Connected events from prior connections
-        while let Ok(event) = self.event_rx.try_recv() {
-            if matches!(&*event, Event::Connected(_)) {
-                continue;
-            }
-        }
-        // This helper is for tests that only need a fresh online connection.
-        // Offline-window tests call `reconnect()` directly.
+    /// Wait for both login and Bartender's last primary history chunk.
+    pub async fn reconnect_and_wait(&mut self) -> anyhow::Result<Arc<Event>> {
+        while self.event_rx.try_recv().is_ok() {}
         self.client.reconnect_immediately().await;
-        self.wait_for_event(10, |e| matches!(e, Event::Connected(_)))
-            .await?;
-        Ok(())
+        // Connected can precede the primary session refresh. Sending a
+        // companion copy during that refresh can reject the whole fanout.
+        let timeout = tokio::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            let history = self.wait_for_event(10, is_last_history_chunk).await?;
+            self.client.wait_for_session_ready(timeout).await?;
+            Ok(history)
+        })
+        .await
+        .context("reconnect did not finish login and history")?
     }
 
     /// Model the primary separately from this companion's socket.
